@@ -61,6 +61,8 @@ pub(crate) enum Subject {
     Element(Locator),
     Page(String),
     Cookie(String),
+    Text(String),
+    Hits(String),
 }
 
 struct Route {
@@ -69,6 +71,7 @@ struct Route {
     status: u16,
     body: String,
     alias: String,
+    delay: u64,
     hits: u32,
     waited: u32,
 }
@@ -549,13 +552,14 @@ impl ChromeSession {
 
     pub(crate) fn stub(&mut self, method: &str, pattern: &str, raw: &str) -> Result<(), String> {
         if self.script.is_some() {
-            let (status, body) = split_stub(raw);
+            let (status, body, delay) = split_stub(raw);
             self.routes.push(Route {
                 method: method.to_string(),
                 pattern: pattern.to_string(),
                 status,
                 body,
                 alias: String::new(),
+                delay,
                 hits: 0,
                 waited: 0,
             });
@@ -579,13 +583,14 @@ impl ChromeSession {
             )?;
             self.fetch_on = true;
         }
-        let (status, body) = split_stub(raw);
+        let (status, body, delay) = split_stub(raw);
         self.routes.push(Route {
             method: method.to_string(),
             pattern: pattern.to_string(),
             status,
             body,
             alias: String::new(),
+            delay,
             hits: 0,
             waited: 0,
         });
@@ -617,6 +622,7 @@ impl ChromeSession {
                         "status": route.status,
                         "body": route.body,
                         "alias": route.alias,
+                        "delay": route.delay,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -640,6 +646,27 @@ impl ChromeSession {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn alias_hits(&mut self, alias: &str) -> Result<i64, String> {
+        if self.script.is_some() {
+            self.absorb_hits()?;
+        }
+        self.routes
+            .iter()
+            .rev()
+            .find(|route| route.alias == alias)
+            .map(|route| i64::from(route.hits))
+            .ok_or_else(|| format!("没有名为 {alias} 的拦截"))
+    }
+
+    pub(crate) fn encrypt_text(&mut self, plain: &str) -> Result<String, String> {
+        let literal = serde_json::to_string(plain).unwrap_or_else(|_| "\"\"".into());
+        let value = self.eval(&format!("window.__rsaEncrypt ? window.__rsaEncrypt({literal}) : null"))?;
+        match value.as_str() {
+            Some(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err("页面没有给出密码密文".into()),
+        }
     }
 
     pub(crate) fn wait_alias(&mut self, alias: &str, stop: &AtomicBool) -> Result<(), String> {
@@ -701,7 +728,9 @@ impl ChromeSession {
         if self.script.is_some() {
             let name = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
             let value = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
-            self.eval(&format!("document.cookie = {name} + '=' + {value} + ';path=/'"))?;
+            self.eval(&format!(
+                "document.cookie = {name} + '=' + encodeURIComponent({value}) + ';path=/'"
+            ))?;
             return Ok(());
         }
         if self.context.is_some() {
@@ -1129,12 +1158,18 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   function smallest(list, needle) {{
     let best = null;
     let bestLen = Infinity;
+    let bestVisible = false;
     for (const el of list) {{
       if (!el) continue;
       const t = textOf(el);
       const matched = spec.textRegex ? new RegExp(needle).test(t) : t.includes(needle);
       if (!matched) continue;
-      if (t.length < bestLen) {{ best = el; bestLen = t.length; }}
+      const shown = visible(el);
+      if (!best || (shown && !bestVisible) || (shown === bestVisible && t.length < bestLen)) {{
+        best = el;
+        bestLen = t.length;
+        bestVisible = shown;
+      }}
     }}
     return best;
   }}
@@ -1180,7 +1215,7 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
       value: el && ('value' in el) ? String(el.value) : '',
       disabled: !!(el && (el.disabled || el.getAttribute('aria-disabled') === 'true')),
       checked: !!(el && el.checked),
-      classes: el ? String(el.className || '') : '',
+      classes: el && el.classList ? [...el.classList].join(' ') : '',
       empty: el ? (textOf(el).trim() === '' && (!('value' in el) || String(el.value) === '')) : false,
       attr: attrFound ? String(el.getAttribute(spec.attr) ?? '') : '',
       attrFound,
@@ -1201,8 +1236,8 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     node.dispatchEvent(new InputEvent('input', {{ bubbles:true }}));
   }}
   if (action === 'query') return pack(null);
-  if (!el || !visible(el)) return pack(null);
-  if (action === 'click') {{ el.click(); return pack(null); }}
+  if (!el || (!visible(el) && action !== 'force')) return pack(null);
+  if (action === 'click' || action === 'force') {{ el.click(); return pack(null); }}
   if (action === 'dblclick') {{
     el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
     el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
@@ -1233,7 +1268,11 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     el.focus();
     return pack(document.activeElement === el ? null : '元素不能获得焦点');
   }}
-  if (action === 'blur') {{ el.blur(); return pack(null); }}
+  if (action === 'blur') {{
+    el.dispatchEvent(new FocusEvent('blur', {{ bubbles: false }}));
+    if (document.activeElement === el) el.blur();
+    return pack(null);
+  }}
   if (action === 'scroll') {{ el.scrollIntoView({{ block:'center', inline:'center' }}); return pack(null); }}
   if (action === 'submit') {{
     const form = el instanceof HTMLFormElement ? el : el.form;
@@ -1264,7 +1303,12 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     el.focus();
     const next = (el.isContentEditable ? textOf(el) : String(el.value || '')) + typed;
     writeValue(el, next, typed);
-    if (enter) el.dispatchEvent(new KeyboardEvent('keydown', {{ key:'Enter', code:'Enter', bubbles:true }}));
+    if (enter) {{
+      const key = {{ key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true }};
+      el.dispatchEvent(new KeyboardEvent('keydown', key));
+      el.dispatchEvent(new KeyboardEvent('keypress', key));
+      el.dispatchEvent(new KeyboardEvent('keyup', key));
+    }}
     return pack(null);
   }}
   return pack('不支持的动作');
@@ -1272,16 +1316,17 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     )
 }
 
-fn split_stub(raw: &str) -> (u16, String) {
+fn split_stub(raw: &str) -> (u16, String, u64) {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return (200, raw.to_string());
+        return (200, raw.to_string(), 0);
     };
     let status = value
         .get("statusCode")
         .and_then(|item| item.as_u64())
         .unwrap_or(200) as u16;
+    let delay = value.get("delay").and_then(|item| item.as_u64()).unwrap_or(0);
     let body = value.get("body").cloned().unwrap_or(value);
-    (status, body.to_string())
+    (status, body.to_string(), delay)
 }
 
 fn split_text_pattern(raw: String) -> (String, bool) {

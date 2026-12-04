@@ -481,6 +481,7 @@ fn apply_call(
     stop: &AtomicBool,
     defer_exist: bool,
 ) -> Result<(), StepError> {
+    let budget = Duration::from_millis(call.timeout_ms.unwrap_or(COMMAND_TIMEOUT.as_millis() as u64));
     match call.method.as_str() {
         "visit" => {
             let target = expand_base(&call.args[0], base_url);
@@ -515,24 +516,37 @@ fn apply_call(
         "as" => session.alias_last(&call.args[0]).map_err(classify),
         "clearCookies" => session.clear_cookies().map_err(classify),
         "clearLocalStorage" => session.clear_storage().map_err(classify),
-        "setCookie" => session
-            .set_cookie(&call.args[0], &call.args[1])
-            .map_err(classify),
+        "setCookie" => {
+            let value = if let Some(plain) = call.args[1].strip_prefix('\u{4}') {
+                session.encrypt_text(plain).map_err(classify)?
+            } else {
+                call.args[1].clone()
+            };
+            session.set_cookie(&call.args[0], &value).map_err(classify)
+        }
         "getCookie" => {
             *subject = Some(Subject::Cookie(call.args[0].clone()));
             Ok(())
         }
-        "invoke" => {
-            if call.args[0] != "val" || call.args.len() < 2 {
-                return Err(StepError::Failed(format!("不支持 invoke {}", call.args[0])));
+        "invoke" => match call.args[0].as_str() {
+            "val" if call.args.len() >= 2 => {
+                act(session, require_element(subject)?, "set", &call.args[1], stop, true, budget)
             }
-            act(session, require_element(subject)?, "set", &call.args[1], stop)
-        }
+            "text" if call.args.len() == 1 => {
+                let state = session.query(&require_element(subject)?).map_err(classify)?;
+                if !state.found {
+                    return Err(StepError::Failed("找不到元素".into()));
+                }
+                *subject = Some(Subject::Text(state.text));
+                Ok(())
+            }
+            other => Err(StepError::Failed(format!("不支持 invoke {other}"))),
+        },
         "trigger" => {
             if !matches!(call.args[0].as_str(), "input" | "change") {
                 return Err(StepError::Failed(format!("不支持 trigger {}", call.args[0])));
             }
-            act(session, require_element(subject)?, &call.args[0], "", stop)
+            act(session, require_element(subject)?, &call.args[0], "", stop, true, budget)
         }
         "viewport" => {
             let width = number_arg(&call.args[0])?;
@@ -559,11 +573,16 @@ fn apply_call(
             Ok(())
         }
         "get" => {
+            if let Some(alias) = call.args[0].strip_prefix('@') {
+                let alias = alias.strip_suffix(".all").unwrap_or(alias);
+                *subject = Some(Subject::Hits(alias.to_string()));
+                return Ok(());
+            }
             *subject = Some(Subject::Element(Locator::css(call.args[0].clone())));
             if defer_exist {
                 Ok(())
             } else {
-                wait_found(session, subject.as_ref().unwrap(), stop)
+                wait_found(session, subject.as_ref().unwrap(), stop, budget)
             }
         }
         "contains" => {
@@ -571,7 +590,7 @@ fn apply_call(
             if defer_exist {
                 Ok(())
             } else {
-                wait_found(session, subject.as_ref().unwrap(), stop)
+                wait_found(session, subject.as_ref().unwrap(), stop, budget)
             }
         }
         "find" | "filter" | "eq" | "first" | "last" => {
@@ -579,17 +598,19 @@ fn apply_call(
             if defer_exist {
                 Ok(())
             } else {
-                wait_found(session, subject.as_ref().unwrap(), stop)
+                wait_found(session, subject.as_ref().unwrap(), stop, budget)
             }
         }
         "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "focus" | "blur" | "submit" => {
-            act(session, require_element(subject)?, call.method.as_str(), "", stop)
+            let forced = call.method == "click" && call.force;
+            let action = if forced { "force" } else { call.method.as_str() };
+            act(session, require_element(subject)?, action, "", stop, !forced, budget)
         }
-        "scrollIntoView" => act(session, require_element(subject)?, "scroll", "", stop),
-        "select" => act(session, require_element(subject)?, "select", &call.args[0], stop),
-        "type" => act(session, require_element(subject)?, "type", &call.args[0], stop),
-        "clear" => act(session, require_element(subject)?, "clear", "", stop),
-        "should" | "and" => assert_should(session, require_subject(subject)?, call, stop, base_url),
+        "scrollIntoView" => act(session, require_element(subject)?, "scroll", "", stop, true, budget),
+        "select" => act(session, require_element(subject)?, "select", &call.args[0], stop, true, budget),
+        "type" => act(session, require_element(subject)?, "type", &call.args[0], stop, true, budget),
+        "clear" => act(session, require_element(subject)?, "clear", "", stop, true, budget),
+        "should" | "and" => assert_should(session, require_subject(subject)?, call, stop, base_url, budget),
         other => Err(StepError::Failed(format!("不支持的命令 {other}"))),
     }
 }
@@ -676,8 +697,13 @@ fn require_element(subject: &Option<Subject>) -> Result<Subject, StepError> {
     }
 }
 
-fn wait_found(session: &mut ChromeSession, subject: &Subject, stop: &AtomicBool) -> Result<(), StepError> {
-    poll(stop, || session.query(subject).map_err(classify), |state| {
+fn wait_found(
+    session: &mut ChromeSession,
+    subject: &Subject,
+    stop: &AtomicBool,
+    budget: Duration,
+) -> Result<(), StepError> {
+    poll(stop, budget, || session.query(subject).map_err(classify), |state| {
         if state.found {
             Attempt::Done
         } else {
@@ -693,15 +719,18 @@ fn act(
     action: &str,
     extra: &str,
     stop: &AtomicBool,
+    require_visible: bool,
+    budget: Duration,
 ) -> Result<(), StepError> {
     let extra = extra.to_string();
     let name = action.to_string();
     poll(
         stop,
+        budget,
         || session.act(&subject, &name, &extra).map_err(classify),
-        accept_visible,
+        if require_visible { accept_visible } else { accept_present },
     )?;
-    if matches!(action, "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "select" | "submit") {
+    if matches!(action, "click" | "force" | "dblclick" | "rightclick" | "check" | "uncheck" | "select" | "submit") {
         thread::sleep(Duration::from_millis(30));
     }
     Ok(())
@@ -720,6 +749,7 @@ fn assert_should(
     call: &Call,
     stop: &AtomicBool,
     base_url: &str,
+    budget: Duration,
 ) -> Result<(), StepError> {
     let chainer = call.args[0].as_str();
     let expected = call.args.get(1).map(String::as_str);
@@ -729,8 +759,11 @@ fn assert_should(
     {
         return Err(StepError::Failed("这个断言不接受第二个参数".into()));
     }
-    if matches!(chainer, "contain" | "include" | "have.text" | "have.value" | "eq" | "match" | "have.class")
-        && expected.is_none()
+    if matches!(
+        chainer,
+        "contain" | "include" | "have.text" | "have.value" | "eq" | "match" | "have.class" | "not.have.class"
+            | "be.lessThan" | "be.greaterThan"
+    ) && expected.is_none()
     {
         return Err(StepError::Failed("缺少期望值".into()));
     }
@@ -743,12 +776,38 @@ fn assert_should(
     let expected = expand_base(expected.unwrap_or(""), base_url);
     let third = expand_base(third.unwrap_or(""), base_url);
     let chainer = chainer.to_string();
+    if let Subject::Text(actual) = &subject {
+        return judge_yielded(&chainer, &expected, actual).map_err(StepError::Failed);
+    }
+    if let Subject::Hits(alias) = &subject {
+        if chainer != "have.length" {
+            return Err(StepError::Failed(format!("拦截记录不支持断言 {chainer}")));
+        }
+        let Ok(wanted) = expected.parse::<i64>() else {
+            return Err(StepError::Failed(format!("期望数量不是数字: {expected}")));
+        };
+        let alias = alias.clone();
+        return poll(
+            stop,
+            budget,
+            || session.alias_hits(&alias).map_err(classify),
+            |count| {
+                if *count == wanted {
+                    Attempt::Done
+                } else {
+                    Attempt::Retry(format!("拦截了 {count} 次，期望 {wanted}"))
+                }
+            },
+        )
+        .map(|_| ());
+    }
     if let Subject::Cookie(name) = &subject {
         let name = name.clone();
         let chainer = chainer.clone();
         let expected = expected.clone();
         return poll(
             stop,
+            budget,
             || session.cookie(&name).map_err(classify),
             |value| judge_cookie(&chainer, &expected, &third, value.as_deref()),
         )
@@ -758,6 +817,7 @@ fn assert_should(
         let key = key.clone();
         return poll(
             stop,
+            budget,
             || session.read_page(&key).map_err(classify),
             |actual| judge_text(&chainer, &expected, actual),
         )
@@ -771,6 +831,7 @@ fn assert_should(
     }
     poll(
         stop,
+        budget,
         || session.query(&queried).map_err(classify),
         |state| judge(&chainer, &expected, &third, state),
     )
@@ -804,7 +865,8 @@ fn judge(chainer: &str, expected: &str, third: &str, state: &QueryState) -> Atte
         "contain" | "include" => state.found && state.text.contains(expected),
         "have.text" | "eq" => state.found && state.text == expected,
         "have.value" => state.found && state.value == expected,
-        "have.class" => state.found && state.classes.split_whitespace().any(|item| item == expected),
+        "have.class" => state.found && has_class(&state.classes, expected),
+        "not.have.class" => state.found && !has_class(&state.classes, expected),
         "have.attr" => {
             state.found
                 && state.attr_found
@@ -842,6 +904,57 @@ fn judge_cookie(chainer: &str, expected: &str, third: &str, actual: Option<&str>
     }
 }
 
+fn judge_yielded(chainer: &str, expected: &str, actual: &str) -> Result<(), String> {
+    match chainer {
+        "be.lessThan" | "be.greaterThan" => {
+            let Some(number) = leading_int(actual) else {
+                return Err(format!("文本「{actual}」不是数字"));
+            };
+            let Ok(bound) = expected.parse::<i64>() else {
+                return Err(format!("期望不是数字: {expected}"));
+            };
+            let ok = if chainer == "be.lessThan" {
+                number < bound
+            } else {
+                number > bound
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("读到 {number}，不满足 {chainer} {bound}"))
+            }
+        }
+        "eq" | "have.text" => {
+            if actual == expected {
+                Ok(())
+            } else {
+                Err(format!("实际是「{actual}」，期望「{expected}」"))
+            }
+        }
+        "contain" | "include" => {
+            if actual.contains(expected) {
+                Ok(())
+            } else {
+                Err(format!("实际是「{actual}」，不包含「{expected}」"))
+            }
+        }
+        _ => Err(format!("这个值不支持断言 {chainer}")),
+    }
+}
+
+fn leading_int(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let (sign, rest) = match trimmed.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, trimmed),
+    };
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i64>().ok().map(|number| number * sign)
+}
+
 fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {
     let ok = match chainer {
         "eq" | "have.text" => actual == expected,
@@ -856,6 +969,21 @@ fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {
         Attempt::Done
     } else {
         Attempt::Retry(format!("实际是「{actual}」，期望 {chainer} 「{expected}」"))
+    }
+}
+
+fn has_class(classes: &str, expected: &str) -> bool {
+    classes.split_whitespace().any(|item| item == expected)
+}
+
+fn accept_present(state: &QueryState) -> Attempt {
+    if let Some(reason) = &state.reason {
+        return Attempt::Fail(reason.clone());
+    }
+    if state.found {
+        Attempt::Done
+    } else {
+        Attempt::Retry("找不到元素".into())
     }
 }
 
@@ -890,6 +1018,7 @@ fn failure_reason(chainer: &str, expected: &str, third: &str, state: &QueryState
         "have.text" | "eq" => format!("文本是「{}」，期望「{expected}」", state.text),
         "have.value" => format!("值是「{}」，期望「{expected}」", state.value),
         "have.class" => format!("类名是「{}」，没有「{expected}」", state.classes),
+        "not.have.class" => format!("类名是「{}」，仍有「{expected}」", state.classes),
         "have.attr" if !state.attr_found => format!("没有属性「{expected}」"),
         "have.attr" => format!("属性 {expected} 是「{}」，期望「{third}」", state.attr),
         "match" => format!("文本是「{}」，不匹配「{expected}」", state.text),
@@ -905,10 +1034,11 @@ enum Attempt {
 
 fn poll<T>(
     stop: &AtomicBool,
+    budget: Duration,
     mut once: impl FnMut() -> Result<T, StepError>,
     mut accept: impl FnMut(&T) -> Attempt,
 ) -> Result<T, StepError> {
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let deadline = Instant::now() + budget;
     let mut last;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1051,6 +1181,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn invoke_text_number_is_compared_once() {
+        assert!(super::judge_yielded("be.lessThan", "60", "58秒后重试").is_ok());
+        assert!(super::judge_yielded("be.greaterThan", "50", "58秒后重试").is_ok());
+        assert!(super::judge_yielded("be.lessThan", "60", "60秒后重试").is_err());
+        assert!(super::judge_yielded("be.greaterThan", "50", "获取验证码").is_err());
+    }
 
     #[test]
     fn kitchen_reports_two_passes_and_one_failure() {

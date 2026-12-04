@@ -351,7 +351,7 @@ fn install_route_script(window: &WebviewWindow, payload: &str) -> Result<Value, 
                 let _ = sender.send(Err("没有 WebView 脚本控制器".into()));
                 return;
             }
-            let result = unsafe {
+            let installed = unsafe {
                 let Some(marker) = MainThreadMarker::new() else {
                     let _ = sender.send(Err("拦截脚本不在主线程".into()));
                     return;
@@ -365,9 +365,24 @@ fn install_route_script(window: &WebviewWindow, payload: &str) -> Result<Value, 
                 );
                 controller.removeAllUserScripts();
                 controller.addUserScript(&script);
-                Ok(Value::Null)
+                Ok(())
             };
-            let _ = sender.send(result);
+            if installed.is_err() {
+                let _ = sender.send(installed.map(|_| Value::Null));
+                return;
+            }
+            let view = webview.inner() as *mut objc2_web_kit::WKWebView;
+            if view.is_null() {
+                let _ = sender.send(Ok(Value::Null));
+                return;
+            }
+            let javascript = NSString::from_str(&source);
+            let block = block2::RcBlock::new(move |_value: *mut objc2::runtime::AnyObject, _error: *mut objc2_foundation::NSError| {
+                let _ = sender.send(Ok(Value::Null));
+            });
+            unsafe {
+                (*view).evaluateJavaScript_completionHandler(&javascript, Some(&block));
+            }
         })
         .map_err(|err| err.to_string())?;
     receiver
@@ -378,12 +393,16 @@ fn install_route_script(window: &WebviewWindow, payload: &str) -> Result<Value, 
 fn route_hook(payload: &str) -> String {
     format!(
         r#"(function() {{
-  var stubs = {payload};
+  window.Cypress = window.Cypress || {{}};
+  window.__cypressTauriStubs = {payload};
+  if (window.__cypressTauriHooked) return;
+  window.__cypressTauriHooked = true;
   function matches(pattern, url) {{
     pattern = String(pattern || '').trim().replace(/^\*\*\/?/, '').replace(/^\*/, '').replace(/\*$/, '');
     return pattern.length > 0 && String(url).indexOf(pattern) !== -1;
   }}
   function take(method, url) {{
+    var stubs = window.__cypressTauriStubs || [];
     method = String(method || 'GET').toUpperCase();
     for (var i = stubs.length - 1; i >= 0; i--) {{
       var stub = stubs[i];
@@ -397,6 +416,9 @@ fn route_hook(payload: &str) -> String {
     }}
     return null;
   }}
+  function wait(stub, done) {{
+    setTimeout(done, Number(stub && stub.delay) || 0);
+  }}
   var origFetch = window.fetch;
   if (origFetch) {{
     window.fetch = function(input, init) {{
@@ -404,7 +426,11 @@ fn route_hook(payload: &str) -> String {
       var method = (init && init.method) || (input && input.method) || 'GET';
       var stub = take(method, url);
       if (!stub) return origFetch.apply(this, arguments);
-      return Promise.resolve(new Response(stub.body, {{ status: stub.status, headers: {{ 'Content-Type': 'application/json' }} }}));
+      return new Promise(function(resolve) {{
+        wait(stub, function() {{
+          resolve(new Response(stub.body, {{ status: stub.status, headers: {{ 'Content-Type': 'application/json' }} }}));
+        }});
+      }});
     }};
   }}
   var Real = window.XMLHttpRequest;
@@ -456,7 +482,7 @@ fn route_hook(payload: &str) -> String {
         var text = stub.body == null ? '' : String(stub.body);
         var parsed = text;
         try {{ parsed = JSON.parse(text); }} catch (error) {{}}
-        setTimeout(function() {{
+        wait(stub, function() {{
           api.readyState = 4;
           api.status = stub.status;
           api.statusText = 'OK';
@@ -465,7 +491,7 @@ fn route_hook(payload: &str) -> String {
           api.dispatchEvent({{ type: 'readystatechange' }});
           api.dispatchEvent({{ type: 'load' }});
           api.dispatchEvent({{ type: 'loadend' }});
-        }}, 0);
+        }});
       }}
     }};
     Object.defineProperty(api, 'onreadystatechange', {{

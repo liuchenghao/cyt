@@ -9,6 +9,8 @@ pub(crate) const BASE_URL_MARK: char = '\u{3}';
 pub(crate) struct Call {
     pub method: String,
     pub args: Vec<String>,
+    pub timeout_ms: Option<u64>,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -977,7 +979,7 @@ impl<'a> Cursor<'a> {
     fn finish_invocation(&mut self, name: &str, env: &Env) -> Result<Vec<Vec<Call>>, String> {
         self.skip_ws();
         self.expect('(')?;
-        let args = self.parse_args(env)?;
+        let args = self.parse_args(env)?.args;
         self.skip_ws();
         self.expect(')')?;
         let function = env
@@ -1017,15 +1019,25 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             self.skip_ws();
-            if matches!(method.as_str(), "then" | "window" | "task") {
+            if method == "then" {
+                let (start, end) = self.capture_balanced('(', ')')?;
+                let body = &self.src[start..end];
+                calls.extend(expects_from_then(body));
+                calls.extend(cookies_from_then(body));
+            } else if matches!(method.as_str(), "window" | "task") {
                 let _ = self.capture_balanced('(', ')')?;
             } else {
                 self.expect('(')?;
-                let args = self.parse_args(env)?;
+                let parsed = self.parse_args(env)?;
                 self.skip_ws();
                 self.expect(')')?;
-                check_arity(&method, &args).map_err(|message| self.err(&message))?;
-                calls.push(Call { method, args });
+                check_arity(&method, &parsed.args).map_err(|message| self.err(&message))?;
+                calls.push(Call {
+                    method,
+                    args: parsed.args,
+                    timeout_ms: parsed.timeout_ms,
+                    force: parsed.force,
+                });
             }
             self.skip_ws();
             if self.peek() != Some('.') {
@@ -1035,26 +1047,133 @@ impl<'a> Cursor<'a> {
         Ok(calls)
     }
 
-    fn parse_args(&mut self, env: &Env) -> Result<Vec<String>, String> {
-        let mut args = Vec::new();
+    fn parse_args(&mut self, env: &Env) -> Result<ParsedArgs, String> {
+        let mut parsed = ParsedArgs {
+            args: Vec::new(),
+            timeout_ms: None,
+            force: false,
+        };
         loop {
             self.skip_ws();
             if self.peek() == Some(')') {
                 break;
             }
-            if !args.is_empty() {
+            if !parsed.args.is_empty() || parsed.timeout_ms.is_some() || parsed.force {
                 self.expect(',')?;
                 self.skip_ws();
                 if self.peek() == Some(')') {
                     break;
                 }
             }
+            let saved = self.i;
             let arg = self.parse_arg(env)?;
-            if arg != SKIP_ARG {
-                args.push(arg);
+            if arg == SKIP_ARG {
+                let bag = &self.src[saved..self.i];
+                if let Some(ms) = number_field(bag, "timeout") {
+                    parsed.timeout_ms = Some(ms);
+                }
+                if bag.contains("force") && bag.contains("true") {
+                    parsed.force = true;
+                }
+                continue;
             }
+            parsed.args.push(arg);
         }
-        Ok(args)
+        Ok(parsed)
+    }
+}
+
+struct ParsedArgs {
+    args: Vec<String>,
+    timeout_ms: Option<u64>,
+    force: bool,
+}
+
+fn number_field(source: &str, name: &str) -> Option<u64> {
+    let token = format!("{name}:");
+    let rest = source.split(&token).nth(1)?.trim_start();
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn plain_call(method: &str, args: Vec<String>) -> Call {
+    Call {
+        method: method.into(),
+        args,
+        timeout_ms: None,
+        force: false,
+    }
+}
+
+fn expects_from_then(body: &str) -> Vec<Call> {
+    if !body.contains("parseInt") {
+        return Vec::new();
+    }
+    let mut calls = Vec::new();
+    for (name, chainer) in [("lessThan", "be.lessThan"), ("greaterThan", "be.greaterThan")] {
+        if let Some(number) = number_after(body, name) {
+            calls.push(plain_call("should", vec![chainer.into(), number]));
+        }
+    }
+    calls
+}
+
+fn cookies_from_then(body: &str) -> Vec<Call> {
+    if !body.contains("setCookie") {
+        return Vec::new();
+    }
+    let rsa = body
+        .split("__rsaEncrypt(")
+        .nth(1)
+        .and_then(first_quoted);
+    let mut calls = Vec::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("setCookie(") {
+        rest = &rest[index + "setCookie(".len()..];
+        let Some(name) = first_quoted(rest) else {
+            continue;
+        };
+        let Some(after) = rest.split_once(',').map(|(_, item)| item) else {
+            continue;
+        };
+        let value = if let Some(quoted) = first_quoted(after.trim_start()) {
+            quoted
+        } else if after.trim_start().starts_with("enc") {
+            match &rsa {
+                Some(plain) => format!("\u{4}{plain}"),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        calls.push(plain_call("setCookie", vec![name, value]));
+    }
+    calls
+}
+
+fn first_quoted(source: &str) -> Option<String> {
+    let trimmed = source.trim_start();
+    let quote = trimmed.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let rest = &trimmed[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
+}
+
+fn number_after(body: &str, name: &str) -> Option<String> {
+    let token = format!(".{name}(");
+    let rest = body.split(&token).nth(1)?;
+    let digits: String = rest
+        .chars()
+        .skip_while(|ch| ch.is_whitespace())
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
     }
 }
 
@@ -1305,6 +1424,48 @@ mod tests {
         assert_eq!(tests[1].commands[0][0].args, vec!["/login?redirect=/page/view".to_string()]);
         assert_eq!(tests[2].commands[0][1].args[1], "\u{3}/index");
         assert_eq!(tests[3].commands[0][0].args, vec!["/login4n?key=bad%20key".to_string()]);
+    }
+
+    #[test]
+    fn keeps_timeout_force_alias_and_cookie_seed() {
+        let source = r#"
+            it('选项', () => {
+              cy.contains('.el-tabs__item', '密码登录', { timeout: 20000 }).should('exist')
+              cy.contains('.el-tabs__item', '验证码登录').click({ force: true })
+              cy.get('@phoneCode.all').should('have.length', 0)
+              cy.window().then((win) => {
+                const enc = win.__rsaEncrypt('Admin@123')
+                cy.setCookie('username', 'admin')
+                cy.setCookie('password', enc)
+              })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let chain = &tests[0].commands;
+        assert_eq!(chain[0][0].timeout_ms, Some(20000));
+        assert!(chain[1][1].force);
+        assert_eq!(chain[2][0].args, vec!["@phoneCode.all".to_string()]);
+        assert_eq!(chain[3][0].method, "setCookie");
+        assert_eq!(chain[3][0].args[0], "username");
+        assert_eq!(chain[3][1].args[1], "\u{4}Admin@123");
+    }
+
+    #[test]
+    fn reads_invoke_text_then_compares_the_number() {
+        let source = r#"
+            it('倒计时', () => {
+              cy.contains('button', /秒后重试/).invoke('text').then((t) => {
+                const n = parseInt(t, 10)
+                expect(n).to.be.lessThan(60)
+                expect(n).to.be.greaterThan(50)
+              })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let methods: Vec<_> = tests[0].commands[0].iter().map(|call| call.method.as_str()).collect();
+        assert_eq!(methods, vec!["contains", "invoke", "should", "should"]);
+        assert_eq!(tests[0].commands[0][2].args, vec!["be.lessThan".to_string(), "60".to_string()]);
+        assert_eq!(tests[0].commands[0][3].args, vec!["be.greaterThan".to_string(), "50".to_string()]);
     }
 
     #[test]
