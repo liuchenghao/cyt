@@ -337,7 +337,8 @@ fn apply_call(
 ) -> Result<(), StepError> {
     match call.method.as_str() {
         "visit" => {
-            let url = resolve_url(base_url, &call.args[0]).map_err(StepError::Failed)?;
+            let target = expand_base(&call.args[0], base_url);
+            let url = resolve_url(base_url, &target).map_err(StepError::Failed)?;
             session.navigate(&url).map_err(classify)?;
             *subject = None;
             Ok(())
@@ -376,7 +377,7 @@ fn apply_call(
             Ok(())
         }
         "invoke" => {
-            if call.args[0] != "val" {
+            if call.args[0] != "val" || call.args.len() < 2 {
                 return Err(StepError::Failed(format!("不支持 invoke {}", call.args[0])));
             }
             act(session, require_element(subject)?, "set", &call.args[1], stop)
@@ -442,7 +443,7 @@ fn apply_call(
         "select" => act(session, require_element(subject)?, "select", &call.args[0], stop),
         "type" => act(session, require_element(subject)?, "type", &call.args[0], stop),
         "clear" => act(session, require_element(subject)?, "clear", "", stop),
-        "should" | "and" => assert_should(session, require_subject(subject)?, call, stop),
+        "should" | "and" => assert_should(session, require_subject(subject)?, call, stop, base_url),
         other => Err(StepError::Failed(format!("不支持的命令 {other}"))),
     }
 }
@@ -560,11 +561,19 @@ fn act(
     Ok(())
 }
 
+fn expand_base(value: &str, base_url: &str) -> String {
+    if !value.contains(crate::spec::BASE_URL_MARK) {
+        return value.to_string();
+    }
+    value.replace(crate::spec::BASE_URL_MARK, base_url.trim_end_matches('/'))
+}
+
 fn assert_should(
     session: &mut ChromeSession,
     subject: Subject,
     call: &Call,
     stop: &AtomicBool,
+    base_url: &str,
 ) -> Result<(), StepError> {
     let chainer = call.args[0].as_str();
     let expected = call.args.get(1).map(String::as_str);
@@ -585,8 +594,8 @@ fn assert_should(
     if chainer == "have.attr" && expected.is_none() {
         return Err(StepError::Failed("缺少属性名".into()));
     }
-    let expected = expected.unwrap_or("").to_string();
-    let third = third.unwrap_or("").to_string();
+    let expected = expand_base(expected.unwrap_or(""), base_url);
+    let third = expand_base(third.unwrap_or(""), base_url);
     let chainer = chainer.to_string();
     if let Subject::Cookie(name) = &subject {
         let name = name.clone();
@@ -595,7 +604,7 @@ fn assert_should(
         return poll(
             stop,
             || session.cookie(&name).map_err(classify),
-            |value| judge_cookie(&chainer, &expected, value.as_deref()),
+            |value| judge_cookie(&chainer, &expected, &third, value.as_deref()),
         )
         .map(|_| ());
     }
@@ -668,12 +677,13 @@ fn judge(chainer: &str, expected: &str, third: &str, state: &QueryState) -> Atte
     }
 }
 
-fn judge_cookie(chainer: &str, expected: &str, actual: Option<&str>) -> Attempt {
+fn judge_cookie(chainer: &str, expected: &str, third: &str, actual: Option<&str>) -> Attempt {
     let ok = match chainer {
         "exist" => actual.is_some(),
         "be.null" | "not.exist" => actual.is_none(),
         "eq" | "have.text" => actual == Some(expected),
         "contain" | "include" => actual.unwrap_or("").contains(expected),
+        "have.property" if expected == "value" => actual == Some(third),
         _ => return Attempt::Fail(format!("这个值不支持断言 {chainer}")),
     };
     if ok {
