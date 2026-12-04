@@ -184,7 +184,7 @@ function rowFor(event, kind) {
   node.children[1].textContent = quiet ? '' : statusText(event.status)
   const text = event.phase === 'command'
     ? `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
-    : `${event.test || event.spec || ''}`.trim()
+    : `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
   node.children[2].textContent = text
   log.scrollTop = log.scrollHeight
 }
@@ -277,6 +277,7 @@ runBtn.addEventListener('click', async () => {
     })
     passedCount.textContent = String(summary.passed)
     failedCount.textContent = String(summary.failed)
+    showSummary(summary)
     setStatus(summary.failed ? '有失败' : '已通过', summary.failed ? 'bad' : 'good')
   } catch (error) {
     setError(String(error))
@@ -297,6 +298,32 @@ function applyEvent(event) {
   if (event.phase === 'base' && event.detail) baseInput.value = event.detail
   if (event.phase === 'test') rowFor(event, 'case')
   if (event.phase === 'command') rowFor(event, 'cmd')
+}
+
+function showSummary(summary) {
+  if (log.querySelector('.case')) return
+  const tests = summary.tests || []
+  if (!tests.length) {
+    rowFor({
+      id: 'summary-empty',
+      status: summary.failed ? 'failed' : 'passed',
+      phase: 'test',
+      spec: '',
+      test: summary.failed ? '运行失败' : '没有测试',
+      detail: '',
+    }, 'case')
+    return
+  }
+  tests.forEach((test, index) => {
+    rowFor({
+      id: `summary-${index}`,
+      status: test.status || 'failed',
+      phase: 'test',
+      spec: test.spec || '',
+      test: test.name || test.spec || '未命名',
+      detail: test.error || '',
+    }, 'case')
+  })
 }
 
 if (desktop) {

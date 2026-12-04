@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -21,6 +22,7 @@ pub(crate) struct Locator {
     pub index: Option<i64>,
     pub inner_text: Option<String>,
     pub attr: Option<String>,
+    pub text_regex: bool,
 }
 
 impl Locator {
@@ -34,10 +36,12 @@ impl Locator {
             index: None,
             inner_text: None,
             attr: None,
+            text_regex: false,
         }
     }
 
     pub(crate) fn text(selector: Option<String>, text: String) -> Self {
+        let (text, text_regex) = split_text_pattern(text);
         Self {
             kind: "text".into(),
             selector,
@@ -47,6 +51,7 @@ impl Locator {
             index: None,
             inner_text: None,
             attr: None,
+            text_regex,
         }
     }
 }
@@ -55,6 +60,17 @@ impl Locator {
 pub(crate) enum Subject {
     Element(Locator),
     Page(String),
+    Cookie(String),
+}
+
+struct Route {
+    method: String,
+    pattern: String,
+    status: u16,
+    body: String,
+    alias: String,
+    hits: u32,
+    waited: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +98,10 @@ pub(crate) struct ChromeSession {
     pub version: String,
     id: u64,
     stop: Arc<AtomicBool>,
+    routes: Vec<Route>,
+    fetch_on: bool,
+    inbox: Vec<Value>,
+    ignored: HashSet<u64>,
 }
 
 impl ChromeSession {
@@ -148,6 +168,10 @@ impl ChromeSession {
                 version,
                 id: 2,
                 stop,
+                routes: Vec::new(),
+                fetch_on: false,
+                inbox: Vec::new(),
+                ignored: HashSet::new(),
             }),
             Err(err) => {
                 let log = tail(&log_path);
@@ -272,11 +296,20 @@ impl ChromeSession {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.send_only(method, params)?;
+        self.take(id, method)
+    }
+
+    fn send_only(&mut self, method: &str, params: Value) -> Result<u64, String> {
         self.id += 1;
         let id = self.id;
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
         let ws = self.ws.as_mut().ok_or("调试连接不存在")?;
         ws.send_text(&payload)?;
+        Ok(id)
+    }
+
+    fn take(&mut self, id: u64, method: &str) -> Result<Value, String> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if self.stopped() {
@@ -285,26 +318,198 @@ impl ChromeSession {
             if Instant::now() > deadline {
                 return Err(format!("{method} 超时"));
             }
-            let ws = self.ws.as_mut().ok_or("调试连接不存在")?;
-            match ws.recv_text() {
-                Ok(text) => {
-                    let value: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
-                    if value.get("id").and_then(|item| item.as_u64()) != Some(id) {
-                        continue;
-                    }
-                    if let Some(err) = value.get("error") {
-                        return Err(err.to_string());
-                    }
-                    return Ok(value);
+            if let Some(index) = self.inbox.iter().position(|value| {
+                value.get("id").and_then(|item| item.as_u64()) == Some(id)
+            }) {
+                let value = self.inbox.remove(index);
+                if let Some(err) = value.get("error") {
+                    return Err(err.to_string());
                 }
-                Err(WsErr::Timeout) => continue,
-                Err(WsErr::Fatal(err)) => return Err(err),
+                return Ok(value);
             }
+            let stale: Vec<u64> = self
+                .inbox
+                .iter()
+                .filter_map(|value| value.get("id").and_then(|item| item.as_u64()))
+                .filter(|item| self.ignored.contains(item))
+                .collect();
+            for item in stale {
+                self.ignored.remove(&item);
+                self.inbox.retain(|value| {
+                    value.get("id").and_then(|id| id.as_u64()) != Some(item)
+                });
+            }
+            let text = {
+                let ws = self.ws.as_mut().ok_or("调试连接不存在")?;
+                match ws.recv_text() {
+                    Ok(text) => text,
+                    Err(WsErr::Timeout) => continue,
+                    Err(WsErr::Fatal(err)) => return Err(err),
+                }
+            };
+            let value: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+            if value.get("method").and_then(|item| item.as_str()) == Some("Fetch.requestPaused") {
+                self.answer_paused(&value)?;
+                continue;
+            }
+            if value.get("id").and_then(|item| item.as_u64()) == Some(id) {
+                if let Some(err) = value.get("error") {
+                    return Err(err.to_string());
+                }
+                return Ok(value);
+            }
+            self.inbox.push(value);
         }
     }
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stub(&mut self, method: &str, pattern: &str, raw: &str) -> Result<(), String> {
+        if !self.fetch_on {
+            self.call(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+            )?;
+            self.fetch_on = true;
+        }
+        let (status, body) = split_stub(raw);
+        self.routes.push(Route {
+            method: method.to_string(),
+            pattern: pattern.to_string(),
+            status,
+            body,
+            alias: String::new(),
+            hits: 0,
+            waited: 0,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn alias_last(&mut self, alias: &str) -> Result<(), String> {
+        let alias = alias.trim_start_matches('@').to_string();
+        let route = self
+            .routes
+            .last_mut()
+            .ok_or("as 前面没有 intercept")?;
+        route.alias = alias;
+        Ok(())
+    }
+
+    pub(crate) fn wait_alias(&mut self, alias: &str, stop: &AtomicBool) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err("已停止".into());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("等待 @{alias} 超时"));
+            }
+            let state = self
+                .routes
+                .iter()
+                .rev()
+                .find(|route| route.alias == alias)
+                .map(|route| route.hits > route.waited);
+            match state {
+                None => return Err(format!("没有名为 {alias} 的拦截")),
+                Some(true) => {
+                    if let Some(route) = self.routes.iter_mut().rev().find(|route| route.alias == alias)
+                    {
+                        route.waited += 1;
+                    }
+                    return Ok(());
+                }
+                Some(false) => {}
+            }
+            let _ = self.eval("void 0");
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    pub(crate) fn clear_cookies(&mut self) -> Result<(), String> {
+        let _ = self.call("Network.clearBrowserCookies", json!({}));
+        let _ = self.eval(
+            "document.cookie.split(';').forEach(function (item) { var name = item.split('=')[0].trim(); if (name) document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'; });",
+        );
+        Ok(())
+    }
+
+    pub(crate) fn clear_storage(&mut self) -> Result<(), String> {
+        let _ = self.eval("localStorage.clear(); sessionStorage.clear();");
+        Ok(())
+    }
+
+    pub(crate) fn set_cookie(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let href = self.eval("location.href")?;
+        let url = href.as_str().unwrap_or("http://127.0.0.1/");
+        self.call(
+            "Network.setCookie",
+            json!({ "name": name, "value": value, "url": url }),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn cookie(&mut self, name: &str) -> Result<Option<String>, String> {
+        let response = self.call("Network.getCookies", json!({}))?;
+        if let Some(list) = response["result"]["cookies"].as_array() {
+            if let Some(found) = list.iter().find(|item| item["name"].as_str() == Some(name)) {
+                return Ok(found["value"].as_str().map(str::to_string));
+            }
+        }
+        let raw = self.eval("document.cookie")?;
+        let raw = raw.as_str().unwrap_or("");
+        for part in raw.split(';') {
+            let mut pieces = part.trim().splitn(2, '=');
+            if pieces.next() == Some(name) {
+                return Ok(Some(pieces.next().unwrap_or("").to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn answer_paused(&mut self, event: &Value) -> Result<(), String> {
+        let request_id = event
+            .pointer("/params/requestId")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
+        let method = event
+            .pointer("/params/request/method")
+            .and_then(|item| item.as_str())
+            .unwrap_or("GET")
+            .to_string();
+        let url = event
+            .pointer("/params/request/url")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prepared = self
+            .routes
+            .iter_mut()
+            .rev()
+            .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
+            .map(|route| {
+                route.hits += 1;
+                (route.status, b64(route.body.as_bytes()))
+            });
+        if let Some((status, body)) = prepared {
+            let id = self.send_only(
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": request_id,
+                    "responseCode": status,
+                    "responseHeaders": [{ "name": "Content-Type", "value": "application/json; charset=utf-8" }, { "name": "Access-Control-Allow-Origin", "value": "*" }],
+                    "body": body
+                }),
+            )?;
+            self.ignored.insert(id);
+            return Ok(());
+        }
+        let id = self.send_only("Fetch.continueRequest", json!({ "requestId": request_id }))?;
+        self.ignored.insert(id);
+        Ok(())
     }
 }
 
@@ -469,6 +674,7 @@ struct FinderSpec<'a> {
     index: Option<i64>,
     inner_text: Option<&'a str>,
     attr: Option<&'a str>,
+    text_regex: bool,
 }
 
 fn script(locator: &Locator, action: &str, extra: &str) -> String {
@@ -481,6 +687,7 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
         index: locator.index,
         inner_text: locator.inner_text.as_deref(),
         attr: locator.attr.as_deref(),
+        text_regex: locator.text_regex,
     };
     let spec = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
     let action = serde_json::to_string(action).unwrap_or_else(|_| "\"query\"".into());
@@ -497,7 +704,8 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     for (const el of list) {{
       if (!el) continue;
       const t = textOf(el);
-      if (!t.includes(needle)) continue;
+      const matched = spec.textRegex ? new RegExp(needle).test(t) : t.includes(needle);
+      if (!matched) continue;
       if (t.length < bestLen) {{ best = el; bestLen = t.length; }}
     }}
     return best;
@@ -522,7 +730,8 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   }}
   let nodes = base();
   for (const sel of spec.finds || []) nodes = nodes.flatMap((node) => [...node.querySelectorAll(sel)]);
-  if (spec.filter) nodes = nodes.filter((node) => node.matches(spec.filter));
+  if (spec.filter === ':visible') nodes = nodes.filter((node) => visible(node));
+  else if (spec.filter) nodes = nodes.filter((node) => node.matches(spec.filter));
   if (spec.innerText) {{
     const pool = nodes.flatMap((node) => [node, ...node.querySelectorAll('*')]);
     const best = smallest(pool, spec.innerText);
@@ -610,6 +819,16 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     writeValue(el, '', '');
     return pack(null);
   }}
+  if (action === 'set') {{
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
+    el.focus();
+    writeValue(el, extra, extra);
+    return pack(null);
+  }}
+  if (action === 'input' || action === 'change') {{
+    el.dispatchEvent(new Event(action, {{ bubbles: true }}));
+    return pack(null);
+  }}
   if (action === 'type') {{
     if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
     const enter = extra.endsWith('{{enter}}');
@@ -623,6 +842,65 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   return pack('不支持的动作');
 }})()"#
     )
+}
+
+fn split_stub(raw: &str) -> (u16, String) {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return (200, raw.to_string());
+    };
+    let status = value
+        .get("statusCode")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(200) as u16;
+    let body = value.get("body").cloned().unwrap_or(value);
+    (status, body.to_string())
+}
+
+fn split_text_pattern(raw: String) -> (String, bool) {
+    match raw.strip_prefix('\u{2}') {
+        Some(pattern) => (pattern.to_string(), true),
+        None => (raw, false),
+    }
+}
+
+fn url_matches(pattern: &str, url: &str) -> bool {
+    let pattern = pattern
+        .trim()
+        .trim_start_matches("**/")
+        .trim_start_matches('*');
+    let pattern = pattern.strip_suffix('*').unwrap_or(pattern);
+    !pattern.is_empty() && url.contains(pattern)
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= bytes.len() {
+        let value = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | bytes[index + 2] as u32;
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        out.push(TABLE[((value >> 6) & 63) as usize] as char);
+        out.push(TABLE[(value & 63) as usize] as char);
+        index += 3;
+    }
+    let rest = bytes.len() - index;
+    if rest == 1 {
+        let value = (bytes[index] as u32) << 16;
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rest == 2 {
+        let value = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        out.push(TABLE[((value >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 fn state_from(value: &Value) -> QueryState {

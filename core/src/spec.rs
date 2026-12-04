@@ -1,3 +1,9 @@
+use std::collections::HashMap;
+
+use serde_json::{Map, Value};
+
+const SKIP_ARG: &str = "\u{0}";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Call {
     pub method: String,
@@ -38,6 +44,11 @@ struct Ctx {
     after: Vec<Vec<Call>>,
 }
 
+struct Env {
+    bindings: HashMap<String, String>,
+    functions: HashMap<String, Vec<Vec<Call>>>,
+}
+
 struct Cursor<'a> {
     src: &'a str,
     i: usize,
@@ -56,6 +67,10 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
         after_each: Vec::new(),
         after: Vec::new(),
     };
+    let mut env = Env {
+        bindings: HashMap::new(),
+        functions: HashMap::new(),
+    };
     let mut cursor = Cursor {
         src: source,
         i: 0,
@@ -68,7 +83,7 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
             cursor.i = cursor.end;
         }
     }
-    cursor.parse_items(&mut ctx)?;
+    cursor.parse_items(&mut ctx, &mut env)?;
     stamp(
         &mut ctx.tests,
         &ctx.before,
@@ -230,8 +245,15 @@ impl<'a> Cursor<'a> {
         matches!(self.peek(), Some('\'' | '"' | '`'))
     }
 
-    fn parse_arg(&mut self) -> Result<String, String> {
+    fn parse_arg(&mut self, env: &Env) -> Result<String, String> {
         self.skip_ws();
+        if self.peek() == Some('{') || self.peek() == Some('[') || self.rest().starts_with("JSON") {
+            let value = self.parse_js_value(env)?;
+            if is_option_bag(&value) {
+                return Ok(SKIP_ARG.into());
+            }
+            return Ok(value.to_string());
+        }
         if self.at_string() {
             return self.parse_string();
         }
@@ -241,10 +263,169 @@ impl<'a> Cursor<'a> {
         if self.eat_ident("false") {
             return Ok("false".into());
         }
+        if self.eat_ident("null") {
+            return Ok("null".into());
+        }
         if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             return self.parse_number();
         }
+        if self.peek() == Some('/') {
+            return Ok(format!("\u{2}{}", self.parse_regex()?));
+        }
+        if self.peek() == Some('(') {
+            return self.parse_route_handler();
+        }
+        if let Some(name) = self.read_ident() {
+            if let Some(value) = env.bindings.get(&name) {
+                return Ok(value.clone());
+            }
+            return Err(self.err(&format!("不支持 {name}")));
+        }
         Err(self.err("期望字符串或数字"))
+    }
+
+    fn parse_regex(&mut self) -> Result<String, String> {
+        self.expect('/')?;
+        let mut pattern = String::new();
+        while self.i < self.end {
+            let ch = self.bump().ok_or_else(|| self.err("正则没有结束"))?;
+            if ch == '\\' {
+                let escaped = self.bump().ok_or_else(|| self.err("正则转义不完整"))?;
+                pattern.push('\\');
+                pattern.push(escaped);
+                continue;
+            }
+            if ch == '/' {
+                while self
+                    .peek()
+                    .is_some_and(|flag| matches!(flag, 'g' | 'i' | 'm' | 's' | 'u' | 'y'))
+                {
+                    self.bump();
+                }
+                return Ok(pattern);
+            }
+            if ch == '\n' {
+                return Err(self.err("正则没有结束"));
+            }
+            pattern.push(ch);
+        }
+        Err(self.err("正则没有结束"))
+    }
+
+    fn parse_route_handler(&mut self) -> Result<String, String> {
+        let _ = self.capture_balanced('(', ')')?;
+        self.skip_ws();
+        if !self.rest().starts_with("=>") {
+            return Err(self.err("期望字符串或数字"));
+        }
+        self.i += 2;
+        self.skip_ws();
+        let body = if self.peek() == Some('{') {
+            let (start, end) = self.capture_balanced('{', '}')?;
+            self.src[start..end].to_string()
+        } else {
+            let start = self.i;
+            let source = &self.src[start..self.end];
+            let (reply_end, _) =
+                reply_in(source).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
+            self.i = start + reply_end;
+            source[..reply_end].to_string()
+        };
+        let (_, reply) = reply_in(&body).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
+        Ok(reply)
+    }
+
+    fn parse_js_value(&mut self, env: &Env) -> Result<Value, String> {
+        self.skip_ws();
+        if self.at_string() {
+            return Ok(Value::String(self.parse_string()?));
+        }
+        if self.eat_ident("true") {
+            return Ok(Value::Bool(true));
+        }
+        if self.eat_ident("false") {
+            return Ok(Value::Bool(false));
+        }
+        if self.eat_ident("null") {
+            return Ok(Value::Null);
+        }
+        if self.eat_ident("JSON") {
+            self.skip_ws();
+            self.expect('.')?;
+            self.skip_ws();
+            self.expect_str("stringify")?;
+            self.skip_ws();
+            self.expect('(')?;
+            let inner = self.parse_js_value(env)?;
+            self.skip_ws();
+            self.expect(')')?;
+            return Ok(Value::String(inner.to_string()));
+        }
+        if self.peek() == Some('{') {
+            return self.parse_js_object(env);
+        }
+        if self.peek() == Some('[') {
+            return self.parse_js_array(env);
+        }
+        if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            let raw = self.parse_number()?;
+            let number = raw.parse::<i64>().map_err(|_| self.err("期望数字"))?;
+            return Ok(Value::from(number));
+        }
+        if let Some(name) = self.read_ident() {
+            if let Some(value) = env.bindings.get(&name) {
+                return Ok(Value::String(value.clone()));
+            }
+            return Err(self.err(&format!("不支持 {name}")));
+        }
+        Err(self.err("期望值"))
+    }
+
+    fn parse_js_object(&mut self, env: &Env) -> Result<Value, String> {
+        self.expect('{')?;
+        let mut map = Map::new();
+        loop {
+            self.skip_ws();
+            if self.eat('}') {
+                break;
+            }
+            let key = if self.at_string() {
+                self.parse_string()?
+            } else {
+                self.read_ident().ok_or_else(|| self.err("期望字段名"))?
+            };
+            self.skip_ws();
+            self.expect(':')?;
+            map.insert(key, self.parse_js_value(env)?);
+            self.skip_ws();
+            if self.eat(',') {
+                continue;
+            }
+            self.skip_ws();
+            self.expect('}')?;
+            break;
+        }
+        Ok(Value::Object(map))
+    }
+
+    fn parse_js_array(&mut self, env: &Env) -> Result<Value, String> {
+        self.expect('[')?;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.eat(']') {
+                break;
+            }
+            items.push(self.parse_js_value(env)?);
+            self.skip_ws();
+            if self.eat(',') {
+                continue;
+            }
+            self.skip_ws();
+            self.expect(']')?;
+            break;
+        }
+        Ok(Value::Array(items))
     }
 
     fn parse_number(&mut self) -> Result<String, String> {
@@ -352,7 +533,7 @@ impl<'a> Cursor<'a> {
         self.capture_balanced('{', '}')
     }
 
-    fn parse_items(&mut self, ctx: &mut Ctx) -> Result<(), String> {
+    fn parse_items(&mut self, ctx: &mut Ctx, env: &mut Env) -> Result<(), String> {
         loop {
             self.skip_ws();
             if self.i >= self.end {
@@ -375,13 +556,15 @@ impl<'a> Cursor<'a> {
                 return Err(self.err(&format!("不支持 {ident}.{modifier}")));
             }
             match ident.as_str() {
-                "describe" | "context" => self.parse_describe(&modifier, ctx)?,
-                "it" | "test" | "specify" => self.parse_it(&modifier, ctx)?,
+                "const" | "let" | "var" => self.parse_binding(env)?,
+                "function" => self.parse_function(env)?,
+                "describe" | "context" => self.parse_describe(&modifier, ctx, env)?,
+                "it" | "test" | "specify" => self.parse_it(&modifier, ctx, env)?,
                 "before" | "beforeEach" | "afterEach" | "after" => {
                     if !modifier.is_empty() {
                         return Err(self.err("钩子不支持 skip 或 only"));
                     }
-                    self.parse_hook(&ident, ctx)?;
+                    self.parse_hook(&ident, ctx, env)?;
                 }
                 other => return Err(self.err(&format!("不支持 {other}"))),
             }
@@ -404,7 +587,7 @@ impl<'a> Cursor<'a> {
         Ok((name, span.0, span.1))
     }
 
-    fn parse_describe(&mut self, modifier: &str, ctx: &mut Ctx) -> Result<(), String> {
+    fn parse_describe(&mut self, modifier: &str, ctx: &mut Ctx, env: &mut Env) -> Result<(), String> {
         let (name, start, end) = self.parse_heading()?;
         let mut child = Ctx {
             tests: Vec::new(),
@@ -426,7 +609,7 @@ impl<'a> Cursor<'a> {
             i: start,
             end,
         }
-        .parse_items(&mut child)?;
+        .parse_items(&mut child, env)?;
         if child.skip {
             return Ok(());
         }
@@ -444,9 +627,9 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    fn parse_it(&mut self, modifier: &str, ctx: &mut Ctx) -> Result<(), String> {
+    fn parse_it(&mut self, modifier: &str, ctx: &mut Ctx, env: &mut Env) -> Result<(), String> {
         let (name, start, end) = self.parse_heading()?;
-        let commands = parse_commands(self.src, start, end)?;
+        let commands = parse_commands(self.src, start, end, env)?;
         if ctx.skip || modifier == "skip" {
             return Ok(());
         }
@@ -467,7 +650,142 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    fn parse_hook(&mut self, kind: &str, ctx: &mut Ctx) -> Result<(), String> {
+    fn parse_binding(&mut self, env: &mut Env) -> Result<(), String> {
+        self.skip_ws();
+        let Some(name) = self.read_ident() else {
+            self.skip_statement()?;
+            return Ok(());
+        };
+        self.skip_ws();
+        if !self.eat('=') {
+            self.skip_statement()?;
+            return Ok(());
+        }
+        self.skip_ws();
+        if self.at_string() {
+            let value = self.parse_string()?;
+            env.bindings.insert(name, value);
+            self.finish_binding();
+            return Ok(());
+        }
+        if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            let value = self.parse_number()?;
+            env.bindings.insert(name, value);
+            self.finish_binding();
+            return Ok(());
+        }
+        if self.eat_ident("true") || self.eat_ident("false") || self.eat_ident("null") {
+            self.finish_binding();
+            return Ok(());
+        }
+        self.skip_expression()?;
+        Ok(())
+    }
+
+    fn finish_binding(&mut self) {
+        let mark = self.i;
+        while self.peek().is_some_and(|ch| ch == ' ' || ch == '\t') {
+            self.bump();
+        }
+        if !self.eat(';') {
+            self.i = mark;
+        }
+    }
+
+    fn skip_expression(&mut self) -> Result<(), String> {
+        self.skip_primary()?;
+        loop {
+            let mark = self.i;
+            self.skip_ws();
+            match self.peek() {
+                Some('.') => {
+                    self.bump();
+                    self.skip_ws();
+                    let _ = self.read_ident();
+                }
+                Some('(') | Some('[') | Some('{') => {
+                    let open = self.peek().unwrap();
+                    let close = match open {
+                        '(' => ')',
+                        '[' => ']',
+                        _ => '}',
+                    };
+                    let _ = self.capture_balanced(open, close)?;
+                }
+                _ => {
+                    self.i = mark;
+                    break;
+                }
+            }
+        }
+        self.finish_binding();
+        Ok(())
+    }
+
+    fn skip_primary(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        if self.at_string() {
+            return self.skip_string();
+        }
+        if matches!(self.peek(), Some('(') | Some('[') | Some('{')) {
+            let open = self.peek().unwrap();
+            let close = match open {
+                '(' => ')',
+                '[' => ']',
+                _ => '}',
+            };
+            let _ = self.capture_balanced(open, close)?;
+            return Ok(());
+        }
+        if self.peek() == Some('/') {
+            let _ = self.parse_regex()?;
+            return Ok(());
+        }
+        if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            let _ = self.parse_number()?;
+            return Ok(());
+        }
+        if self.read_ident().is_some() {
+            return Ok(());
+        }
+        Err(self.err("期望表达式"))
+    }
+
+    fn parse_function(&mut self, env: &mut Env) -> Result<(), String> {
+        self.skip_ws();
+        let name = self.read_ident().ok_or_else(|| self.err("期望函数名"))?;
+        self.skip_ws();
+        let _ = self.capture_balanced('(', ')')?;
+        self.skip_ws();
+        let (start, end) = self.capture_balanced('{', '}')?;
+        let body = parse_commands(self.src, start, end, env)?;
+        env.functions.insert(name, body);
+        Ok(())
+    }
+
+    fn skip_statement(&mut self) -> Result<(), String> {
+        let mut depth = 0i32;
+        while self.i < self.end {
+            if self.rest().starts_with("//") || self.rest().starts_with("/*") {
+                self.skip_ws();
+                continue;
+            }
+            if self.at_string() {
+                self.skip_string()?;
+                continue;
+            }
+            let ch = self.bump().ok_or_else(|| self.err("语句没有结束"))?;
+            match ch {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                ';' if depth <= 0 => return Ok(()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_hook(&mut self, kind: &str, ctx: &mut Ctx, env: &mut Env) -> Result<(), String> {
         self.skip_ws();
         self.expect('(')?;
         self.skip_ws();
@@ -483,7 +801,7 @@ impl<'a> Cursor<'a> {
         self.expect(')')?;
         self.skip_ws();
         let _ = self.eat(';');
-        let commands = parse_commands(self.src, start, end)?;
+        let commands = parse_commands(self.src, start, end, env)?;
         match kind {
             "before" => ctx.before.extend(commands),
             "beforeEach" => ctx.before_each.extend(commands),
@@ -494,7 +812,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn parse_commands(src: &str, start: usize, end: usize) -> Result<Vec<Vec<Call>>, String> {
+fn parse_commands(
+    src: &str,
+    start: usize,
+    end: usize,
+    env: &mut Env,
+) -> Result<Vec<Vec<Call>>, String> {
     let mut cursor = Cursor { src, i: start, end };
     let mut chains = Vec::new();
     loop {
@@ -508,16 +831,50 @@ fn parse_commands(src: &str, start: usize, end: usize) -> Result<Vec<Vec<Call>>,
         let ident = cursor
             .read_ident()
             .ok_or_else(|| cursor.err("期望 cy 命令"))?;
-        if ident != "cy" {
-            return Err(cursor.err(&format!("不支持的语句 {ident}")));
+        match ident.as_str() {
+            "const" | "let" | "var" => cursor.parse_binding(env)?,
+            "function" => cursor.parse_function(env)?,
+            "return" => chains.extend(cursor.parse_invocation(env)?),
+            "cy" => chains.push(cursor.parse_chain(env)?),
+            _ => chains.extend(cursor.finish_invocation(&ident, env)?),
         }
-        chains.push(cursor.parse_chain()?);
     }
     Ok(chains)
 }
 
 impl<'a> Cursor<'a> {
-    fn parse_chain(&mut self) -> Result<Vec<Call>, String> {
+    fn parse_invocation(&mut self, env: &mut Env) -> Result<Vec<Vec<Call>>, String> {
+        self.skip_ws();
+        let ident = self.read_ident().ok_or_else(|| self.err("期望 cy 命令"))?;
+        if ident == "cy" {
+            return Ok(vec![self.parse_chain(env)?]);
+        }
+        self.finish_invocation(&ident, env)
+    }
+
+    fn finish_invocation(&mut self, name: &str, env: &Env) -> Result<Vec<Vec<Call>>, String> {
+        self.skip_ws();
+        let _ = self.capture_balanced('(', ')')?;
+        let mut body = env
+            .functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| self.err(&format!("不支持的语句 {name}")))?;
+        self.skip_ws();
+        if self.peek() == Some('.') {
+            let extra = self.parse_chain(env)?;
+            if let Some(last) = body.last_mut() {
+                last.extend(extra);
+            } else {
+                body.push(extra);
+            }
+        }
+        self.skip_ws();
+        let _ = self.eat(';');
+        Ok(body)
+    }
+
+    fn parse_chain(&mut self, env: &Env) -> Result<Vec<Call>, String> {
         let mut calls = Vec::new();
         loop {
             self.skip_ws();
@@ -525,12 +882,16 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             self.skip_ws();
-            self.expect('(')?;
-            let args = self.parse_args()?;
-            self.skip_ws();
-            self.expect(')')?;
-            check_arity(&method, &args).map_err(|message| self.err(&message))?;
-            calls.push(Call { method, args });
+            if matches!(method.as_str(), "then" | "window" | "task") {
+                let _ = self.capture_balanced('(', ')')?;
+            } else {
+                self.expect('(')?;
+                let args = self.parse_args(env)?;
+                self.skip_ws();
+                self.expect(')')?;
+                check_arity(&method, &args).map_err(|message| self.err(&message))?;
+                calls.push(Call { method, args });
+            }
             self.skip_ws();
             if self.peek() != Some('.') {
                 break;
@@ -539,7 +900,7 @@ impl<'a> Cursor<'a> {
         Ok(calls)
     }
 
-    fn parse_args(&mut self) -> Result<Vec<String>, String> {
+    fn parse_args(&mut self, env: &Env) -> Result<Vec<String>, String> {
         let mut args = Vec::new();
         loop {
             self.skip_ws();
@@ -553,7 +914,10 @@ impl<'a> Cursor<'a> {
                     break;
                 }
             }
-            args.push(self.parse_arg()?);
+            let arg = self.parse_arg(env)?;
+            if arg != SKIP_ARG {
+                args.push(arg);
+            }
         }
         Ok(args)
     }
@@ -561,14 +925,15 @@ impl<'a> Cursor<'a> {
 
 fn check_arity(method: &str, args: &[String]) -> Result<(), String> {
     let valid = match method {
-        "visit" | "get" | "type" | "find" | "filter" | "eq" | "select" | "go" | "wait" => {
-            args.len() == 1
-        }
+        "visit" | "get" | "type" | "find" | "filter" | "eq" | "select" | "go" | "wait" | "as"
+        | "getCookie" | "trigger" => args.len() == 1,
+        "intercept" => args.len() == 2 || args.len() == 3,
+        "invoke" | "setCookie" => args.len() == 2,
         "contains" => args.len() == 1 || args.len() == 2,
         "location" => args.len() <= 1,
         "click" | "dblclick" | "rightclick" | "clear" | "check" | "uncheck" | "focus"
         | "blur" | "scrollIntoView" | "submit" | "reload" | "title" | "url" | "first"
-        | "last" => args.is_empty(),
+        | "last" | "clearCookies" | "clearLocalStorage" => args.is_empty(),
         "viewport" => args.len() == 2,
         "should" | "and" => (1..=3).contains(&args.len()),
         _ => return Err(format!("不支持的命令 {method}")),
@@ -578,6 +943,64 @@ fn check_arity(method: &str, args: &[String]) -> Result<(), String> {
     } else {
         Err(format!("{method} 的参数数量不正确"))
     }
+}
+
+fn reply_in(source: &str) -> Option<(usize, String)> {
+    let mut cursor = Cursor {
+        src: source,
+        i: 0,
+        end: source.len(),
+    };
+    let env = Env {
+        bindings: HashMap::new(),
+        functions: HashMap::new(),
+    };
+    while cursor.i < cursor.end {
+        if cursor.rest().starts_with("//") || cursor.rest().starts_with("/*") {
+            cursor.skip_ws();
+            continue;
+        }
+        if cursor.at_string() {
+            cursor.skip_string().ok()?;
+            continue;
+        }
+        if cursor.rest().starts_with("reply") {
+            let after = cursor.i + "reply".len();
+            let next = source[after..].chars().next();
+            if next.is_some_and(|ch| is_ident_char(ch)) {
+                cursor.i = after;
+                continue;
+            }
+            cursor.i = after;
+            cursor.skip_ws();
+            if cursor.peek() != Some('(') {
+                continue;
+            }
+            cursor.bump();
+            let value = cursor.parse_js_value(&env).ok()?;
+            cursor.skip_ws();
+            if cursor.peek() == Some(')') {
+                cursor.bump();
+            }
+            return Some((cursor.i, value.to_string()));
+        }
+        let ch = source[cursor.i..].chars().next()?;
+        cursor.i += ch.len_utf8();
+    }
+    None
+}
+
+fn is_option_bag(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    !map.is_empty()
+        && map.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "timeout" | "force" | "log" | "multiple" | "withinSubject"
+            )
+        })
 }
 
 fn is_ident_start(ch: char) -> bool {
@@ -649,5 +1072,71 @@ mod tests {
         let source = r#"it('括号', () => { cy.get('a}b').should('contain', '}') })"#;
         let tests = parse_spec(source).unwrap();
         assert_eq!(tests[0].commands[0][0].args, vec!["a}b".to_string()]);
+    }
+
+    #[test]
+    fn inlines_const_and_helper_functions() {
+        let source = r#"
+            const KEY = 'abc'
+            function mockConfig() {
+              cy.intercept('GET', '/api/config', { statusCode: 200, body: { code: 200, data: KEY } }).as('sysConfig')
+            }
+            function pane() { return cy.get('.pane').filter(':visible') }
+            describe('登录', () => {
+              beforeEach(() => { mockConfig() })
+              it('输入', () => {
+                const field = 'input[name=user]'
+                cy.get(field).invoke('val', 'admin').trigger('input')
+                pane().contains('button', '登录', { timeout: 20000 }).click({ force: true })
+                cy.window().then((win) => { cy.task('log', win.location.href) })
+              })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        assert_eq!(tests[0].before_each[0][0].method, "intercept");
+        assert_eq!(tests[0].before_each[0][1].method, "as");
+        assert!(tests[0].before_each[0][0].args[2].contains("abc"));
+        assert_eq!(tests[0].commands[0][0].args, vec!["input[name=user]".to_string()]);
+        assert_eq!(tests[0].commands[0][1].method, "invoke");
+        assert_eq!(tests[0].commands[1][0].method, "get");
+        assert_eq!(tests[0].commands[1][2].method, "contains");
+        assert_eq!(tests[0].commands[1].last().unwrap().method, "click");
+    }
+
+    #[test]
+    fn parses_login_explore_r11() {
+        let path = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e/login-explore-r11.cy.js";
+        let source = std::fs::read_to_string(path).expect("r11");
+        let tests = parse_spec(&source).expect("r11 应能解析");
+        assert_eq!(tests.len(), 6);
+        assert!(tests[0].before_each.iter().any(|chain| {
+            chain.iter().any(|call| call.method == "intercept")
+        }));
+        assert!(tests[0].commands.iter().any(|chain| {
+            chain.iter().any(|call| call.method == "invoke")
+        }));
+        assert!(tests[5].commands.iter().any(|chain| {
+            chain.iter().any(|call| call.method == "getCookie" && call.args[0] == "Admin-Token")
+        }));
+    }
+
+    #[test]
+    fn parses_login_explore_r16() {
+        let path = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e/login-explore-r16.cy.js";
+        let source = std::fs::read_to_string(path).expect("r16");
+        let tests = parse_spec(&source).expect("r16 应能解析");
+        assert_eq!(tests.len(), 5);
+        let reply = &tests[1].commands[0][0];
+        assert_eq!(reply.method, "intercept");
+        assert!(reply.args[2].contains("\"data\":\"1\""));
+        let contains = tests[1]
+            .commands
+            .iter()
+            .flatten()
+            .find(|call| call.method == "contains")
+            .unwrap();
+        assert!(contains.args[1].starts_with('\u{2}'));
+        assert!(contains.args[1].contains("确"));
+        assert!(tests[0].commands.iter().flatten().any(|call| call.method == "intercept"));
     }
 }

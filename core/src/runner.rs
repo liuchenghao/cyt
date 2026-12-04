@@ -142,6 +142,11 @@ pub fn run_project(options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<Run
                 break;
             }
             Err(StepError::Failed(message)) => {
+                let id = bump(&mut next_id);
+                emit(
+                    report,
+                    event(id, "test", "failed", spec, "运行中断", "", &message),
+                );
                 summary.failed += 1;
                 summary.tests.push(TestResult {
                     spec: spec.clone(),
@@ -149,7 +154,6 @@ pub fn run_project(options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<Run
                     status: "failed".into(),
                     error: Some(message),
                 });
-                break;
             }
         }
     }
@@ -325,7 +329,43 @@ fn apply_call(
             session.go(history_delta(&call.args[0])?).map_err(classify)?;
             Ok(())
         }
-        "wait" => wait_ms(&call.args[0], stop),
+        "wait" => {
+            if let Some(alias) = call.args[0].strip_prefix('@') {
+                session.wait_alias(alias, stop).map_err(classify)
+            } else {
+                wait_ms(&call.args[0], stop)
+            }
+        }
+        "intercept" => {
+            let body = call.args.get(2).map(String::as_str).unwrap_or("{}");
+            session
+                .stub(&call.args[0], &call.args[1], body)
+                .map_err(classify)?;
+            *subject = None;
+            Ok(())
+        }
+        "as" => session.alias_last(&call.args[0]).map_err(classify),
+        "clearCookies" => session.clear_cookies().map_err(classify),
+        "clearLocalStorage" => session.clear_storage().map_err(classify),
+        "setCookie" => session
+            .set_cookie(&call.args[0], &call.args[1])
+            .map_err(classify),
+        "getCookie" => {
+            *subject = Some(Subject::Cookie(call.args[0].clone()));
+            Ok(())
+        }
+        "invoke" => {
+            if call.args[0] != "val" {
+                return Err(StepError::Failed(format!("不支持 invoke {}", call.args[0])));
+            }
+            act(session, require_element(subject)?, "set", &call.args[1], stop)
+        }
+        "trigger" => {
+            if !matches!(call.args[0].as_str(), "input" | "change") {
+                return Err(StepError::Failed(format!("不支持 trigger {}", call.args[0])));
+            }
+            act(session, require_element(subject)?, &call.args[0], "", stop)
+        }
         "viewport" => {
             let width = number_arg(&call.args[0])?;
             let height = number_arg(&call.args[1])?;
@@ -427,7 +467,12 @@ fn contains_subject(call: &Call, current: Option<&Subject>) -> Subject {
         [text] => {
             if let Some(Subject::Element(locator)) = current {
                 let mut next = locator.clone();
-                next.inner_text = Some(text.clone());
+                let (text, text_regex) = match text.strip_prefix('\u{2}') {
+                    Some(pattern) => (pattern.to_string(), true),
+                    None => (text.clone(), false),
+                };
+                next.inner_text = Some(text);
+                next.text_regex = text_regex;
                 next.index = None;
                 Subject::Element(next)
             } else {
@@ -491,7 +536,7 @@ fn assert_should(
     let chainer = call.args[0].as_str();
     let expected = call.args.get(1).map(String::as_str);
     let third = call.args.get(2).map(String::as_str);
-    if matches!(chainer, "be.visible" | "exist" | "not.exist" | "be.disabled" | "be.enabled" | "be.checked" | "not.be.checked" | "be.empty" | "not.be.empty")
+    if matches!(chainer, "be.visible" | "exist" | "not.exist" | "be.null" | "be.disabled" | "be.enabled" | "be.checked" | "not.be.checked" | "be.empty" | "not.be.empty")
         && expected.is_some()
     {
         return Err(StepError::Failed("这个断言不接受第二个参数".into()));
@@ -510,6 +555,17 @@ fn assert_should(
     let expected = expected.unwrap_or("").to_string();
     let third = third.unwrap_or("").to_string();
     let chainer = chainer.to_string();
+    if let Subject::Cookie(name) = &subject {
+        let name = name.clone();
+        let chainer = chainer.clone();
+        let expected = expected.clone();
+        return poll(
+            stop,
+            || session.cookie(&name).map_err(classify),
+            |value| judge_cookie(&chainer, &expected, value.as_deref()),
+        )
+        .map(|_| ());
+    }
     if let Subject::Page(key) = subject {
         let key = key.clone();
         return poll(
@@ -576,6 +632,24 @@ fn judge(chainer: &str, expected: &str, third: &str, state: &QueryState) -> Atte
         Attempt::Done
     } else {
         Attempt::Retry(failure_reason(chainer, expected, third, state))
+    }
+}
+
+fn judge_cookie(chainer: &str, expected: &str, actual: Option<&str>) -> Attempt {
+    let ok = match chainer {
+        "exist" => actual.is_some(),
+        "be.null" | "not.exist" => actual.is_none(),
+        "eq" | "have.text" => actual == Some(expected),
+        "contain" | "include" => actual.unwrap_or("").contains(expected),
+        _ => return Attempt::Fail(format!("这个值不支持断言 {chainer}")),
+    };
+    if ok {
+        Attempt::Done
+    } else {
+        Attempt::Retry(match actual {
+            Some(value) => format!("cookie 是「{value}」"),
+            None => "cookie 不存在".into(),
+        })
     }
 }
 
@@ -812,5 +886,59 @@ mod tests {
         assert_eq!(summary.passed, 5, "{summary:?}");
         assert_eq!(summary.failed, 1, "{summary:?}");
         assert!(!summary.cancelled);
+    }
+
+    #[test]
+    #[ignore = "需要本机 127.0.0.1:8888 上的登录应用"]
+    fn login_r11_against_local_app() {
+        let browser = browsers()
+            .into_iter()
+            .find(|item| item.name == "chrome")
+            .expect("本机需要 Chrome");
+        let summary = run_project(
+            RunOptions {
+                project: PathBuf::from("/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front"),
+                specs: vec!["cypress/e2e/login-explore-r11.cy.js".into()],
+                browser: PathBuf::from(browser.path),
+                headless: true,
+                base_url: Some("http://127.0.0.1:8888".into()),
+                stop: Arc::new(AtomicBool::new(false)),
+                pid: Arc::new(Mutex::new(None)),
+            },
+            &|event| {
+                if event.status != "passed" && event.status != "running" {
+                    println!("{} {} {} {}", event.phase, event.test, event.command, event.detail);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.failed, 0, "{summary:?}");
+    }
+
+    #[test]
+    #[ignore = "需要本机 127.0.0.1:8888 上的登录应用"]
+    fn login_r16_against_local_app() {
+        let browser = browsers()
+            .into_iter()
+            .find(|item| item.name == "chrome")
+            .expect("本机需要 Chrome");
+        let summary = run_project(
+            RunOptions {
+                project: PathBuf::from("/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front"),
+                specs: vec!["cypress/e2e/login-explore-r16.cy.js".into()],
+                browser: PathBuf::from(browser.path),
+                headless: true,
+                base_url: Some("http://127.0.0.1:8888".into()),
+                stop: Arc::new(AtomicBool::new(false)),
+                pid: Arc::new(Mutex::new(None)),
+            },
+            &|event| {
+                if event.status != "passed" && event.status != "running" {
+                    println!("{} {} {} {}", event.phase, event.test, event.command, event.detail);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.failed, 0, "{summary:?}");
     }
 }
