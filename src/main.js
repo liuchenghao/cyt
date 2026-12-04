@@ -97,7 +97,7 @@ metrics.append(passed, failed, statusCard)
 
 const panel = el('section', 'panel')
 const panelHead = el('div', 'panel-head')
-panelHead.append(el('h2', null, '日志'), el('span', 'hint', '默认收起。点箭头展开，点运行才会跑并打开页面'))
+panelHead.append(el('h2', null, '日志'), el('span', 'hint', '点一行展开或收起，点运行才执行，前置步骤会一起跑'))
 const log = el('div', 'log')
 const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
@@ -129,6 +129,7 @@ function syncRun() {
   specCount.textContent = boxes.length ? `${selected}/${boxes.length}` : '0'
   allBtn.textContent = boxes.length && selected === boxes.length ? '取消' : '全选'
   if (!state.running) runBtn.disabled = selected === 0 || browserSelect.options.length === 0
+  for (const button of log.querySelectorAll('.run')) button.disabled = state.running
 }
 
 function selectedSpecs() {
@@ -254,14 +255,27 @@ function rowFor(event, kind) {
       ev.stopPropagation()
       toggleFold(node, fold)
     })
+    node.addEventListener('click', (ev) => {
+      if (ev.target.closest('.run')) return
+      toggleFold(node, fold)
+    })
     const line = el('span', 'line')
-    node.append(el('span', 'rail'), fold, el('span', 'tag'), line)
+    const play = el('button', 'run', '运行')
+    play.type = 'button'
+    play.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      runRow(node)
+    })
+    node.append(el('span', 'rail'), fold, el('span', 'tag'), line, play)
     nodes.set(event.id, node)
     const group = ensureGroup(event)
     if (kind === 'case') {
       const steps = group.querySelector('.steps')
       group.insertBefore(node, steps)
-      if (!event.test) fold.classList.add('idle')
+      if (!event.test) {
+        fold.classList.add('idle')
+        play.classList.add('idle')
+      }
     } else {
       const steps = group.querySelector('.steps')
       steps.append(node)
@@ -271,6 +285,90 @@ function rowFor(event, kind) {
   paint(node, event, kind)
   if (kind === 'case') setGroupOpen(node.parentElement, event.status === 'running')
   if (!state.pinning) log.scrollTop = log.scrollHeight
+}
+
+async function runRow(node) {
+  if (!state.project || state.running) return
+  const spec = node.dataset.spec
+  const test = node.dataset.test
+  if (!spec || !test) return
+  const command = node.classList.contains('cmd') ? Number(node.dataset.index || '0') : 0
+  for (const item of log.querySelectorAll('.picked, .later, .running')) {
+    item.classList.remove('picked', 'later', 'running')
+  }
+  node.classList.add('picked')
+  const group = node.closest('.group')
+  setGroupOpen(group, true)
+  state.running = true
+  state.pinning = true
+  state.pinCursor = 0
+  runBtn.disabled = true
+  stopBtn.disabled = false
+  syncRun()
+  setBanner('正在运行这一条，前置步骤会一起执行', 'ok')
+  setStatus('运行中', 'running')
+  try {
+    const summary = await call('run_specs', {
+      request: {
+        project: state.project.root,
+        specs: [spec],
+        browser: browserSelect.value,
+        headless: modeSelect.value === 'headless',
+        baseUrl: baseInput.value.trim() || null,
+        untilSpec: spec,
+        untilTest: test,
+        untilCommand: command,
+        keepOpen: modeSelect.value !== 'headless',
+      },
+    })
+    if (group && node.classList.contains('cmd') && !summary.cancelled && !summary.failed) {
+      let after = false
+      for (const row of group.querySelectorAll('.cmd')) {
+        if (after) row.classList.add('later')
+        if (row === node) after = true
+      }
+    }
+    if (summary.cancelled) {
+      setBanner('已停止', 'bad')
+      setStatus('已停止', '')
+    } else if (summary.failed) {
+      setBanner('没能跑到这一条', 'bad')
+      setStatus('有失败', 'bad')
+    } else {
+      setBanner('已停在这一条', 'ok')
+      setStatus('已停下', 'running')
+    }
+  } catch (error) {
+    setError(String(error))
+    setStatus('已中断', 'bad')
+  } finally {
+    state.running = false
+    state.pinning = false
+    stopBtn.disabled = true
+    syncRun()
+  }
+}
+
+function applyPin(event) {
+  if (event.phase === 'test') {
+    const group = groups.get(groupKey(event))
+    const row = group?.querySelector('.case')
+    if (!row) return
+    paint(row, event, 'case')
+    setGroupOpen(group, true)
+    return
+  }
+  if (event.phase !== 'command') return
+  const group = groups.get(groupKey(event))
+  const rows = group ? [...group.querySelectorAll('.cmd')] : []
+  if (event.status === 'running') {
+    const row = rows[state.pinCursor]
+    state.pinCursor += 1
+    if (row) paint(row, event, 'cmd')
+    return
+  }
+  const row = rows[Math.max(state.pinCursor - 1, 0)]
+  if (row) paint(row, event, 'cmd')
 }
 
 function statusText(status) {
@@ -382,6 +480,10 @@ stopBtn.addEventListener('click', () => {
 function applyEvent(event) {
   if (!event) return
   if (event.phase === 'base' && event.detail) baseInput.value = event.detail
+  if (state.pinning) {
+    applyPin(event)
+    return
+  }
   if (event.phase === 'test') rowFor(event, 'case')
   if (event.phase === 'command') rowFor(event, 'cmd')
 }
