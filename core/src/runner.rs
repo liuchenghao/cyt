@@ -299,14 +299,15 @@ fn exec_chain(
     next_id: &mut u64,
 ) -> Result<(), StepError> {
     let mut subject: Option<Subject> = None;
-    for call in chain {
+    for (index, call) in chain.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(StepError::Stopped);
         }
         let id = bump(next_id);
         let label = format_call(call);
+        let defer_exist = chain.get(index + 1).is_some_and(expects_absence);
         emit(report, event(id, "command", "running", spec, title, &label, ""));
-        match apply_call(session, base_url, call, &mut subject, stop) {
+        match apply_call(session, base_url, call, &mut subject, stop, defer_exist) {
             Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, "")),
             Err(StepError::Stopped) => {
                 emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
@@ -321,12 +322,18 @@ fn exec_chain(
     Ok(())
 }
 
+fn expects_absence(call: &Call) -> bool {
+    matches!(call.method.as_str(), "should" | "and")
+        && call.args.first().map(String::as_str) == Some("not.exist")
+}
+
 fn apply_call(
     session: &mut ChromeSession,
     base_url: &str,
     call: &Call,
     subject: &mut Option<Subject>,
     stop: &AtomicBool,
+    defer_exist: bool,
 ) -> Result<(), StepError> {
     match call.method.as_str() {
         "visit" => {
@@ -406,15 +413,27 @@ fn apply_call(
         }
         "get" => {
             *subject = Some(Subject::Element(Locator::css(call.args[0].clone())));
-            wait_found(session, subject.as_ref().unwrap(), stop)
+            if defer_exist {
+                Ok(())
+            } else {
+                wait_found(session, subject.as_ref().unwrap(), stop)
+            }
         }
         "contains" => {
             *subject = Some(contains_subject(call, subject.as_ref()));
-            wait_found(session, subject.as_ref().unwrap(), stop)
+            if defer_exist {
+                Ok(())
+            } else {
+                wait_found(session, subject.as_ref().unwrap(), stop)
+            }
         }
         "find" | "filter" | "eq" | "first" | "last" => {
             refine(subject, call)?;
-            wait_found(session, subject.as_ref().unwrap(), stop)
+            if defer_exist {
+                Ok(())
+            } else {
+                wait_found(session, subject.as_ref().unwrap(), stop)
+            }
         }
         "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "focus" | "blur" | "submit" => {
             act(session, require_element(subject)?, call.method.as_str(), "", stop)

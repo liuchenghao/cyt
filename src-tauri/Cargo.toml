@@ -24,4 +24,4 @@ objc2 = "0.6.5"
 block2 = "0.6"
 objc2-app-kit = { version = "0.3.2", features = ["NSScreen", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", features = ["NSGeometry", "NSString", "NSError"] }
-objc2-web-kit = { version = "0.3.2", features = ["block2", "objc2-app-kit"] }
+objc2-web-kit = { version = "0.3.2", features = ["block2", "objc2-app-kit", "WKUserScript"] }

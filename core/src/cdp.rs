@@ -540,7 +540,17 @@ impl ChromeSession {
 
     pub(crate) fn stub(&mut self, method: &str, pattern: &str, raw: &str) -> Result<(), String> {
         if self.script.is_some() {
-            return Err("系统 WebView 不能拦截网络请求".into());
+            let (status, body) = split_stub(raw);
+            self.routes.push(Route {
+                method: method.to_string(),
+                pattern: pattern.to_string(),
+                status,
+                body,
+                alias: String::new(),
+                hits: 0,
+                waited: 0,
+            });
+            return self.publish_script_routes();
         }
         if self.context.is_some() && !self.fetch_on {
             self.call(
@@ -580,6 +590,46 @@ impl ChromeSession {
             .last_mut()
             .ok_or("as 前面没有 intercept")?;
         route.alias = alias;
+        if self.script.is_some() {
+            return self.publish_script_routes();
+        }
+        Ok(())
+    }
+
+    fn publish_script_routes(&mut self) -> Result<(), String> {
+        let payload = serde_json::to_string(
+            &self
+                .routes
+                .iter()
+                .map(|route| {
+                    json!({
+                        "method": route.method,
+                        "pattern": route.pattern,
+                        "status": route.status,
+                        "body": route.body,
+                        "alias": route.alias,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|err| err.to_string())?;
+        self.eval(&format!("\u{1}{payload}"))?;
+        Ok(())
+    }
+
+    fn absorb_hits(&mut self) -> Result<(), String> {
+        let value = self.eval(
+            "(function(){ var list = window.__cypressTauriHits || []; window.__cypressTauriHits = []; return list; })()",
+        )?;
+        let Some(list) = value.as_array() else {
+            return Ok(());
+        };
+        for item in list {
+            let Some(alias) = item.as_str() else { continue };
+            if let Some(route) = self.routes.iter_mut().rev().find(|route| route.alias == alias) {
+                route.hits += 1;
+            }
+        }
         Ok(())
     }
 
@@ -591,6 +641,9 @@ impl ChromeSession {
             }
             if Instant::now() > deadline {
                 return Err(format!("等待 @{alias} 超时"));
+            }
+            if self.script.is_some() {
+                self.absorb_hits()?;
             }
             let state = self
                 .routes

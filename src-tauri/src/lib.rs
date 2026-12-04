@@ -95,12 +95,15 @@ fn verify_browser(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn run_specs(
+async fn run_specs(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     request: RunRequest,
 ) -> Result<RunSummary, String> {
-    execute_run(Some(&app), state.inner(), request)
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || execute_run(Some(&app), &state, request))
+        .await
+        .map_err(|err| format!("运行中断: {err}"))?
 }
 
 #[tauri::command]
@@ -196,6 +199,9 @@ fn open_aut_window(app: &AppHandle, headless: bool) -> Result<WebviewWindow, Str
 fn eval_in_window(window: &WebviewWindow, expression: &str) -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(payload) = expression.strip_prefix('\u{1}') {
+            return install_route_script(window, payload);
+        }
         eval_webkit(window, expression)
     }
     #[cfg(not(target_os = "macos"))]
@@ -213,7 +219,9 @@ fn eval_webkit(window: &WebviewWindow, expression: &str) -> Result<Value, String
     use objc2_web_kit::WKWebView;
 
     let source = serde_json::to_string(expression).map_err(|err| err.to_string())?;
-    let script = format!("JSON.stringify((function(){{ return eval({source}); }})())");
+    let script = format!(
+        "JSON.stringify((function(){{ var value = eval({source}); return value === undefined ? null : value; }})())"
+    );
     let (sender, receiver) = mpsc::channel();
     window
         .with_webview(move |webview| {
@@ -250,6 +258,149 @@ fn decode_js(value: *mut objc2::runtime::AnyObject, error: *mut objc2_foundation
         let text = text.to_string();
         Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn install_route_script(window: &WebviewWindow, payload: &str) -> Result<Value, String> {
+    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2_foundation::NSString;
+    use objc2_web_kit::{WKUserContentController, WKUserScript, WKUserScriptInjectionTime};
+
+    let source = route_hook(payload);
+    let (sender, receiver) = mpsc::channel();
+    window
+        .with_webview(move |webview| {
+            let pointer = webview.controller() as *mut WKUserContentController;
+            if pointer.is_null() {
+                let _ = sender.send(Err("没有 WebView 脚本控制器".into()));
+                return;
+            }
+            let result = unsafe {
+                let Some(marker) = MainThreadMarker::new() else {
+                    let _ = sender.send(Err("拦截脚本不在主线程".into()));
+                    return;
+                };
+                let controller = &*pointer;
+                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(marker),
+                    &NSString::from_str(&source),
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                );
+                controller.removeAllUserScripts();
+                controller.addUserScript(&script);
+                Ok(Value::Null)
+            };
+            let _ = sender.send(result);
+        })
+        .map_err(|err| err.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "安装拦截脚本超时".to_string())?
+}
+
+fn route_hook(payload: &str) -> String {
+    format!(
+        r#"(function() {{
+  var stubs = {payload};
+  function matches(pattern, url) {{
+    pattern = String(pattern || '').trim().replace(/^\*\*\/?/, '').replace(/^\*/, '').replace(/\*$/, '');
+    return pattern.length > 0 && String(url).indexOf(pattern) !== -1;
+  }}
+  function take(method, url) {{
+    method = String(method || 'GET').toUpperCase();
+    for (var i = stubs.length - 1; i >= 0; i--) {{
+      var stub = stubs[i];
+      if (String(stub.method || 'GET').toUpperCase() === method && matches(stub.pattern, url)) {{
+        if (stub.alias) {{
+          window.__cypressTauriHits = window.__cypressTauriHits || [];
+          window.__cypressTauriHits.push(stub.alias);
+        }}
+        return stub;
+      }}
+    }}
+    return null;
+  }}
+  var origFetch = window.fetch;
+  if (origFetch) {{
+    window.fetch = function(input, init) {{
+      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      var method = (init && init.method) || (input && input.method) || 'GET';
+      var stub = take(method, url);
+      if (!stub) return origFetch.apply(this, arguments);
+      return Promise.resolve(new Response(stub.body, {{ status: stub.status, headers: {{ 'Content-Type': 'application/json' }} }}));
+    }};
+  }}
+  var Real = window.XMLHttpRequest;
+  window.XMLHttpRequest = function() {{
+    var real = new Real();
+    var method = 'GET';
+    var url = '';
+    var listeners = {{}};
+    var api = {{
+      readyState: 0,
+      status: 0,
+      statusText: '',
+      responseText: '',
+      response: '',
+      responseType: '',
+      open: function(nextMethod, nextUrl) {{
+        method = nextMethod;
+        url = String(nextUrl);
+        return real.open.apply(real, arguments);
+      }},
+      setRequestHeader: function() {{ return real.setRequestHeader.apply(real, arguments); }},
+      abort: function() {{ return real.abort(); }},
+      getAllResponseHeaders: function() {{
+        return api._stub ? 'content-type: application/json\r\n' : real.getAllResponseHeaders();
+      }},
+      getResponseHeader: function(name) {{
+        if (api._stub && String(name).toLowerCase() === 'content-type') return 'application/json';
+        return real.getResponseHeader(name);
+      }},
+      addEventListener: function(name, fn) {{
+        real.addEventListener(name, fn);
+        (listeners[name] = listeners[name] || []).push(fn);
+      }},
+      removeEventListener: function(name, fn) {{
+        real.removeEventListener(name, fn);
+        listeners[name] = (listeners[name] || []).filter(function(item) {{ return item !== fn; }});
+      }},
+      dispatchEvent: function(event) {{
+        var list = listeners[event.type] || [];
+        for (var i = 0; i < list.length; i++) list[i].call(api, event);
+        if (event.type === 'readystatechange' && typeof api._ready === 'function') api._ready.call(api, event);
+        var handler = api['on' + event.type];
+        if (event.type !== 'readystatechange' && typeof handler === 'function') handler.call(api, event);
+      }},
+      send: function(body) {{
+        var stub = take(method, url);
+        if (!stub) return real.send.apply(real, arguments);
+        api._stub = stub;
+        var text = stub.body == null ? '' : String(stub.body);
+        var parsed = text;
+        try {{ parsed = JSON.parse(text); }} catch (error) {{}}
+        setTimeout(function() {{
+          api.readyState = 4;
+          api.status = stub.status;
+          api.statusText = 'OK';
+          api.responseText = text;
+          api.response = api.responseType === 'json' ? parsed : text;
+          api.dispatchEvent({{ type: 'readystatechange' }});
+          api.dispatchEvent({{ type: 'load' }});
+          api.dispatchEvent({{ type: 'loadend' }});
+        }}, 0);
+      }}
+    }};
+    Object.defineProperty(api, 'onreadystatechange', {{
+      configurable: true,
+      get: function() {{ return api._ready || null; }},
+      set: function(fn) {{ real.onreadystatechange = fn; api._ready = fn; }}
+    }});
+    return api;
+  }};
+}})();"#
+    )
 }
 
 fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent) {

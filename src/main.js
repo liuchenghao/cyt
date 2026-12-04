@@ -103,7 +103,7 @@ const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
 const banner = el('p', 'banner')
 panel.append(panelHead, banner, log)
-const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 不能拦截网络请求。不含组件测试、时间旅行和 Cypress Cloud。')
+const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 只能拦截页面里的 fetch 和 XHR。不含组件测试、时间旅行和 Cypress Cloud。')
 main.append(bar, metrics, panel, note)
 
 const state = { project: null, running: false }
