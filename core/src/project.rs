@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use regex::Regex;
 use serde::Serialize;
@@ -9,6 +10,8 @@ use serde::Serialize;
 pub struct Browser {
     pub name: String,
     pub path: String,
+    pub version: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,32 +32,74 @@ const CONFIG_FILES: [&str; 4] = [
     "cypress.config.cjs",
 ];
 
+pub(crate) fn webkit_version() -> String {
+    let output = Command::new("/usr/bin/defaults")
+        .args([
+            "read",
+            "/System/Library/Frameworks/WebKit.framework/Resources/Info.plist",
+            "CFBundleShortVersionString",
+        ])
+        .output();
+    let Ok(output) = output else {
+        return String::new();
+    };
+    String::from_utf8(output.stdout).unwrap_or_default().trim().to_string()
+}
+
+fn webview_browser() -> Browser {
+    Browser {
+        name: "webview".into(),
+        path: "webview://tauri".into(),
+        version: webkit_version(),
+        label: "WebView".into(),
+    }
+}
+
 pub fn browsers() -> Vec<Browser> {
+    let mut found = vec![webview_browser()];
+    found.extend(
     [
-        (
-            "chrome",
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        ),
-        (
-            "chrome-canary",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-        ),
-        (
-            "chromium",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ),
-        (
-            "edge",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ),
+        ("chrome", "Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ("chrome-canary", "Chrome Canary", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+        ("chromium", "Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ("edge", "Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ("brave", "Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ("firefox", "Firefox", "/Applications/Firefox.app/Contents/MacOS/firefox"),
+        ("firefox-dev", "Firefox Developer", "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox"),
+        ("firefox-nightly", "Firefox Nightly", "/Applications/Firefox Nightly.app/Contents/MacOS/firefox"),
     ]
     .into_iter()
-    .filter(|(_, path)| Path::new(path).is_file())
-    .map(|(name, path)| Browser {
-        name: name.to_string(),
-        path: path.to_string(),
+    .filter(|(_, _, path)| Path::new(path).is_file())
+    .map(|(name, title, path)| {
+        let version = bundle_version(Path::new(path));
+        let label = if version.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} {version}")
+        };
+        Browser {
+            name: name.to_string(),
+            path: path.to_string(),
+            version,
+            label,
+        }
     })
-    .collect()
+    );
+    found
+}
+
+fn bundle_version(executable: &Path) -> String {
+    let Some(plist) = executable.parent().and_then(|dir| dir.parent()).map(|dir| dir.join("Info.plist")) else {
+        return String::new();
+    };
+    let output = Command::new("/usr/bin/defaults")
+        .args(["read", &plist.to_string_lossy(), "CFBundleShortVersionString"])
+        .output();
+    let Ok(output) = output else {
+        return String::new();
+    };
+    let text = String::from_utf8(output.stdout).unwrap_or_default();
+    text.split(['.', ' ']).next().unwrap_or("").trim().to_string()
 }
 
 pub fn example_project() -> Result<PathBuf, String> {

@@ -12,13 +12,14 @@ use cypress_core::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 struct AppState {
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     pid: Arc<Mutex<Option<u32>>>,
     events: EventBus,
+    app: Mutex<Option<AppHandle>>,
 }
 
 struct EventBus {
@@ -117,6 +118,20 @@ fn execute_run(
     }
     let _guard = RunningGuard(Arc::clone(&state.running));
     state.stop.store(false, Ordering::Relaxed);
+    let aut = if request.browser == "webview://tauri" {
+        let handle = app
+            .cloned()
+            .or_else(|| state.app.lock().ok().and_then(|slot| slot.clone()))
+            .ok_or("系统 WebView 需要桌面窗口")?;
+        Some(open_aut_window(&handle, request.headless)?)
+    } else {
+        None
+    };
+    let _closer = CloseOnDrop(aut.clone());
+    let page = aut.map(|window| {
+        Box::new(move |expression: &str| eval_in_window(&window, expression))
+            as Box<dyn FnMut(&str) -> Result<Value, String> + Send>
+    });
     run_project(
         RunOptions {
             project: Path::new(&request.project).to_path_buf(),
@@ -126,9 +141,115 @@ fn execute_run(
             base_url: request.base_url,
             stop: Arc::clone(&state.stop),
             pid: Arc::clone(&state.pid),
+            page,
         },
         &|event| publish(app, state, &event),
     )
+}
+
+struct CloseOnDrop(Option<WebviewWindow>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(window) = self.0.take() {
+            let _ = window.close();
+        }
+    }
+}
+
+fn open_aut_window(app: &AppHandle, headless: bool) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("aut") {
+        let _ = existing.close();
+    }
+    let (sender, receiver) = mpsc::channel();
+    let app_for_window = app.clone();
+    app.run_on_main_thread(move || {
+        let blank = match "about:blank".parse::<tauri::webview::Url>() {
+            Ok(url) => url,
+            Err(err) => {
+                let _ = sender.send(Err(err.to_string()));
+                return;
+            }
+        };
+        let built = WebviewWindowBuilder::new(&app_for_window, "aut", WebviewUrl::External(blank))
+            .title("被测页面")
+            .inner_size(1100.0, 800.0)
+            .visible(false)
+            .on_navigation(|_| true)
+            .build()
+            .map_err(|err| err.to_string());
+        if let Ok(window) = &built {
+            #[cfg(target_os = "macos")]
+            place_aut_window(window);
+            if !headless {
+                let _ = window.show();
+            }
+        }
+        let _ = sender.send(built);
+    })
+    .map_err(|err| err.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "创建 WebView 超时".to_string())?
+}
+
+fn eval_in_window(window: &WebviewWindow, expression: &str) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        eval_webkit(window, expression)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, expression);
+        Err("系统 WebView 目前只在 macOS 上运行".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn eval_webkit(window: &WebviewWindow, expression: &str) -> Result<Value, String> {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSError, NSString};
+    use objc2_web_kit::WKWebView;
+
+    let source = serde_json::to_string(expression).map_err(|err| err.to_string())?;
+    let script = format!("JSON.stringify((function(){{ return eval({source}); }})())");
+    let (sender, receiver) = mpsc::channel();
+    window
+        .with_webview(move |webview| {
+            let view = webview.inner() as *mut WKWebView;
+            if view.is_null() {
+                let _ = sender.send(Err("没有 WebView".into()));
+                return;
+            }
+            let javascript = NSString::from_str(&script);
+            let block = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+                let _ = sender.send(decode_js(value, error));
+            });
+            unsafe {
+                (*view).evaluateJavaScript_completionHandler(&javascript, Some(&block));
+            }
+        })
+        .map_err(|err| err.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "WebView 脚本超时".to_string())?
+}
+
+#[cfg(target_os = "macos")]
+fn decode_js(value: *mut objc2::runtime::AnyObject, error: *mut objc2_foundation::NSError) -> Result<Value, String> {
+    unsafe {
+        if !error.is_null() {
+            return Err((&*error).localizedDescription().to_string());
+        }
+        if value.is_null() {
+            return Ok(Value::Null);
+        }
+        let text: objc2::rc::Retained<objc2_foundation::NSString> =
+            objc2::msg_send![&*value, description];
+        let text = text.to_string();
+        Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
 }
 
 fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent) {
@@ -340,8 +461,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
     let browser = browsers()
         .into_iter()
-        .next()
-        .ok_or("没有找到 Chrome、Chromium 或 Edge")?;
+        .find(|item| item.path != "webview://tauri")
+        .ok_or("没有找到 Chrome 或 Firefox")?;
     let info = load_project(&project)?;
     println!("{} {}", browser.name, info.root);
     let summary = run_project(
@@ -353,6 +474,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             base_url: None,
             stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(Mutex::new(None)),
+            page: None,
         },
         &|event| {
             if event.phase == "test" && event.status != "running" {
@@ -382,6 +504,38 @@ fn place_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
     #[cfg(target_os = "macos")]
     place_on_main_screen(&window)?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn place_aut_window(window: &WebviewWindow) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Some(marker) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(screen) = NSScreen::mainScreen(marker) else {
+        return;
+    };
+    let visible = screen.visibleFrame();
+    let width = (visible.size.width - 160.0).clamp(640.0, 1100.0);
+    let height = (visible.size.height - 160.0).clamp(480.0, 800.0);
+    let frame = NSRect::new(
+        NSPoint::new(
+            visible.origin.x + visible.size.width - width - 36.0,
+            visible.origin.y + 36.0,
+        ),
+        NSSize::new(width, height),
+    );
+    let Ok(pointer) = window.ns_window() else {
+        return;
+    };
+    let pointer = pointer as *mut objc2_app_kit::NSWindow;
+    if pointer.is_null() {
+        return;
+    }
+    unsafe { &*pointer }.setFrame_display(frame, true);
 }
 
 #[cfg(target_os = "macos")]
@@ -432,6 +586,7 @@ pub fn run() {
         events: EventBus {
             listeners: Mutex::new(Vec::new()),
         },
+        app: Mutex::new(None),
     });
     start_bridge(Arc::clone(&state));
     tauri::Builder::default()
@@ -446,6 +601,11 @@ pub fn run() {
             stop_run
         ])
         .setup(|app| {
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                if let Ok(mut slot) = state.app.lock() {
+                    *slot = Some(app.handle().clone());
+                }
+            }
             place_main_window(app)?;
             Ok(())
         })

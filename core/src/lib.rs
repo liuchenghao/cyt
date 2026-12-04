@@ -1,5 +1,5 @@
 //! 独立重写的 Cypress `open` / `run` 主路径。
-//! 桌面壳由 Tauri 承担，规格在本机 Chrome 里通过调试协议执行。
+//! 桌面壳由 Tauri 承担。规格在系统 WebView、Chrome 或 Firefox 里执行。
 
 mod cdp;
 mod project;

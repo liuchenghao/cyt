@@ -178,7 +178,7 @@ input[readonly] { color: var(--muted); }
   flex-wrap: wrap;
 }
 
-.bar select { width: auto; min-width: 88px; background: transparent; }
+.bar select { width: auto; min-width: 128px; background: transparent; }
 
 .metrics {
   display: grid;

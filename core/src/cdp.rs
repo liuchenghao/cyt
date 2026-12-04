@@ -102,6 +102,8 @@ pub(crate) struct ChromeSession {
     fetch_on: bool,
     inbox: Vec<Value>,
     ignored: HashSet<u64>,
+    context: Option<String>,
+    script: Option<Box<dyn FnMut(&str) -> Result<Value, String> + Send>>,
 }
 
 impl ChromeSession {
@@ -119,26 +121,42 @@ impl ChromeSession {
         fs::create_dir_all(&profile).map_err(|err| err.to_string())?;
         let log_path = profile.join("chrome.log");
         let log_file = File::create(&log_path).map_err(|err| err.to_string())?;
+        let firefox = is_firefox(browser);
         let mut command = Command::new(browser);
-        command
-            .arg(format!("--remote-debugging-port={port}"))
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg("--remote-allow-origins=*")
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--disable-extensions")
-            .arg("--disable-popup-blocking")
-            .arg("--disable-translate")
-            .arg("--metrics-recording-only")
-            .arg("--no-service-autorun")
-            .arg("--password-store=basic")
-            .arg("--use-mock-keychain")
-            .arg("--window-size=1100,800");
-        if headless {
-            command.arg("--headless=new").arg("--disable-gpu");
+        if firefox {
+            command
+                .arg("--no-remote")
+                .arg("--profile")
+                .arg(&profile)
+                .arg("--remote-debugging-port")
+                .arg(port.to_string())
+                .arg("--remote-allow-hosts=127.0.0.1")
+                .arg("--width=1100")
+                .arg("--height=800");
+            if headless {
+                command.arg("--headless");
+            }
+        } else {
+            command
+                .arg(format!("--remote-debugging-port={port}"))
+                .arg("--remote-debugging-address=127.0.0.1")
+                .arg("--remote-allow-origins=*")
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .arg("--disable-background-networking")
+                .arg("--disable-sync")
+                .arg("--disable-extensions")
+                .arg("--disable-popup-blocking")
+                .arg("--disable-translate")
+                .arg("--metrics-recording-only")
+                .arg("--no-service-autorun")
+                .arg("--password-store=basic")
+                .arg("--use-mock-keychain")
+                .arg("--window-size=1100,800");
+            if headless {
+                command.arg("--headless=new").arg("--disable-gpu");
+            }
         }
         command
             .arg("about:blank")
@@ -158,21 +176,36 @@ impl ChromeSession {
         if let Ok(mut slot) = pid_slot.lock() {
             *slot = Some(pid);
         }
-        match attach(port) {
-            Ok((ws, version)) => Ok(Self {
-                ws: Some(ws),
-                child: Some(child),
-                pid,
-                profile,
-                pid_slot,
-                version,
-                id: 2,
-                stop,
-                routes: Vec::new(),
-                fetch_on: false,
-                inbox: Vec::new(),
-                ignored: HashSet::new(),
-            }),
+        let attached = if firefox {
+            attach_bidi(port).map(|ws| (ws, "Firefox".to_string()))
+        } else {
+            attach(port)
+        };
+        match attached {
+            Ok((ws, version)) => {
+                let mut session = Self {
+                    ws: Some(ws),
+                    child: Some(child),
+                    pid,
+                    profile,
+                    pid_slot,
+                    version,
+                    id: 2,
+                    stop,
+                    routes: Vec::new(),
+                    fetch_on: false,
+                    inbox: Vec::new(),
+                    ignored: HashSet::new(),
+                    context: None,
+                    script: None,
+                };
+                if firefox {
+                    if let Err(err) = session.start_bidi() {
+                        return Err(err);
+                    }
+                }
+                Ok(session)
+            }
             Err(err) => {
                 let log = tail(&log_path);
                 kill_group(pid);
@@ -186,7 +219,41 @@ impl ChromeSession {
         }
     }
 
+    pub(crate) fn from_script(
+        script: Box<dyn FnMut(&str) -> Result<Value, String> + Send>,
+        stop: Arc<AtomicBool>,
+        pid_slot: Arc<Mutex<Option<u32>>>,
+    ) -> Self {
+        Self {
+            ws: None,
+            child: None,
+            pid: 0,
+            profile: PathBuf::new(),
+            pid_slot,
+            version: "WebKit".into(),
+            id: 0,
+            stop,
+            routes: Vec::new(),
+            fetch_on: false,
+            inbox: Vec::new(),
+            ignored: HashSet::new(),
+            context: None,
+            script: Some(script),
+        }
+    }
+
     pub(crate) fn navigate(&mut self, url: &str) -> Result<(), String> {
+        if self.script.is_some() {
+            let literal = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+            return self.leave(&format!("location.replace({literal})"));
+        }
+        if let Some(context) = self.context.clone() {
+            self.call(
+                "browsingContext.navigate",
+                json!({ "context": context, "url": url, "wait": "complete" }),
+            )?;
+            return self.wait_ready();
+        }
         let response = self.call("Page.navigate", json!({ "url": url }))?;
         if let Some(err) = response["result"]["errorText"].as_str() {
             return Err(err.to_string());
@@ -195,11 +262,24 @@ impl ChromeSession {
     }
 
     pub(crate) fn reload(&mut self) -> Result<(), String> {
+        if self.script.is_some() {
+            return self.leave("location.reload()");
+        }
+        if let Some(context) = self.context.clone() {
+            self.call(
+                "browsingContext.reload",
+                json!({ "context": context, "wait": "complete" }),
+            )?;
+            return self.wait_ready();
+        }
         self.call("Page.reload", json!({ "ignoreCache": false }))?;
         self.wait_ready()
     }
 
     pub(crate) fn go(&mut self, delta: i64) -> Result<(), String> {
+        if self.script.is_some() {
+            return self.leave(&format!("history.go({delta})"));
+        }
         self.eval(&format!("history.go({delta})"))?;
         thread::sleep(Duration::from_millis(50));
         self.wait_ready()
@@ -208,6 +288,16 @@ impl ChromeSession {
     pub(crate) fn viewport(&mut self, width: i64, height: i64) -> Result<(), String> {
         if !(1..=4000).contains(&width) || !(1..=4000).contains(&height) {
             return Err("viewport 尺寸需要在 1 到 4000 之间".into());
+        }
+        if self.script.is_some() {
+            return Ok(());
+        }
+        if let Some(context) = self.context.clone() {
+            self.call(
+                "browsingContext.setViewport",
+                json!({ "context": context, "viewport": { "width": width, "height": height } }),
+            )?;
+            return Ok(());
         }
         self.call(
             "Emulation.setDeviceMetricsOverride",
@@ -267,6 +357,78 @@ impl ChromeSession {
         }
     }
 
+    fn leave(&mut self, statement: &str) -> Result<(), String> {
+        let before = self.eval_retry("location.href")?;
+        let before = before.as_str().unwrap_or("").to_string();
+        self.eval_retry("document.documentElement && (document.documentElement.dataset.tauriNav='1')")?;
+        match self.eval(statement) {
+            Ok(_) => {}
+            Err(err) if transient(&err) => {}
+            Err(err) => return Err(err),
+        }
+        self.wait_motion(&before)
+    }
+
+    fn eval_retry(&mut self, expression: &str) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.stopped() {
+                return Err("已停止".into());
+            }
+            if Instant::now() > deadline {
+                return Err("页面没有加载完".into());
+            }
+            match self.eval(expression) {
+                Ok(value) => return Ok(value),
+                Err(err) if transient(&err) => thread::sleep(Duration::from_millis(40)),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn wait_motion(&mut self, before: &str) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.stopped() {
+                return Err("已停止".into());
+            }
+            if Instant::now() > deadline {
+                return Err("页面没有加载完".into());
+            }
+            let flag = match self.eval("document.documentElement ? (document.documentElement.dataset.tauriNav || '') : ''") {
+                Ok(value) => value.as_str().unwrap_or("").to_string(),
+                Err(err) if transient(&err) => {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let href = match self.eval("location.href") {
+                Ok(value) => value.as_str().unwrap_or("").to_string(),
+                Err(err) if transient(&err) => {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let state = match self.eval("document.readyState") {
+                Ok(value) => value.as_str().unwrap_or("").to_string(),
+                Err(err) if transient(&err) => {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let moved = href != before || flag != "1";
+            let ready = state == "complete" || state == "interactive";
+            if moved && ready && href != "about:blank" {
+                thread::sleep(Duration::from_millis(40));
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     fn eval_state(&mut self, subject: &Subject, action: &str, extra: &str) -> Result<QueryState, String> {
         let Subject::Element(locator) = subject else {
             return Err("这个命令需要元素".into());
@@ -276,6 +438,12 @@ impl ChromeSession {
     }
 
     fn eval(&mut self, expression: &str) -> Result<Value, String> {
+        if let Some(script) = self.script.as_mut() {
+            return script(expression);
+        }
+        if self.context.is_some() {
+            return self.bidi_eval(expression);
+        }
         let response = self.call(
             "Runtime.evaluate",
             json!({
@@ -352,6 +520,10 @@ impl ChromeSession {
                 self.answer_paused(&value)?;
                 continue;
             }
+            if value.get("method").and_then(|item| item.as_str()) == Some("network.beforeRequestSent") {
+                self.answer_bidi(&value)?;
+                continue;
+            }
             if value.get("id").and_then(|item| item.as_u64()) == Some(id) {
                 if let Some(err) = value.get("error") {
                     return Err(err.to_string());
@@ -367,6 +539,20 @@ impl ChromeSession {
     }
 
     pub(crate) fn stub(&mut self, method: &str, pattern: &str, raw: &str) -> Result<(), String> {
+        if self.script.is_some() {
+            return Err("系统 WebView 不能拦截网络请求".into());
+        }
+        if self.context.is_some() && !self.fetch_on {
+            self.call(
+                "session.subscribe",
+                json!({ "events": ["network.beforeRequestSent"] }),
+            )?;
+            self.call(
+                "network.addIntercept",
+                json!({ "phases": ["beforeRequestSent"] }),
+            )?;
+            self.fetch_on = true;
+        }
         if !self.fetch_on {
             self.call(
                 "Fetch.enable",
@@ -429,6 +615,14 @@ impl ChromeSession {
     }
 
     pub(crate) fn clear_cookies(&mut self) -> Result<(), String> {
+        if self.script.is_some() {
+            self.eval("document.cookie.split(';').forEach(function (item) { var name = item.split('=')[0].trim(); if (name) document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'; });")?;
+            return Ok(());
+        }
+        if self.context.is_some() {
+            self.call("storage.deleteCookies", json!({ "filter": {} }))?;
+            return Ok(());
+        }
         let _ = self.call("Network.clearBrowserCookies", json!({}));
         let _ = self.eval(
             "document.cookie.split(';').forEach(function (item) { var name = item.split('=')[0].trim(); if (name) document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'; });",
@@ -442,6 +636,21 @@ impl ChromeSession {
     }
 
     pub(crate) fn set_cookie(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if self.script.is_some() {
+            let name = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+            let value = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+            self.eval(&format!("document.cookie = {name} + '=' + {value} + ';path=/'"))?;
+            return Ok(());
+        }
+        if self.context.is_some() {
+            let host = self.eval("location.hostname")?;
+            let domain = host.as_str().unwrap_or("127.0.0.1");
+            self.call(
+                "storage.setCookie",
+                json!({ "cookie": { "name": name, "value": { "type": "string", "value": value }, "domain": domain, "path": "/" } }),
+            )?;
+            return Ok(());
+        }
         let href = self.eval("location.href")?;
         let url = href.as_str().unwrap_or("http://127.0.0.1/");
         self.call(
@@ -452,12 +661,28 @@ impl ChromeSession {
     }
 
     pub(crate) fn cookie(&mut self, name: &str) -> Result<Option<String>, String> {
+        if self.script.is_some() {
+            return self.cookie_from_document(name);
+        }
+        if self.context.is_some() {
+            let response = self.call("storage.getCookies", json!({}))?;
+            if let Some(list) = response["result"]["cookies"].as_array() {
+                if let Some(found) = list.iter().find(|item| item["name"].as_str() == Some(name)) {
+                    return Ok(cookie_text(&found["value"]));
+                }
+            }
+            return Ok(None);
+        }
         let response = self.call("Network.getCookies", json!({}))?;
         if let Some(list) = response["result"]["cookies"].as_array() {
             if let Some(found) = list.iter().find(|item| item["name"].as_str() == Some(name)) {
                 return Ok(found["value"].as_str().map(str::to_string));
             }
         }
+        self.cookie_from_document(name)
+    }
+
+    fn cookie_from_document(&mut self, name: &str) -> Result<Option<String>, String> {
         let raw = self.eval("document.cookie")?;
         let raw = raw.as_str().unwrap_or("");
         for part in raw.split(';') {
@@ -521,11 +746,149 @@ impl Drop for ChromeSession {
             let _ = child.wait();
         }
         if let Ok(mut slot) = self.pid_slot.lock() {
-            if *slot == Some(self.pid) {
+            if self.pid != 0 && *slot == Some(self.pid) {
                 *slot = None;
             }
         }
-        let _ = fs::remove_dir_all(&self.profile);
+        if !self.profile.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.profile);
+        }
+    }
+}
+
+fn is_firefox(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("firefox"))
+}
+
+fn attach_bidi(port: u16) -> Result<Ws, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let url = format!("ws://127.0.0.1:{port}/session");
+    let mut last = String::from("Firefox 没有打开调试端口");
+    while Instant::now() < deadline {
+        match Ws::connect(&url) {
+            Ok(ws) => return Ok(ws),
+            Err(WsErr::Fatal(err)) => last = err,
+            Err(WsErr::Timeout) => {}
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err(last)
+}
+
+fn cookie_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    value
+        .get("value")
+        .and_then(|item| item.as_str())
+        .map(str::to_string)
+}
+
+impl ChromeSession {
+    fn start_bidi(&mut self) -> Result<(), String> {
+        let response = self.call(
+            "session.new",
+            json!({ "capabilities": { "alwaysMatch": { "acceptInsecureCerts": true } } }),
+        )?;
+        if let Some(url) = response
+            .pointer("/result/capabilities/webSocketUrl")
+            .and_then(|item| item.as_str())
+        {
+            self.ws = Some(Ws::connect(url).map_err(|err| err.to_string())?);
+        }
+        if let Some(name) = response.pointer("/result/capabilities/browserVersion").and_then(|item| item.as_str()) {
+            self.version = format!("Firefox {name}");
+        }
+        let tree = self.call("browsingContext.getTree", json!({}))?;
+        let context = tree
+            .pointer("/result/contexts/0/context")
+            .and_then(|item| item.as_str())
+            .ok_or("Firefox 没有打开页面")?
+            .to_string();
+        self.context = Some(context);
+        Ok(())
+    }
+
+    fn bidi_eval(&mut self, expression: &str) -> Result<Value, String> {
+        let context = self.context.clone().unwrap_or_default();
+        let response = self.call(
+            "script.evaluate",
+            json!({
+                "expression": format!("JSON.stringify({expression})"),
+                "target": { "context": context },
+                "awaitPromise": true,
+                "resultOwnership": "none"
+            }),
+        )?;
+        let result = &response["result"];
+        if result["type"] == "exception" {
+            let text = result
+                .pointer("/exceptionDetails/text")
+                .or_else(|| result.pointer("/exceptionDetails/exception/value"))
+                .and_then(|item| item.as_str())
+                .unwrap_or("脚本执行失败");
+            return Err(text.to_string());
+        }
+        let value = &result["result"];
+        if value["type"] == "string" {
+            let text = value["value"].as_str().unwrap_or("null");
+            return Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string())));
+        }
+        if value["type"] == "null" || value["type"] == "undefined" {
+            return Ok(Value::Null);
+        }
+        Err(format!("无法读取脚本结果 {value}"))
+    }
+
+    fn answer_bidi(&mut self, event: &Value) -> Result<(), String> {
+        if event.pointer("/params/isBlocked").and_then(|item| item.as_bool()) != Some(true) {
+            return Ok(());
+        }
+        let request_id = event
+            .pointer("/params/request/request")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
+        let method = event
+            .pointer("/params/request/method")
+            .and_then(|item| item.as_str())
+            .unwrap_or("GET")
+            .to_string();
+        let url = event
+            .pointer("/params/request/url")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prepared = self
+            .routes
+            .iter_mut()
+            .rev()
+            .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
+            .map(|route| {
+                route.hits += 1;
+                (route.status, b64(route.body.as_bytes()))
+            });
+        if let Some((status, body)) = prepared {
+            let id = self.send_only(
+                "network.provideResponse",
+                json!({
+                    "request": request_id,
+                    "statusCode": status,
+                    "headers": [
+                        { "name": "Content-Type", "value": { "type": "string", "value": "application/json; charset=utf-8" } }
+                    ],
+                    "body": { "type": "base64", "value": body }
+                }),
+            )?;
+            self.ignored.insert(id);
+            return Ok(());
+        }
+        let id = self.send_only("network.continueRequest", json!({ "request": request_id }))?;
+        self.ignored.insert(id);
+        Ok(())
     }
 }
 
@@ -556,7 +919,7 @@ fn attach(port: u16) -> Result<(Ws, String), String> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let socket_url = socket_url.ok_or("Chrome 没有打开调试端口")?;
+    let socket_url = socket_url.ok_or("浏览器没有打开调试端口")?;
     let mut ws = Ws::connect(&socket_url).map_err(|err| err.to_string())?;
     enable(&mut ws, 1, "Page.enable")?;
     enable(&mut ws, 2, "Runtime.enable")?;
@@ -661,6 +1024,9 @@ fn transient(err: &str) -> bool {
         || text.contains("navigat")
         || text.contains("timeout")
         || text.contains("超时")
+        || text.contains("exception")
+        || text.contains("invalidated")
+        || text.contains("未能完成")
 }
 
 #[derive(Serialize)]
@@ -965,8 +1331,13 @@ impl Ws {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .map_err(|err| WsErr::Fatal(err.to_string()))?;
         let key = ws_key();
+        let origin = if path == "session" {
+            String::new()
+        } else {
+            "Origin: http://127.0.0.1\r\n".to_string()
+        };
         let request = format!(
-            "GET /{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://127.0.0.1\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET /{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n{origin}Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())

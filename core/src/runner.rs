@@ -54,6 +54,7 @@ pub struct RunOptions {
     pub base_url: Option<String>,
     pub stop: Arc<AtomicBool>,
     pub pid: Arc<Mutex<Option<u32>>>,
+    pub page: Option<Box<dyn FnMut(&str) -> Result<serde_json::Value, String> + Send>>,
 }
 
 enum StepError {
@@ -62,6 +63,14 @@ enum StepError {
 }
 
 pub fn probe_browser(browser: &Path) -> Result<String, String> {
+    if browser == Path::new("webview://tauri") {
+        let version = crate::project::webkit_version();
+        return Ok(if version.is_empty() {
+            "WebKit".into()
+        } else {
+            format!("WebKit {version}")
+        });
+    }
     let session = ChromeSession::launch(
         browser,
         true,
@@ -71,7 +80,7 @@ pub fn probe_browser(browser: &Path) -> Result<String, String> {
     Ok(session.version.clone())
 }
 
-pub fn run_project(options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<RunSummary, String> {
+pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<RunSummary, String> {
     let project = load_project(&options.project)?;
     let override_url = options
         .base_url
@@ -115,12 +124,17 @@ pub fn run_project(options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<Run
         drop(server);
         return Ok(summary);
     }
-    let mut session = ChromeSession::launch(
-        &options.browser,
-        options.headless,
-        Arc::clone(&options.stop),
-        Arc::clone(&options.pid),
-    )?;
+    let mut session = if options.browser == Path::new("webview://tauri") {
+        let page = options.page.take().ok_or("没有可用的系统 WebView")?;
+        ChromeSession::from_script(page, Arc::clone(&options.stop), Arc::clone(&options.pid))
+    } else {
+        ChromeSession::launch(
+            &options.browser,
+            options.headless,
+            Arc::clone(&options.stop),
+            Arc::clone(&options.pid),
+        )?
+    };
     let mut next_id = 1u64;
     for spec in &specs {
         if options.stop.load(Ordering::Relaxed) {
@@ -879,6 +893,7 @@ mod tests {
                 base_url: Some(format!("http://127.0.0.1:{port}")),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
+                page: None,
             },
             &|_| {},
         )
@@ -886,6 +901,35 @@ mod tests {
         assert_eq!(summary.passed, 5, "{summary:?}");
         assert_eq!(summary.failed, 1, "{summary:?}");
         assert!(!summary.cancelled);
+    }
+
+    #[test]
+    fn firefox_runs_kitchen_when_installed() {
+        let path = PathBuf::from("/Applications/Firefox.app/Contents/MacOS/firefox");
+        if !path.is_file() {
+            return;
+        }
+        let port = free_port().unwrap();
+        let summary = run_project(
+            RunOptions {
+                project: example_project().unwrap(),
+                specs: Vec::new(),
+                browser: path,
+                headless: true,
+                base_url: Some(format!("http://127.0.0.1:{port}")),
+                stop: Arc::new(AtomicBool::new(false)),
+                pid: Arc::new(Mutex::new(None)),
+                page: None,
+            },
+            &|event| {
+                if event.status != "passed" && event.status != "running" {
+                    println!("{} {} {} {}", event.phase, event.test, event.command, event.detail);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.passed, 5, "{summary:?}");
+        assert_eq!(summary.failed, 1, "{summary:?}");
     }
 
     #[test]
@@ -904,6 +948,7 @@ mod tests {
                 base_url: Some("http://127.0.0.1:8888".into()),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
+                page: None,
             },
             &|event| {
                 if event.status != "passed" && event.status != "running" {
@@ -931,6 +976,7 @@ mod tests {
                 base_url: Some("http://127.0.0.1:8888".into()),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
+                page: None,
             },
             &|event| {
                 if event.status != "passed" && event.status != "running" {
