@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cypress_core::{
-    browsers, example_project, load_project, probe_browser, run_project, Browser, ProjectInfo,
-    RunEvent, RunOptions, RunSummary,
+    browsers, example_project, load_project, probe_browser, run_project, Browser, LiveSession,
+    ProjectInfo, RunEvent, RunOptions, RunSummary, Until,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -20,6 +20,7 @@ struct AppState {
     pid: Arc<Mutex<Option<u32>>>,
     events: EventBus,
     app: Mutex<Option<AppHandle>>,
+    live: Arc<LiveSession>,
 }
 
 struct EventBus {
@@ -69,6 +70,14 @@ struct RunRequest {
     browser: String,
     headless: bool,
     base_url: Option<String>,
+    #[serde(default)]
+    until_spec: Option<String>,
+    #[serde(default)]
+    until_test: Option<String>,
+    #[serde(default)]
+    until_command: Option<u32>,
+    #[serde(default)]
+    keep_open: bool,
 }
 
 #[tauri::command]
@@ -109,6 +118,16 @@ async fn run_specs(
 #[tauri::command]
 fn stop_run(state: State<'_, Arc<AppState>>) {
     stop_browser(state.inner());
+    if state.running.load(Ordering::SeqCst) {
+        return;
+    }
+    state.live.clear();
+    let app = state.app.lock().ok().and_then(|slot| slot.clone());
+    if let Some(app) = app {
+        if let Some(window) = app.get_webview_window("aut") {
+            let _ = window.close();
+        }
+    }
 }
 
 fn execute_run(
@@ -121,21 +140,34 @@ fn execute_run(
     }
     let _guard = RunningGuard(Arc::clone(&state.running));
     state.stop.store(false, Ordering::Relaxed);
+    let keep = request.keep_open || !request.headless;
+    if !keep {
+        state.live.clear();
+        close_aut(app, state);
+    }
     let aut = if request.browser == "webview://tauri" {
         let handle = app
             .cloned()
             .or_else(|| state.app.lock().ok().and_then(|slot| slot.clone()))
             .ok_or("系统 WebView 需要桌面窗口")?;
-        Some(open_aut_window(&handle, request.headless)?)
+        let (window, reused) = open_aut_window(&handle, request.headless)?;
+        if !reused {
+            state.live.clear();
+        }
+        Some(window)
     } else {
         None
     };
-    let _closer = CloseOnDrop(aut.clone());
+    let mut closer = CloseOnDrop(aut.clone());
     let page = aut.map(|window| {
         Box::new(move |expression: &str| eval_in_window(&window, expression))
             as Box<dyn FnMut(&str) -> Result<Value, String> + Send>
     });
-    run_project(
+    let until = match (request.until_spec, request.until_test, request.until_command) {
+        (Some(spec), Some(test), Some(command)) => Some(Until { spec, test, command }),
+        _ => None,
+    };
+    let summary = run_project(
         RunOptions {
             project: Path::new(&request.project).to_path_buf(),
             specs: request.specs,
@@ -145,9 +177,15 @@ fn execute_run(
             stop: Arc::clone(&state.stop),
             pid: Arc::clone(&state.pid),
             page,
+            until,
+            hold: keep.then(|| Arc::clone(&state.live)),
         },
         &|event| publish(app, state, &event),
-    )
+    )?;
+    if keep && !summary.cancelled {
+        closer.0.take();
+    }
+    Ok(summary)
 }
 
 struct CloseOnDrop(Option<WebviewWindow>);
@@ -160,9 +198,25 @@ impl Drop for CloseOnDrop {
     }
 }
 
-fn open_aut_window(app: &AppHandle, headless: bool) -> Result<WebviewWindow, String> {
+fn close_aut(app: Option<&AppHandle>, state: &AppState) {
+    let handle = app
+        .cloned()
+        .or_else(|| state.app.lock().ok().and_then(|slot| slot.clone()));
+    if let Some(handle) = handle {
+        if let Some(window) = handle.get_webview_window("aut") {
+            let _ = window.close();
+        }
+    }
+}
+
+fn open_aut_window(app: &AppHandle, headless: bool) -> Result<(WebviewWindow, bool), String> {
     if let Some(existing) = app.get_webview_window("aut") {
-        let _ = existing.close();
+        if headless {
+            let _ = existing.hide();
+        } else {
+            let _ = existing.show();
+        }
+        return Ok((existing, true));
     }
     let (sender, receiver) = mpsc::channel();
     let app_for_window = app.clone();
@@ -191,9 +245,10 @@ fn open_aut_window(app: &AppHandle, headless: bool) -> Result<WebviewWindow, Str
         let _ = sender.send(built);
     })
     .map_err(|err| err.to_string())?;
-    receiver
+    let window = receiver
         .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "创建 WebView 超时".to_string())?
+        .map_err(|_| "创建 WebView 超时".to_string())??;
+    Ok((window, false))
 }
 
 fn eval_in_window(window: &WebviewWindow, expression: &str) -> Result<Value, String> {
@@ -626,6 +681,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(Mutex::new(None)),
             page: None,
+            until: None,
+            hold: None,
         },
         &|event| {
             if event.phase == "test" && event.status != "running" {
@@ -738,6 +795,7 @@ pub fn run() {
             listeners: Mutex::new(Vec::new()),
         },
         app: Mutex::new(None),
+        live: Arc::new(LiveSession::new()),
     });
     start_bridge(Arc::clone(&state));
     tauri::Builder::default()

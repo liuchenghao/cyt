@@ -8,7 +8,9 @@ mod server;
 mod spec;
 
 pub use project::{browsers, example_project, load_project, Browser, ProjectInfo};
-pub use runner::{probe_browser, run_project, RunEvent, RunOptions, RunSummary, TestResult};
+pub use runner::{
+    probe_browser, run_project, LiveSession, RunEvent, RunOptions, RunSummary, TestResult, Until,
+};
 
 use std::net::TcpListener;
 

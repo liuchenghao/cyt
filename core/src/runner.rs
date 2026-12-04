@@ -46,6 +46,54 @@ pub struct RunSummary {
     pub tests: Vec<TestResult>,
 }
 
+pub struct Until {
+    pub spec: String,
+    pub test: String,
+    pub command: u32,
+}
+
+struct HeldSession {
+    browser: PathBuf,
+    session: ChromeSession,
+}
+
+pub struct LiveSession {
+    inner: Mutex<Option<HeldSession>>,
+}
+
+impl LiveSession {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut slot = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        slot.take();
+    }
+
+    fn take_for(&self, browser: &Path) -> Option<ChromeSession> {
+        let mut slot = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        match slot.take() {
+            Some(held) if held.browser == browser => Some(held.session),
+            Some(held) => {
+                drop(held);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn store(&self, browser: &Path, session: ChromeSession) {
+        let mut slot = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        *slot = Some(HeldSession {
+            browser: browser.to_path_buf(),
+            session,
+        });
+    }
+}
+
 pub struct RunOptions {
     pub project: PathBuf,
     pub specs: Vec<String>,
@@ -55,11 +103,19 @@ pub struct RunOptions {
     pub stop: Arc<AtomicBool>,
     pub pid: Arc<Mutex<Option<u32>>>,
     pub page: Option<Box<dyn FnMut(&str) -> Result<serde_json::Value, String> + Send>>,
+    pub until: Option<Until>,
+    pub hold: Option<Arc<LiveSession>>,
 }
 
 enum StepError {
     Stopped,
+    Pinned,
     Failed(String),
+}
+
+struct StopAt {
+    left: u32,
+    finish_body: bool,
 }
 
 pub fn probe_browser(browser: &Path) -> Result<String, String> {
@@ -124,16 +180,14 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
         drop(server);
         return Ok(summary);
     }
-    let mut session = if options.browser == Path::new("webview://tauri") {
-        let page = options.page.take().ok_or("没有可用的系统 WebView")?;
-        ChromeSession::from_script(page, Arc::clone(&options.stop), Arc::clone(&options.pid))
+    let browser = options.browser.clone();
+    let mut session = if let Some(mut existing) = options.hold.as_ref().and_then(|hold| hold.take_for(&browser)) {
+        match existing.prepare_reuse() {
+            Ok(()) => existing,
+            Err(_) => open_session(&mut options)?,
+        }
     } else {
-        ChromeSession::launch(
-            &options.browser,
-            options.headless,
-            Arc::clone(&options.stop),
-            Arc::clone(&options.pid),
-        )?
+        open_session(&mut options)?
     };
     let mut next_id = 1u64;
     for spec in &specs {
@@ -141,16 +195,29 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
             summary.cancelled = true;
             break;
         }
+        if let Some(limit) = &options.until {
+            if limit.spec != *spec {
+                continue;
+            }
+        }
         match run_spec(
             &mut session,
             Path::new(&project.root),
             spec,
             &base_url,
             &options.stop,
+            options.until.as_ref(),
             report,
             &mut next_id,
         ) {
-            Ok(results) => record(&mut summary, results),
+            Ok(results) => {
+                let pinned = results.iter().any(|item| item.status == "pinned");
+                record(&mut summary, results);
+                if pinned {
+                    break;
+                }
+            }
+            Err(StepError::Pinned) => break,
             Err(StepError::Stopped) => {
                 summary.cancelled = true;
                 break;
@@ -171,17 +238,47 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
             }
         }
     }
-    drop(session);
+    if options.until.is_some() && summary.tests.is_empty() && !summary.cancelled {
+        summary.failed += 1;
+        summary.tests.push(TestResult {
+            spec: options.until.as_ref().map(|item| item.spec.clone()).unwrap_or_default(),
+            name: "没有找到这一步".into(),
+            status: "failed".into(),
+            error: Some("规格里没有这条用例".into()),
+        });
+    }
+    if !summary.cancelled {
+        if let Some(hold) = options.hold.take() {
+            hold.store(&browser, session);
+        }
+    }
     drop(server);
     Ok(summary)
 }
 
+fn open_session(options: &mut RunOptions) -> Result<ChromeSession, String> {
+    if options.browser == Path::new("webview://tauri") {
+        let page = options.page.take().ok_or("没有可用的系统 WebView")?;
+        return Ok(ChromeSession::from_script(
+            page,
+            Arc::clone(&options.stop),
+            Arc::clone(&options.pid),
+        ));
+    }
+    ChromeSession::launch(
+        &options.browser,
+        options.headless,
+        Arc::clone(&options.stop),
+        Arc::clone(&options.pid),
+    )
+}
+
 fn record(summary: &mut RunSummary, results: Vec<TestResult>) {
     for result in results {
-        if result.status == "passed" {
-            summary.passed += 1;
-        } else {
-            summary.failed += 1;
+        match result.status.as_str() {
+            "passed" => summary.passed += 1,
+            "pinned" => {}
+            _ => summary.failed += 1,
         }
         summary.tests.push(result);
     }
@@ -193,6 +290,7 @@ fn run_spec(
     spec: &str,
     base_url: &str,
     stop: &AtomicBool,
+    until: Option<&Until>,
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
 ) -> Result<Vec<TestResult>, StepError> {
@@ -211,13 +309,26 @@ fn run_spec(
         Err(err) => return Err(StepError::Failed(format!("{spec}: {err}"))),
     };
     let mut results = Vec::new();
+    let mut matched = until.is_none();
     for test in tests {
         if stop.load(Ordering::Relaxed) {
             return Err(StepError::Stopped);
         }
-        results.push(run_case(
-            session, spec, &test, base_url, stop, report, next_id,
-        )?);
+        if let Some(limit) = until {
+            if limit.test != test.title() {
+                continue;
+            }
+            matched = true;
+        }
+        let result = run_case(session, spec, &test, base_url, stop, until, report, next_id)?;
+        let pinned = result.status == "pinned";
+        results.push(result);
+        if pinned {
+            break;
+        }
+    }
+    if !matched {
+        return Err(StepError::Failed("没有找到这条用例".into()));
     }
     Ok(results)
 }
@@ -228,6 +339,7 @@ fn run_case(
     test: &TestCase,
     base_url: &str,
     stop: &AtomicBool,
+    until: Option<&Until>,
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
 ) -> Result<TestResult, StepError> {
@@ -235,23 +347,39 @@ fn run_case(
     let id = bump(next_id);
     emit(report, event(id, "test", "running", spec, &title, "", ""));
     let mut failure: Option<String> = None;
-    for (chains, required) in [
-        (&test.before, true),
-        (&test.before_each, true),
-        (&test.commands, true),
-        (&test.after_each, false),
-        (&test.after, false),
+    let mut stop_at = until.map(|limit| StopAt {
+        left: if limit.command == 0 { u32::MAX } else { limit.command },
+        finish_body: limit.command == 0,
+    });
+    for (chains, required, body) in [
+        (&test.before, true, false),
+        (&test.before_each, true, false),
+        (&test.commands, true, true),
+        (&test.after_each, false, false),
+        (&test.after, false, false),
     ] {
+        if stop_at.is_some() && !required {
+            continue;
+        }
         if required && failure.is_some() {
             continue;
         }
-        if let Err(err) = exec_chains(session, base_url, chains, spec, &title, stop, report, next_id)
-        {
+        if let Err(err) = exec_chains(
+            session, base_url, chains, spec, &title, stop, report, next_id, &mut stop_at,
+        ) {
             match err {
                 StepError::Stopped => return Err(StepError::Stopped),
+                StepError::Pinned => {
+                    emit(report, event(id, "test", "pinned", spec, &title, "", "停在这一步"));
+                    return Ok(pinned_result(spec, title));
+                }
                 StepError::Failed(message) if failure.is_none() => failure = Some(message),
                 StepError::Failed(_) => {}
             }
+        }
+        if body && stop_at.as_ref().is_some_and(|limit| limit.finish_body || limit.left == 0) {
+            emit(report, event(id, "test", "pinned", spec, &title, "", "停在这一步"));
+            return Ok(pinned_result(spec, title));
         }
     }
     if let Some(message) = failure {
@@ -272,6 +400,15 @@ fn run_case(
     })
 }
 
+fn pinned_result(spec: &str, title: String) -> TestResult {
+    TestResult {
+        spec: spec.to_string(),
+        name: title,
+        status: "pinned".into(),
+        error: None,
+    }
+}
+
 fn exec_chains(
     session: &mut ChromeSession,
     base_url: &str,
@@ -281,9 +418,10 @@ fn exec_chains(
     stop: &AtomicBool,
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
+    stop_at: &mut Option<StopAt>,
 ) -> Result<(), StepError> {
     for chain in chains {
-        exec_chain(session, base_url, chain, spec, title, stop, report, next_id)?;
+        exec_chain(session, base_url, chain, spec, title, stop, report, next_id, stop_at)?;
     }
     Ok(())
 }
@@ -297,11 +435,18 @@ fn exec_chain(
     stop: &AtomicBool,
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
+    stop_at: &mut Option<StopAt>,
 ) -> Result<(), StepError> {
     let mut subject: Option<Subject> = None;
     for (index, call) in chain.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(StepError::Stopped);
+        }
+        if let Some(limit) = stop_at {
+            if limit.left == 0 {
+                return Err(StepError::Pinned);
+            }
+            limit.left -= 1;
         }
         let id = bump(next_id);
         let label = format_call(call);
@@ -317,6 +462,7 @@ fn exec_chain(
                 emit(report, event(id, "command", "failed", spec, title, &label, &message));
                 return Err(StepError::Failed(message));
             }
+            Err(StepError::Pinned) => return Err(StepError::Pinned),
         }
     }
     Ok(())
@@ -923,6 +1069,8 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
                 page: None,
+                until: None,
+                hold: None,
             },
             &|_| {},
         )
@@ -949,6 +1097,8 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
                 page: None,
+                until: None,
+                hold: None,
             },
             &|event| {
                 if event.status != "passed" && event.status != "running" {
@@ -978,6 +1128,8 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
                 page: None,
+                until: None,
+                hold: None,
             },
             &|event| {
                 if event.status != "passed" && event.status != "running" {
@@ -1006,6 +1158,8 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
                 page: None,
+                until: None,
+                hold: None,
             },
             &|event| {
                 if event.status != "passed" && event.status != "running" {
@@ -1015,5 +1169,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(summary.failed, 0, "{summary:?}");
+    }
+
+    #[test]
+    fn stops_at_the_chosen_command_and_keeps_the_browser() {
+        let browser = browsers()
+            .into_iter()
+            .find(|item| item.name == "chrome")
+            .expect("本机需要 Chrome");
+        let port = free_port().unwrap();
+        let hold = Arc::new(super::LiveSession::new());
+        let commands = Mutex::new(Vec::new());
+        let summary = run_project(
+            RunOptions {
+                project: example_project().unwrap(),
+                specs: vec!["cypress/e2e/home.cy.js".into()],
+                browser: PathBuf::from(browser.path),
+                headless: true,
+                base_url: Some(format!("http://127.0.0.1:{port}")),
+                stop: Arc::new(AtomicBool::new(false)),
+                pid: Arc::new(Mutex::new(None)),
+                page: None,
+                until: Some(super::Until {
+                    spec: "cypress/e2e/home.cy.js".into(),
+                    test: "厨房 / 展示标题".into(),
+                    command: 1,
+                }),
+                hold: Some(Arc::clone(&hold)),
+            },
+            &|event| {
+                if event.phase == "command" && event.status == "passed" {
+                    commands.lock().expect("commands").push(event.command.clone());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            commands.lock().expect("commands").as_slice(),
+            ["visit \"/\""],
+            "{summary:?}"
+        );
+        assert_eq!(summary.passed, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.tests.len(), 1);
+        assert_eq!(summary.tests[0].status, "pinned");
+        hold.clear();
     }
 }

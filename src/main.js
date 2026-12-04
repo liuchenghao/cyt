@@ -97,7 +97,7 @@ metrics.append(passed, failed, statusCard)
 
 const panel = el('section', 'panel')
 const panelHead = el('div', 'panel-head')
-panelHead.append(el('h2', null, '日志'))
+panelHead.append(el('h2', null, '日志'), el('span', 'hint', '默认收起。点箭头展开，点运行才会跑并打开页面'))
 const log = el('div', 'log')
 const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
@@ -106,7 +106,8 @@ panel.append(panelHead, banner, log)
 const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 只能拦截页面里的 fetch 和 XHR。不含组件测试、时间旅行和 Cypress Cloud。')
 main.append(bar, metrics, panel, note)
 
-const state = { project: null, running: false }
+const state = { project: null, running: false, pinning: false, pinCursor: 0 }
+const groups = new Map()
 
 function setBanner(message, kind) {
   banner.textContent = message || ''
@@ -166,8 +167,76 @@ function renderProject(info) {
 function resetLog() {
   log.replaceChildren(empty)
   nodes.clear()
+  groups.clear()
   passedCount.textContent = '0'
   failedCount.textContent = '0'
+}
+
+function groupKey(event) {
+  return `${event.spec || ''}\n${event.test || ''}`
+}
+
+function ensureGroup(event) {
+  const key = groupKey(event)
+  let group = groups.get(key)
+  if (!group) {
+    group = el('div', 'group shut')
+    group.append(el('div', 'steps'))
+    groups.set(key, group)
+    log.append(group)
+  }
+  return group
+}
+
+function setGroupOpen(group, open) {
+  if (!group) return
+  group.classList.toggle('shut', !open)
+  const fold = group.querySelector('.case .fold')
+  if (!fold) return
+  fold.textContent = open ? '▾' : '▸'
+  fold.setAttribute('aria-expanded', open ? 'true' : 'false')
+}
+
+function toggleFold(node, fold) {
+  if (node.classList.contains('case')) {
+    const group = node.parentElement
+    const shut = group.classList.toggle('shut')
+    fold.textContent = shut ? '▸' : '▾'
+    fold.setAttribute('aria-expanded', shut ? 'false' : 'true')
+    return
+  }
+  const open = node.classList.toggle('open')
+  node.classList.toggle('clamp', !open)
+  fold.textContent = open ? '▾' : '▸'
+  fold.setAttribute('aria-expanded', open ? 'true' : 'false')
+}
+
+function rowText(event) {
+  if (event.phase === 'command') {
+    return `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
+  }
+  return `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
+}
+
+function paint(node, event, kind) {
+  for (const name of ['passed', 'failed', 'running', 'pinned', 'info']) node.classList.remove(name)
+  node.classList.add(event.status || 'info')
+  const quiet = kind === 'cmd' && (event.status === 'passed' || event.status === 'pinned')
+  node.children[2].textContent = quiet ? '' : statusText(event.status)
+  const text = rowText(event)
+  node.children[3].textContent = text
+  if (kind !== 'cmd') return
+  const long = text.length > 88
+  node.children[1].classList.toggle('idle', !long)
+  if (!long) {
+    node.classList.remove('clamp', 'open')
+    return
+  }
+  if (!node.classList.contains('open')) {
+    node.classList.add('clamp')
+    node.children[1].textContent = '▸'
+    node.children[1].setAttribute('aria-expanded', 'false')
+  }
 }
 
 function rowFor(event, kind) {
@@ -175,24 +244,40 @@ function rowFor(event, kind) {
   let node = nodes.get(event.id)
   if (!node) {
     node = el('div', kind)
-    node.append(el('span', 'rail'), el('span', 'tag'), el('span', 'line'))
+    node.dataset.spec = event.spec || ''
+    node.dataset.test = event.test || ''
+    const fold = el('button', 'fold', '▸')
+    fold.type = 'button'
+    fold.setAttribute('aria-label', kind === 'case' ? '展开或收起用例' : '展开或收起命令')
+    fold.setAttribute('aria-expanded', 'false')
+    fold.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      toggleFold(node, fold)
+    })
+    const line = el('span', 'line')
+    node.append(el('span', 'rail'), fold, el('span', 'tag'), line)
     nodes.set(event.id, node)
-    log.append(node)
+    const group = ensureGroup(event)
+    if (kind === 'case') {
+      const steps = group.querySelector('.steps')
+      group.insertBefore(node, steps)
+      if (!event.test) fold.classList.add('idle')
+    } else {
+      const steps = group.querySelector('.steps')
+      steps.append(node)
+      node.dataset.index = String(steps.querySelectorAll('.cmd').length)
+    }
   }
-  node.className = `${kind} ${event.status}`
-  const quiet = kind === 'cmd' && event.status === 'passed'
-  node.children[1].textContent = quiet ? '' : statusText(event.status)
-  const text = event.phase === 'command'
-    ? `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
-    : `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
-  node.children[2].textContent = text
-  log.scrollTop = log.scrollHeight
+  paint(node, event, kind)
+  if (kind === 'case') setGroupOpen(node.parentElement, event.status === 'running')
+  if (!state.pinning) log.scrollTop = log.scrollHeight
 }
 
 function statusText(status) {
   if (status === 'passed') return '通过'
   if (status === 'failed') return '失败'
   if (status === 'running') return '运行'
+  if (status === 'pinned') return '停下'
   return '信息'
 }
 
@@ -273,6 +358,7 @@ runBtn.addEventListener('click', async () => {
         browser: browserSelect.value,
         headless: modeSelect.value === 'headless',
         baseUrl: baseInput.value.trim() || null,
+        keepOpen: modeSelect.value !== 'headless',
       },
     })
     passedCount.textContent = String(summary.passed)

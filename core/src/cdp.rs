@@ -242,6 +242,15 @@ impl ChromeSession {
         }
     }
 
+    pub(crate) fn prepare_reuse(&mut self) -> Result<(), String> {
+        self.routes.clear();
+        self.inbox.clear();
+        if self.script.is_some() {
+            self.publish_script_routes()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn navigate(&mut self, url: &str) -> Result<(), String> {
         if self.script.is_some() {
             let literal = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
