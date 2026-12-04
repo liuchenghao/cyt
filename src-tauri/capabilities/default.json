@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "主窗口可以打开目录并监听运行事件",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

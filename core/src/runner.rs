@@ -1,0 +1,816 @@
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use url::Url;
+
+use crate::cdp::{ChromeSession, Locator, QueryState, Subject};
+use crate::project::load_project;
+use crate::server::StaticServer;
+use crate::spec::{parse_spec, Call, TestCase};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(4_000);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEvent {
+    pub id: u64,
+    pub phase: String,
+    pub status: String,
+    pub spec: String,
+    pub test: String,
+    pub command: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub spec: String,
+    pub name: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub passed: u32,
+    pub failed: u32,
+    pub cancelled: bool,
+    pub tests: Vec<TestResult>,
+}
+
+pub struct RunOptions {
+    pub project: PathBuf,
+    pub specs: Vec<String>,
+    pub browser: PathBuf,
+    pub headless: bool,
+    pub base_url: Option<String>,
+    pub stop: Arc<AtomicBool>,
+    pub pid: Arc<Mutex<Option<u32>>>,
+}
+
+enum StepError {
+    Stopped,
+    Failed(String),
+}
+
+pub fn probe_browser(browser: &Path) -> Result<String, String> {
+    let session = ChromeSession::launch(
+        browser,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(None)),
+    )?;
+    Ok(session.version.clone())
+}
+
+pub fn run_project(options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<RunSummary, String> {
+    let project = load_project(&options.project)?;
+    let override_url = options
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let configured = override_url.or(project.base_url.clone());
+    let (base_url, server) = prepare_base(configured.as_deref(), Path::new(&project.root))?;
+    emit(
+        report,
+        RunEvent {
+            id: 0,
+            phase: "base".into(),
+            status: "info".into(),
+            spec: String::new(),
+            test: String::new(),
+            command: String::new(),
+            detail: base_url.clone(),
+        },
+    );
+    let mut summary = RunSummary {
+        passed: 0,
+        failed: 0,
+        cancelled: false,
+        tests: Vec::new(),
+    };
+    let specs = if options.specs.is_empty() {
+        project.specs.clone()
+    } else {
+        options.specs.clone()
+    };
+    if specs.is_empty() {
+        summary.failed = 1;
+        summary.tests.push(TestResult {
+            spec: String::new(),
+            name: "没有规格文件".into(),
+            status: "failed".into(),
+            error: Some("没有找到 cypress/e2e 下的规格".into()),
+        });
+        drop(server);
+        return Ok(summary);
+    }
+    let mut session = ChromeSession::launch(
+        &options.browser,
+        options.headless,
+        Arc::clone(&options.stop),
+        Arc::clone(&options.pid),
+    )?;
+    let mut next_id = 1u64;
+    for spec in &specs {
+        if options.stop.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            break;
+        }
+        match run_spec(
+            &mut session,
+            Path::new(&project.root),
+            spec,
+            &base_url,
+            &options.stop,
+            report,
+            &mut next_id,
+        ) {
+            Ok(results) => record(&mut summary, results),
+            Err(StepError::Stopped) => {
+                summary.cancelled = true;
+                break;
+            }
+            Err(StepError::Failed(message)) => {
+                summary.failed += 1;
+                summary.tests.push(TestResult {
+                    spec: spec.clone(),
+                    name: "运行中断".into(),
+                    status: "failed".into(),
+                    error: Some(message),
+                });
+                break;
+            }
+        }
+    }
+    drop(session);
+    drop(server);
+    Ok(summary)
+}
+
+fn record(summary: &mut RunSummary, results: Vec<TestResult>) {
+    for result in results {
+        if result.status == "passed" {
+            summary.passed += 1;
+        } else {
+            summary.failed += 1;
+        }
+        summary.tests.push(result);
+    }
+}
+
+fn run_spec(
+    session: &mut ChromeSession,
+    root: &Path,
+    spec: &str,
+    base_url: &str,
+    stop: &AtomicBool,
+    report: &dyn Fn(RunEvent),
+    next_id: &mut u64,
+) -> Result<Vec<TestResult>, StepError> {
+    let path = resolve_spec(root, spec).map_err(StepError::Failed)?;
+    let source = fs::read_to_string(&path).map_err(|err| StepError::Failed(format!("{spec}: {err}")))?;
+    let tests = match parse_spec(&source) {
+        Ok(tests) if tests.is_empty() => {
+            return Ok(vec![TestResult {
+                spec: spec.to_string(),
+                name: "没有可运行的测试".into(),
+                status: "failed".into(),
+                error: Some("文件里没有 it".into()),
+            }]);
+        }
+        Ok(tests) => tests,
+        Err(err) => return Err(StepError::Failed(format!("{spec}: {err}"))),
+    };
+    let mut results = Vec::new();
+    for test in tests {
+        if stop.load(Ordering::Relaxed) {
+            return Err(StepError::Stopped);
+        }
+        results.push(run_case(
+            session, spec, &test, base_url, stop, report, next_id,
+        )?);
+    }
+    Ok(results)
+}
+
+fn run_case(
+    session: &mut ChromeSession,
+    spec: &str,
+    test: &TestCase,
+    base_url: &str,
+    stop: &AtomicBool,
+    report: &dyn Fn(RunEvent),
+    next_id: &mut u64,
+) -> Result<TestResult, StepError> {
+    let title = test.title();
+    let id = bump(next_id);
+    emit(report, event(id, "test", "running", spec, &title, "", ""));
+    let mut failure: Option<String> = None;
+    for (chains, required) in [
+        (&test.before, true),
+        (&test.before_each, true),
+        (&test.commands, true),
+        (&test.after_each, false),
+        (&test.after, false),
+    ] {
+        if required && failure.is_some() {
+            continue;
+        }
+        if let Err(err) = exec_chains(session, base_url, chains, spec, &title, stop, report, next_id)
+        {
+            match err {
+                StepError::Stopped => return Err(StepError::Stopped),
+                StepError::Failed(message) if failure.is_none() => failure = Some(message),
+                StepError::Failed(_) => {}
+            }
+        }
+    }
+    if let Some(message) = failure {
+        emit(report, event(id, "test", "failed", spec, &title, "", &message));
+        return Ok(TestResult {
+            spec: spec.to_string(),
+            name: title,
+            status: "failed".into(),
+            error: Some(message),
+        });
+    }
+    emit(report, event(id, "test", "passed", spec, &title, "", ""));
+    Ok(TestResult {
+        spec: spec.to_string(),
+        name: title,
+        status: "passed".into(),
+        error: None,
+    })
+}
+
+fn exec_chains(
+    session: &mut ChromeSession,
+    base_url: &str,
+    chains: &[Vec<Call>],
+    spec: &str,
+    title: &str,
+    stop: &AtomicBool,
+    report: &dyn Fn(RunEvent),
+    next_id: &mut u64,
+) -> Result<(), StepError> {
+    for chain in chains {
+        exec_chain(session, base_url, chain, spec, title, stop, report, next_id)?;
+    }
+    Ok(())
+}
+
+fn exec_chain(
+    session: &mut ChromeSession,
+    base_url: &str,
+    chain: &[Call],
+    spec: &str,
+    title: &str,
+    stop: &AtomicBool,
+    report: &dyn Fn(RunEvent),
+    next_id: &mut u64,
+) -> Result<(), StepError> {
+    let mut subject: Option<Subject> = None;
+    for call in chain {
+        if stop.load(Ordering::Relaxed) {
+            return Err(StepError::Stopped);
+        }
+        let id = bump(next_id);
+        let label = format_call(call);
+        emit(report, event(id, "command", "running", spec, title, &label, ""));
+        match apply_call(session, base_url, call, &mut subject, stop) {
+            Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, "")),
+            Err(StepError::Stopped) => {
+                emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
+                return Err(StepError::Stopped);
+            }
+            Err(StepError::Failed(message)) => {
+                emit(report, event(id, "command", "failed", spec, title, &label, &message));
+                return Err(StepError::Failed(message));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_call(
+    session: &mut ChromeSession,
+    base_url: &str,
+    call: &Call,
+    subject: &mut Option<Subject>,
+    stop: &AtomicBool,
+) -> Result<(), StepError> {
+    match call.method.as_str() {
+        "visit" => {
+            let url = resolve_url(base_url, &call.args[0]).map_err(StepError::Failed)?;
+            session.navigate(&url).map_err(classify)?;
+            *subject = None;
+            Ok(())
+        }
+        "reload" => {
+            session.reload().map_err(classify)?;
+            Ok(())
+        }
+        "go" => {
+            session.go(history_delta(&call.args[0])?).map_err(classify)?;
+            Ok(())
+        }
+        "wait" => wait_ms(&call.args[0], stop),
+        "viewport" => {
+            let width = number_arg(&call.args[0])?;
+            let height = number_arg(&call.args[1])?;
+            session.viewport(width, height).map_err(classify)
+        }
+        "title" => {
+            *subject = Some(Subject::Page("title".into()));
+            Ok(())
+        }
+        "url" => {
+            *subject = Some(Subject::Page("url".into()));
+            Ok(())
+        }
+        "location" => {
+            let key = call.args.first().map(String::as_str).unwrap_or("href");
+            if !matches!(
+                key,
+                "href" | "pathname" | "hash" | "search" | "host" | "hostname" | "port" | "origin" | "protocol"
+            ) {
+                return Err(StepError::Failed(format!("不支持的 location {key}")));
+            }
+            *subject = Some(Subject::Page(key.into()));
+            Ok(())
+        }
+        "get" => {
+            *subject = Some(Subject::Element(Locator::css(call.args[0].clone())));
+            wait_found(session, subject.as_ref().unwrap(), stop)
+        }
+        "contains" => {
+            *subject = Some(contains_subject(call, subject.as_ref()));
+            wait_found(session, subject.as_ref().unwrap(), stop)
+        }
+        "find" | "filter" | "eq" | "first" | "last" => {
+            refine(subject, call)?;
+            wait_found(session, subject.as_ref().unwrap(), stop)
+        }
+        "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "focus" | "blur" | "submit" => {
+            act(session, require_element(subject)?, call.method.as_str(), "", stop)
+        }
+        "scrollIntoView" => act(session, require_element(subject)?, "scroll", "", stop),
+        "select" => act(session, require_element(subject)?, "select", &call.args[0], stop),
+        "type" => act(session, require_element(subject)?, "type", &call.args[0], stop),
+        "clear" => act(session, require_element(subject)?, "clear", "", stop),
+        "should" | "and" => assert_should(session, require_subject(subject)?, call, stop),
+        other => Err(StepError::Failed(format!("不支持的命令 {other}"))),
+    }
+}
+
+fn history_delta(raw: &str) -> Result<i64, StepError> {
+    let delta = match raw {
+        "back" => -1,
+        "forward" => 1,
+        other => number_arg(other)?,
+    };
+    if delta == 0 {
+        return Err(StepError::Failed("go 的步数不能是 0".into()));
+    }
+    Ok(delta)
+}
+
+fn number_arg(raw: &str) -> Result<i64, StepError> {
+    raw.parse()
+        .map_err(|_| StepError::Failed(format!("期望数字，得到 {raw}")))
+}
+
+fn wait_ms(raw: &str, stop: &AtomicBool) -> Result<(), StepError> {
+    let ms = number_arg(raw)?;
+    if !(0..=10_000).contains(&ms) {
+        return Err(StepError::Failed("等待需要在 0 到 10000 毫秒之间".into()));
+    }
+    let deadline = Instant::now() + Duration::from_millis(ms as u64);
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return Err(StepError::Stopped);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn refine(subject: &mut Option<Subject>, call: &Call) -> Result<(), StepError> {
+    let Some(Subject::Element(locator)) = subject else {
+        return Err(StepError::Failed("前面没有可作用的元素".into()));
+    };
+    match call.method.as_str() {
+        "find" => locator.finds.push(call.args[0].clone()),
+        "filter" => locator.filter = Some(call.args[0].clone()),
+        "eq" => locator.index = Some(number_arg(&call.args[0])?),
+        "first" => locator.index = Some(0),
+        "last" => locator.index = Some(-1),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn contains_subject(call: &Call, current: Option<&Subject>) -> Subject {
+    match call.args.as_slice() {
+        [selector, text] => Subject::Element(Locator::text(Some(selector.clone()), text.clone())),
+        [text] => {
+            if let Some(Subject::Element(locator)) = current {
+                let mut next = locator.clone();
+                next.inner_text = Some(text.clone());
+                next.index = None;
+                Subject::Element(next)
+            } else {
+                Subject::Element(Locator::text(None, text.clone()))
+            }
+        }
+        _ => Subject::Element(Locator::text(None, String::new())),
+    }
+}
+
+fn require_subject(subject: &Option<Subject>) -> Result<Subject, StepError> {
+    subject
+        .clone()
+        .ok_or_else(|| StepError::Failed("前面没有可断言的对象".into()))
+}
+
+fn require_element(subject: &Option<Subject>) -> Result<Subject, StepError> {
+    match subject {
+        Some(Subject::Element(_)) => Ok(subject.clone().unwrap()),
+        _ => Err(StepError::Failed("前面没有可作用的元素".into())),
+    }
+}
+
+fn wait_found(session: &mut ChromeSession, subject: &Subject, stop: &AtomicBool) -> Result<(), StepError> {
+    poll(stop, || session.query(subject).map_err(classify), |state| {
+        if state.found {
+            Attempt::Done
+        } else {
+            Attempt::Retry("找不到元素".into())
+        }
+    })
+    .map(|_| ())
+}
+
+fn act(
+    session: &mut ChromeSession,
+    subject: Subject,
+    action: &str,
+    extra: &str,
+    stop: &AtomicBool,
+) -> Result<(), StepError> {
+    let extra = extra.to_string();
+    let name = action.to_string();
+    poll(
+        stop,
+        || session.act(&subject, &name, &extra).map_err(classify),
+        accept_visible,
+    )?;
+    if matches!(action, "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "select" | "submit") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+fn assert_should(
+    session: &mut ChromeSession,
+    subject: Subject,
+    call: &Call,
+    stop: &AtomicBool,
+) -> Result<(), StepError> {
+    let chainer = call.args[0].as_str();
+    let expected = call.args.get(1).map(String::as_str);
+    let third = call.args.get(2).map(String::as_str);
+    if matches!(chainer, "be.visible" | "exist" | "not.exist" | "be.disabled" | "be.enabled" | "be.checked" | "not.be.checked" | "be.empty" | "not.be.empty")
+        && expected.is_some()
+    {
+        return Err(StepError::Failed("这个断言不接受第二个参数".into()));
+    }
+    if matches!(chainer, "contain" | "include" | "have.text" | "have.value" | "eq" | "match" | "have.class")
+        && expected.is_none()
+    {
+        return Err(StepError::Failed("缺少期望值".into()));
+    }
+    if chainer == "have.length" && expected.is_none() {
+        return Err(StepError::Failed("缺少期望数量".into()));
+    }
+    if chainer == "have.attr" && expected.is_none() {
+        return Err(StepError::Failed("缺少属性名".into()));
+    }
+    let expected = expected.unwrap_or("").to_string();
+    let third = third.unwrap_or("").to_string();
+    let chainer = chainer.to_string();
+    if let Subject::Page(key) = subject {
+        let key = key.clone();
+        return poll(
+            stop,
+            || session.read_page(&key).map_err(classify),
+            |actual| judge_text(&chainer, &expected, actual),
+        )
+        .map(|_| ());
+    }
+    let mut queried = subject.clone();
+    if chainer == "have.attr" {
+        if let Subject::Element(locator) = &mut queried {
+            locator.attr = Some(expected.clone());
+        }
+    }
+    poll(
+        stop,
+        || session.query(&queried).map_err(classify),
+        |state| judge(&chainer, &expected, &third, state),
+    )
+    .map(|_| ())
+}
+
+fn judge(chainer: &str, expected: &str, third: &str, state: &QueryState) -> Attempt {
+    if let Some(reason) = &state.reason {
+        return Attempt::Fail(reason.clone());
+    }
+    if chainer == "have.length" {
+        let Ok(wanted) = expected.parse::<i64>() else {
+            return Attempt::Fail(format!("期望数量不是数字: {expected}"));
+        };
+        return if state.length == wanted {
+            Attempt::Done
+        } else {
+            Attempt::Retry(format!("数量是 {}，期望 {wanted}", state.length))
+        };
+    }
+    let ok = match chainer {
+        "exist" => state.found,
+        "not.exist" => !state.found,
+        "be.visible" => state.found && state.visible,
+        "be.disabled" => state.found && state.disabled,
+        "be.enabled" => state.found && !state.disabled,
+        "be.checked" => state.found && state.checked,
+        "not.be.checked" => state.found && !state.checked,
+        "be.empty" => state.found && state.empty,
+        "not.be.empty" => state.found && !state.empty,
+        "contain" | "include" => state.found && state.text.contains(expected),
+        "have.text" | "eq" => state.found && state.text == expected,
+        "have.value" => state.found && state.value == expected,
+        "have.class" => state.found && state.classes.split_whitespace().any(|item| item == expected),
+        "have.attr" => {
+            state.found
+                && state.attr_found
+                && (third.is_empty() || state.attr == third)
+        }
+        "match" => match regex::Regex::new(expected) {
+            Ok(pattern) => state.found && pattern.is_match(&state.text),
+            Err(err) => return Attempt::Fail(format!("正则无效: {err}")),
+        },
+        _ => return Attempt::Fail(format!("不支持的断言 {chainer}")),
+    };
+    if ok {
+        Attempt::Done
+    } else {
+        Attempt::Retry(failure_reason(chainer, expected, third, state))
+    }
+}
+
+fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {
+    let ok = match chainer {
+        "eq" | "have.text" => actual == expected,
+        "contain" | "include" => actual.contains(expected),
+        "match" => match regex::Regex::new(expected) {
+            Ok(pattern) => pattern.is_match(actual),
+            Err(err) => return Attempt::Fail(format!("正则无效: {err}")),
+        },
+        _ => return Attempt::Fail(format!("这个值不支持断言 {chainer}")),
+    };
+    if ok {
+        Attempt::Done
+    } else {
+        Attempt::Retry(format!("实际是「{actual}」，期望 {chainer} 「{expected}」"))
+    }
+}
+
+fn accept_visible(state: &QueryState) -> Attempt {
+    if let Some(reason) = &state.reason {
+        return Attempt::Fail(reason.clone());
+    }
+    if state.found && state.visible {
+        Attempt::Done
+    } else if state.found {
+        Attempt::Retry("元素不可见".into())
+    } else {
+        Attempt::Retry("找不到元素".into())
+    }
+}
+
+fn failure_reason(chainer: &str, expected: &str, third: &str, state: &QueryState) -> String {
+    if !state.found && chainer != "not.exist" {
+        return "找不到元素".into();
+    }
+    match chainer {
+        "be.visible" => "元素不可见".into(),
+        "exist" => "找不到元素".into(),
+        "not.exist" => "元素仍然存在".into(),
+        "be.disabled" => "元素没有禁用".into(),
+        "be.enabled" => "元素被禁用".into(),
+        "be.checked" => "元素没有勾选".into(),
+        "not.be.checked" => "元素仍然勾选".into(),
+        "be.empty" => format!("内容是「{}」", state.text),
+        "not.be.empty" => "元素是空的".into(),
+        "contain" | "include" => format!("文本是「{}」，不包含「{expected}」", state.text),
+        "have.text" | "eq" => format!("文本是「{}」，期望「{expected}」", state.text),
+        "have.value" => format!("值是「{}」，期望「{expected}」", state.value),
+        "have.class" => format!("类名是「{}」，没有「{expected}」", state.classes),
+        "have.attr" if !state.attr_found => format!("没有属性「{expected}」"),
+        "have.attr" => format!("属性 {expected} 是「{}」，期望「{third}」", state.attr),
+        "match" => format!("文本是「{}」，不匹配「{expected}」", state.text),
+        _ => format!("断言失败: {chainer}"),
+    }
+}
+
+enum Attempt {
+    Done,
+    Retry(String),
+    Fail(String),
+}
+
+fn poll<T>(
+    stop: &AtomicBool,
+    mut once: impl FnMut() -> Result<T, StepError>,
+    mut accept: impl FnMut(&T) -> Attempt,
+) -> Result<T, StepError> {
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let mut last;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(StepError::Stopped);
+        }
+        match once() {
+            Ok(value) => match accept(&value) {
+                Attempt::Done => return Ok(value),
+                Attempt::Retry(message) => last = message,
+                Attempt::Fail(message) => return Err(StepError::Failed(message)),
+            },
+            Err(StepError::Stopped) => return Err(StepError::Stopped),
+            Err(StepError::Failed(message)) if transient_step(&message) => last = message,
+            Err(err) => return Err(err),
+        }
+        if Instant::now() >= deadline {
+            return Err(StepError::Failed(last));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn classify(err: String) -> StepError {
+    if err == "已停止" {
+        StepError::Stopped
+    } else {
+        StepError::Failed(err)
+    }
+}
+
+fn transient_step(err: &str) -> bool {
+    let text = err.to_ascii_lowercase();
+    text.contains("context") || text.contains("destroyed") || text.contains("navigat") || text.contains("超时")
+}
+
+fn prepare_base(raw: Option<&str>, project: &Path) -> Result<(String, Option<StaticServer>), String> {
+    let chosen = match raw {
+        None => format!("http://127.0.0.1:{}", crate::free_port()?),
+        Some(value) if value.starts_with("http://") || value.starts_with("https://") => value.to_string(),
+        Some(value) => format!("http://{value}"),
+    };
+    let parsed = Url::parse(&chosen).map_err(|err| format!("baseUrl 无效: {err}"))?;
+    let host = parsed.host_str().unwrap_or("");
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let server = if loopback && !port_open(port) {
+        Some(StaticServer::start(project.to_path_buf(), port)?)
+    } else {
+        None
+    };
+    Ok((chosen, server))
+}
+
+fn port_open(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+fn resolve_url(base: &str, target: &str) -> Result<String, String> {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Ok(target.to_string());
+    }
+    let base = if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
+    };
+    Url::parse(&base)
+        .and_then(|url| url.join(target))
+        .map(|url| url.to_string())
+        .map_err(|err| err.to_string())
+}
+
+fn resolve_spec(root: &Path, spec: &str) -> Result<PathBuf, String> {
+    let full = root.join(spec).canonicalize().map_err(|err| format!("{spec}: {err}"))?;
+    let root = root.canonicalize().map_err(|err| err.to_string())?;
+    if !full.starts_with(&root) {
+        return Err(format!("{spec} 不在项目内"));
+    }
+    let name = full.file_name().and_then(|item| item.to_str()).unwrap_or("");
+    let supported = [".cy.js", ".cy.jsx", ".cy.ts", ".cy.tsx"]
+        .iter()
+        .any(|ext| name.ends_with(ext));
+    if !supported {
+        return Err(format!("{spec} 不是 Cypress 规格"));
+    }
+    Ok(full)
+}
+
+fn format_call(call: &Call) -> String {
+    if call.args.is_empty() {
+        return call.method.clone();
+    }
+    let args = call
+        .args
+        .iter()
+        .map(|arg| serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".into()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{} {args}", call.method)
+}
+
+fn bump(next_id: &mut u64) -> u64 {
+    let id = *next_id;
+    *next_id += 1;
+    id
+}
+
+fn event(
+    id: u64,
+    phase: &str,
+    status: &str,
+    spec: &str,
+    test: &str,
+    command: &str,
+    detail: &str,
+) -> RunEvent {
+    RunEvent {
+        id,
+        phase: phase.to_string(),
+        status: status.to_string(),
+        spec: spec.to_string(),
+        test: test.to_string(),
+        command: command.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+fn emit(report: &dyn Fn(RunEvent), event: RunEvent) {
+    report(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_project, RunOptions};
+    use crate::{browsers, example_project, free_port};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn kitchen_reports_two_passes_and_one_failure() {
+        let browser = browsers()
+            .into_iter()
+            .find(|item| item.name == "chrome")
+            .expect("本机需要 Chrome");
+        let port = free_port().unwrap();
+        let summary = run_project(
+            RunOptions {
+                project: example_project().unwrap(),
+                specs: Vec::new(),
+                browser: PathBuf::from(browser.path),
+                headless: true,
+                base_url: Some(format!("http://127.0.0.1:{port}")),
+                stop: Arc::new(AtomicBool::new(false)),
+                pid: Arc::new(Mutex::new(None)),
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.passed, 5, "{summary:?}");
+        assert_eq!(summary.failed, 1, "{summary:?}");
+        assert!(!summary.cancelled);
+    }
+}

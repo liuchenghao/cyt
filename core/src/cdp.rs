@@ -1,0 +1,908 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone)]
+pub(crate) struct Locator {
+    pub kind: String,
+    pub selector: Option<String>,
+    pub text: Option<String>,
+    pub finds: Vec<String>,
+    pub filter: Option<String>,
+    pub index: Option<i64>,
+    pub inner_text: Option<String>,
+    pub attr: Option<String>,
+}
+
+impl Locator {
+    pub(crate) fn css(selector: String) -> Self {
+        Self {
+            kind: "css".into(),
+            selector: Some(selector),
+            text: None,
+            finds: Vec::new(),
+            filter: None,
+            index: None,
+            inner_text: None,
+            attr: None,
+        }
+    }
+
+    pub(crate) fn text(selector: Option<String>, text: String) -> Self {
+        Self {
+            kind: "text".into(),
+            selector,
+            text: Some(text),
+            finds: Vec::new(),
+            filter: None,
+            index: None,
+            inner_text: None,
+            attr: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Subject {
+    Element(Locator),
+    Page(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueryState {
+    pub found: bool,
+    pub visible: bool,
+    pub text: String,
+    pub value: String,
+    pub disabled: bool,
+    pub checked: bool,
+    pub classes: String,
+    pub empty: bool,
+    pub attr: String,
+    pub attr_found: bool,
+    pub length: i64,
+    pub reason: Option<String>,
+}
+
+pub(crate) struct ChromeSession {
+    ws: Option<Ws>,
+    child: Option<Child>,
+    pid: u32,
+    profile: PathBuf,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    pub version: String,
+    id: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl ChromeSession {
+    pub(crate) fn launch(
+        browser: &Path,
+        headless: bool,
+        stop: Arc<AtomicBool>,
+        pid_slot: Arc<Mutex<Option<u32>>>,
+    ) -> Result<Self, String> {
+        if !browser.is_file() {
+            return Err(format!("找不到浏览器 {}", browser.display()));
+        }
+        let port = crate::free_port()?;
+        let profile = std::env::temp_dir().join(format!("cypress-tauri-{}-{}", std::process::id(), port));
+        fs::create_dir_all(&profile).map_err(|err| err.to_string())?;
+        let log_path = profile.join("chrome.log");
+        let log_file = File::create(&log_path).map_err(|err| err.to_string())?;
+        let mut command = Command::new(browser);
+        command
+            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-address=127.0.0.1")
+            .arg("--remote-allow-origins=*")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-background-networking")
+            .arg("--disable-sync")
+            .arg("--disable-extensions")
+            .arg("--disable-popup-blocking")
+            .arg("--disable-translate")
+            .arg("--metrics-recording-only")
+            .arg("--no-service-autorun")
+            .arg("--password-store=basic")
+            .arg("--use-mock-keychain")
+            .arg("--window-size=1100,800");
+        if headless {
+            command.arg("--headless=new").arg("--disable-gpu");
+        }
+        command
+            .arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(|err| {
+            let _ = fs::remove_dir_all(&profile);
+            format!("启动浏览器失败: {err}")
+        })?;
+        let pid = child.id();
+        if let Ok(mut slot) = pid_slot.lock() {
+            *slot = Some(pid);
+        }
+        match attach(port) {
+            Ok((ws, version)) => Ok(Self {
+                ws: Some(ws),
+                child: Some(child),
+                pid,
+                profile,
+                pid_slot,
+                version,
+                id: 2,
+                stop,
+            }),
+            Err(err) => {
+                let log = tail(&log_path);
+                kill_group(pid);
+                let _ = child.wait();
+                if let Ok(mut slot) = pid_slot.lock() {
+                    *slot = None;
+                }
+                let _ = fs::remove_dir_all(&profile);
+                Err(format!("{err}\n{log}"))
+            }
+        }
+    }
+
+    pub(crate) fn navigate(&mut self, url: &str) -> Result<(), String> {
+        let response = self.call("Page.navigate", json!({ "url": url }))?;
+        if let Some(err) = response["result"]["errorText"].as_str() {
+            return Err(err.to_string());
+        }
+        self.wait_ready()
+    }
+
+    pub(crate) fn reload(&mut self) -> Result<(), String> {
+        self.call("Page.reload", json!({ "ignoreCache": false }))?;
+        self.wait_ready()
+    }
+
+    pub(crate) fn go(&mut self, delta: i64) -> Result<(), String> {
+        self.eval(&format!("history.go({delta})"))?;
+        thread::sleep(Duration::from_millis(50));
+        self.wait_ready()
+    }
+
+    pub(crate) fn viewport(&mut self, width: i64, height: i64) -> Result<(), String> {
+        if !(1..=4000).contains(&width) || !(1..=4000).contains(&height) {
+            return Err("viewport 尺寸需要在 1 到 4000 之间".into());
+        }
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn read_page(&mut self, key: &str) -> Result<String, String> {
+        let expression = match key {
+            "title" => "document.title".to_string(),
+            "url" | "href" | "pathname" | "hash" | "search" | "host" | "hostname" | "port"
+            | "origin" | "protocol" => format!("location.{key}", key = if key == "url" { "href" } else { key }),
+            other => return Err(format!("不支持的页面属性 {other}")),
+        };
+        match self.eval(&expression)? {
+            Value::String(value) => Ok(value),
+            Value::Null => Ok(String::new()),
+            other => Ok(other.to_string()),
+        }
+    }
+
+    pub(crate) fn query(&mut self, subject: &Subject) -> Result<QueryState, String> {
+        self.eval_state(subject, "query", "")
+    }
+
+    pub(crate) fn act(&mut self, subject: &Subject, action: &str, extra: &str) -> Result<QueryState, String> {
+        self.eval_state(subject, action, extra)
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.stopped() {
+                return Err("已停止".into());
+            }
+            if Instant::now() > deadline {
+                return Err("页面没有加载完".into());
+            }
+            match self.eval("document.readyState") {
+                Ok(value) => {
+                    let state = value.as_str().unwrap_or("");
+                    if state == "complete" || state == "interactive" {
+                        thread::sleep(Duration::from_millis(40));
+                        return Ok(());
+                    }
+                }
+                Err(err) if transient(&err) => {}
+                Err(err) => return Err(err),
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn eval_state(&mut self, subject: &Subject, action: &str, extra: &str) -> Result<QueryState, String> {
+        let Subject::Element(locator) = subject else {
+            return Err("这个命令需要元素".into());
+        };
+        let value = self.eval(&script(locator, action, extra))?;
+        Ok(state_from(&value))
+    }
+
+    fn eval(&mut self, expression: &str) -> Result<Value, String> {
+        let response = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+        )?;
+        if response["result"]["exceptionDetails"].is_object() {
+            let text = response
+                .pointer("/result/exceptionDetails/exception/description")
+                .or_else(|| response.pointer("/result/exceptionDetails/text"))
+                .and_then(|item| item.as_str())
+                .unwrap_or("脚本执行失败");
+            return Err(text.to_string());
+        }
+        Ok(response["result"]["result"]["value"].clone())
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.id += 1;
+        let id = self.id;
+        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+        let ws = self.ws.as_mut().ok_or("调试连接不存在")?;
+        ws.send_text(&payload)?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if self.stopped() {
+                return Err("已停止".into());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("{method} 超时"));
+            }
+            let ws = self.ws.as_mut().ok_or("调试连接不存在")?;
+            match ws.recv_text() {
+                Ok(text) => {
+                    let value: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+                    if value.get("id").and_then(|item| item.as_u64()) != Some(id) {
+                        continue;
+                    }
+                    if let Some(err) = value.get("error") {
+                        return Err(err.to_string());
+                    }
+                    return Ok(value);
+                }
+                Err(WsErr::Timeout) => continue,
+                Err(WsErr::Fatal(err)) => return Err(err),
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ChromeSession {
+    fn drop(&mut self) {
+        self.ws.take();
+        kill_group(self.pid);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        if let Ok(mut slot) = self.pid_slot.lock() {
+            if *slot == Some(self.pid) {
+                *slot = None;
+            }
+        }
+        let _ = fs::remove_dir_all(&self.profile);
+    }
+}
+
+fn attach(port: u16) -> Result<(Ws, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut version = String::from("Chrome");
+    let mut socket_url = None;
+    while Instant::now() < deadline {
+        if let Ok(body) = http_get(port, "/json/version") {
+            if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                if let Some(name) = value["Browser"].as_str() {
+                    version = name.to_string();
+                }
+            }
+        }
+        if let Ok(body) = http_get(port, "/json/list") {
+            if let Ok(list) = serde_json::from_str::<Vec<Value>>(&body) {
+                socket_url = list.iter().find_map(|page| {
+                    (page["type"] == "page")
+                        .then(|| page["webSocketDebuggerUrl"].as_str())
+                        .flatten()
+                        .map(str::to_string)
+                });
+                if socket_url.is_some() {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let socket_url = socket_url.ok_or("Chrome 没有打开调试端口")?;
+    let mut ws = Ws::connect(&socket_url).map_err(|err| err.to_string())?;
+    enable(&mut ws, 1, "Page.enable")?;
+    enable(&mut ws, 2, "Runtime.enable")?;
+    Ok((ws, version))
+}
+
+fn enable(ws: &mut Ws, id: u64, method: &str) -> Result<(), String> {
+    ws.send_text(&json!({ "id": id, "method": method, "params": {} }).to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Instant::now() > deadline {
+            return Err(format!("{method} 超时"));
+        }
+        match ws.recv_text() {
+            Ok(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if value.get("id").and_then(|item| item.as_u64()) == Some(id) {
+                    return Ok(());
+                }
+            }
+            Err(WsErr::Timeout) => continue,
+            Err(WsErr::Fatal(err)) => return Err(err),
+        }
+    }
+}
+
+fn http_get(port: u16, path: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
+    .map_err(|err| err.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|err| err.to_string())?;
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| err.to_string())?;
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return Err("HTTP 响应不完整".into());
+    };
+    if !head.contains("200") {
+        return Err(head.lines().next().unwrap_or("HTTP 失败").to_string());
+    }
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        Ok(decode_chunked(body))
+    } else {
+        Ok(body.to_string())
+    }
+}
+
+fn decode_chunked(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut index = 0;
+    let mut out = Vec::new();
+    while index < bytes.len() {
+        let Some(rel) = bytes[index..].windows(2).position(|item| item == b"\r\n") else {
+            break;
+        };
+        let line = std::str::from_utf8(&bytes[index..index + rel]).unwrap_or("0");
+        let size =
+            usize::from_str_radix(line.split(';').next().unwrap_or("0").trim(), 16).unwrap_or(0);
+        index += rel + 2;
+        if size == 0 {
+            break;
+        }
+        let end = (index + size).min(bytes.len());
+        out.extend_from_slice(&bytes[index..end]);
+        index = end;
+        if bytes.get(index..index + 2) == Some(b"\r\n") {
+            index += 2;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn tail(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let tail = text.chars().rev().take(400).collect::<String>();
+    tail.chars().rev().collect()
+}
+
+pub(crate) fn kill_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args(["-9", &format!("-{pid}")])
+        .output();
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+}
+
+fn transient(err: &str) -> bool {
+    let text = err.to_ascii_lowercase();
+    text.contains("context")
+        || text.contains("destroyed")
+        || text.contains("navigat")
+        || text.contains("timeout")
+        || text.contains("超时")
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FinderSpec<'a> {
+    kind: &'a str,
+    selector: Option<&'a str>,
+    text: Option<&'a str>,
+    finds: &'a [String],
+    filter: Option<&'a str>,
+    index: Option<i64>,
+    inner_text: Option<&'a str>,
+    attr: Option<&'a str>,
+}
+
+fn script(locator: &Locator, action: &str, extra: &str) -> String {
+    let spec = FinderSpec {
+        kind: &locator.kind,
+        selector: locator.selector.as_deref(),
+        text: locator.text.as_deref(),
+        finds: &locator.finds,
+        filter: locator.filter.as_deref(),
+        index: locator.index,
+        inner_text: locator.inner_text.as_deref(),
+        attr: locator.attr.as_deref(),
+    };
+    let spec = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+    let action = serde_json::to_string(action).unwrap_or_else(|_| "\"query\"".into());
+    let extra = serde_json::to_string(extra).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function() {{
+  const spec = {spec};
+  const action = {action};
+  const extra = {extra};
+  function textOf(el) {{ return (el.innerText || el.textContent || ''); }}
+  function smallest(list, needle) {{
+    let best = null;
+    let bestLen = Infinity;
+    for (const el of list) {{
+      if (!el) continue;
+      const t = textOf(el);
+      if (!t.includes(needle)) continue;
+      if (t.length < bestLen) {{ best = el; bestLen = t.length; }}
+    }}
+    return best;
+  }}
+  function visible(el) {{
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }}
+  function base() {{
+    if (spec.kind === 'text') {{
+      const pool = spec.selector
+        ? [...document.querySelectorAll(spec.selector)]
+        : [document.body, ...document.querySelectorAll('body *')];
+      const best = smallest(pool, spec.text || '');
+      return best ? [best] : [];
+    }}
+    if (!spec.selector) return [];
+    return [...document.querySelectorAll(spec.selector)];
+  }}
+  let nodes = base();
+  for (const sel of spec.finds || []) nodes = nodes.flatMap((node) => [...node.querySelectorAll(sel)]);
+  if (spec.filter) nodes = nodes.filter((node) => node.matches(spec.filter));
+  if (spec.innerText) {{
+    const pool = nodes.flatMap((node) => [node, ...node.querySelectorAll('*')]);
+    const best = smallest(pool, spec.innerText);
+    nodes = best ? [best] : [];
+  }}
+  if (spec.index !== null && spec.index !== undefined) {{
+    const i = spec.index < 0 ? nodes.length + spec.index : spec.index;
+    nodes = i >= 0 && nodes[i] ? [nodes[i]] : [];
+  }}
+  const el = nodes[0] || null;
+  const matchCount = nodes.length;
+  function pack(reason) {{
+    const attrFound = !!(el && spec.attr && el.hasAttribute(spec.attr));
+    return {{
+      found: !!el,
+      visible: visible(el),
+      text: el ? textOf(el).trim() : '',
+      value: el && ('value' in el) ? String(el.value) : '',
+      disabled: !!(el && (el.disabled || el.getAttribute('aria-disabled') === 'true')),
+      checked: !!(el && el.checked),
+      classes: el ? String(el.className || '') : '',
+      empty: el ? (textOf(el).trim() === '' && (!('value' in el) || String(el.value) === '')) : false,
+      attr: attrFound ? String(el.getAttribute(spec.attr) ?? '') : '',
+      attrFound,
+      length: matchCount,
+      reason
+    }};
+  }}
+  function writeValue(node, next, typed) {{
+    if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {{
+      const proto = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(node, next); else node.value = next;
+      node.dispatchEvent(new InputEvent('input', {{ bubbles:true, data:typed, inputType: typed ? 'insertText' : 'deleteContentBackward' }}));
+      node.dispatchEvent(new Event('change', {{ bubbles:true }}));
+      return;
+    }}
+    node.textContent = next;
+    node.dispatchEvent(new InputEvent('input', {{ bubbles:true }}));
+  }}
+  if (action === 'query') return pack(null);
+  if (!el || !visible(el)) return pack(null);
+  if (action === 'click') {{ el.click(); return pack(null); }}
+  if (action === 'dblclick') {{
+    el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
+    el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
+    el.dispatchEvent(new MouseEvent('dblclick', {{ bubbles:true }}));
+    return pack(null);
+  }}
+  if (action === 'rightclick') {{
+    el.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles:true, button:2, cancelable:true }}));
+    return pack(null);
+  }}
+  if (action === 'check' || action === 'uncheck') {{
+    if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return pack('元素不能勾选');
+    const want = action === 'check';
+    if (el.checked !== want) el.click();
+    return pack(el.checked === want ? null : '勾选状态没有改变');
+  }}
+  if (action === 'select') {{
+    if (!(el instanceof HTMLSelectElement)) return pack('元素不是 select');
+    const option = [...el.options].find((item) => item.value === extra) || [...el.options].find((item) => textOf(item).trim() === extra);
+    if (!option) return pack('没有这个选项');
+    el.value = option.value;
+    el.dispatchEvent(new Event('input', {{ bubbles:true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles:true }}));
+    return pack(null);
+  }}
+  if (action === 'focus') {{
+    if (el === document.body) return pack(null);
+    el.focus();
+    return pack(document.activeElement === el ? null : '元素不能获得焦点');
+  }}
+  if (action === 'blur') {{ el.blur(); return pack(null); }}
+  if (action === 'scroll') {{ el.scrollIntoView({{ block:'center', inline:'center' }}); return pack(null); }}
+  if (action === 'submit') {{
+    const form = el instanceof HTMLFormElement ? el : el.form;
+    if (!form) return pack('元素不在表单里');
+    if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+    return pack(null);
+  }}
+  if (action === 'clear') {{
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
+    el.focus();
+    writeValue(el, '', '');
+    return pack(null);
+  }}
+  if (action === 'type') {{
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
+    const enter = extra.endsWith('{{enter}}');
+    const typed = enter ? extra.slice(0, -7) : extra;
+    el.focus();
+    const next = (el.isContentEditable ? textOf(el) : String(el.value || '')) + typed;
+    writeValue(el, next, typed);
+    if (enter) el.dispatchEvent(new KeyboardEvent('keydown', {{ key:'Enter', code:'Enter', bubbles:true }}));
+    return pack(null);
+  }}
+  return pack('不支持的动作');
+}})()"#
+    )
+}
+
+fn state_from(value: &Value) -> QueryState {
+    QueryState {
+        found: value.get("found").and_then(|item| item.as_bool()).unwrap_or(false),
+        visible: value.get("visible").and_then(|item| item.as_bool()).unwrap_or(false),
+        text: value.get("text").and_then(|item| item.as_str()).unwrap_or("").to_string(),
+        value: value.get("value").and_then(|item| item.as_str()).unwrap_or("").to_string(),
+        disabled: value.get("disabled").and_then(|item| item.as_bool()).unwrap_or(false),
+        checked: value.get("checked").and_then(|item| item.as_bool()).unwrap_or(false),
+        classes: value.get("classes").and_then(|item| item.as_str()).unwrap_or("").to_string(),
+        empty: value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false),
+        attr: value.get("attr").and_then(|item| item.as_str()).unwrap_or("").to_string(),
+        attr_found: value.get("attrFound").and_then(|item| item.as_bool()).unwrap_or(false),
+        length: value.get("length").and_then(|item| item.as_i64()).unwrap_or(0),
+        reason: value
+            .get("reason")
+            .and_then(|item| item.as_str())
+            .filter(|item| !item.is_empty())
+            .map(str::to_string),
+    }
+}
+
+struct Ws {
+    stream: TcpStream,
+    pending: Vec<u8>,
+}
+
+enum WsErr {
+    Timeout,
+    Fatal(String),
+}
+
+impl std::fmt::Display for WsErr {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WsErr::Timeout => formatter.write_str("调试连接超时"),
+            WsErr::Fatal(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl Ws {
+    fn connect(raw: &str) -> Result<Self, WsErr> {
+        let rest = raw
+            .trim()
+            .strip_prefix("ws://")
+            .ok_or_else(|| WsErr::Fatal("只接受 ws:// 调试地址".into()))?;
+        let (host, path) = rest
+            .split_once('/')
+            .ok_or_else(|| WsErr::Fatal("调试地址缺少路径".into()))?;
+        let addr: SocketAddr = host
+            .replace("localhost", "127.0.0.1")
+            .parse()
+            .map_err(|err| WsErr::Fatal(format!("调试地址无效: {err}")))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .map_err(|err| WsErr::Fatal(err.to_string()))?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(800)))
+            .map_err(|err| WsErr::Fatal(err.to_string()))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| WsErr::Fatal(err.to_string()))?;
+        let key = ws_key();
+        let request = format!(
+            "GET /{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://127.0.0.1\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|err| WsErr::Fatal(err.to_string()))?;
+        let mut socket = Self {
+            stream,
+            pending: Vec::new(),
+        };
+        socket.read_handshake()?;
+        Ok(socket)
+    }
+
+    fn read_handshake(&mut self) -> Result<(), WsErr> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let split_at = loop {
+            if Instant::now() > deadline {
+                return Err(WsErr::Fatal("握手超时".into()));
+            }
+            if let Some(pos) = buf.windows(4).position(|item| item == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(WsErr::Fatal("握手被关闭".into())),
+                Ok(count) => buf.extend_from_slice(&tmp[..count]),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(WsErr::Fatal(err.to_string())),
+            }
+            if buf.len() > 65_536 {
+                return Err(WsErr::Fatal("握手响应过大".into()));
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..split_at]).into_owned();
+        if !head.contains("101") {
+            return Err(WsErr::Fatal(
+                head.lines().next().unwrap_or("握手失败").to_string(),
+            ));
+        }
+        self.pending.extend_from_slice(&buf[split_at..]);
+        Ok(())
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.send_frame(0x1, text.as_bytes())
+            .map_err(|err| match err {
+                WsErr::Fatal(message) => message,
+                WsErr::Timeout => "发送超时".into(),
+            })
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsErr> {
+        let mask = [0x5a, 0x3c, 0x11, 0x9e];
+        let mut header = Vec::new();
+        header.push(0x80 | opcode);
+        let len = payload.len();
+        if len < 126 {
+            header.push(0x80 | len as u8);
+        } else if len <= u16::MAX as usize {
+            header.push(0x80 | 126);
+            header.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            header.push(0x80 | 127);
+            header.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        header.extend_from_slice(&mask);
+        self.stream
+            .write_all(&header)
+            .map_err(|err| WsErr::Fatal(err.to_string()))?;
+        let masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| byte ^ mask[index % 4])
+            .collect();
+        self.stream
+            .write_all(&masked)
+            .map_err(|err| WsErr::Fatal(err.to_string()))
+    }
+
+    fn recv_text(&mut self) -> Result<String, WsErr> {
+        let mut acc = Vec::new();
+        loop {
+            let mut head = [0u8; 2];
+            self.read_exact(&mut head)?;
+            let opcode = head[0] & 0x0f;
+            let fin = head[0] & 0x80 != 0;
+            let masked = head[1] & 0x80 != 0;
+            let mut len = (head[1] & 0x7f) as u64;
+            if len == 126 {
+                let mut extra = [0u8; 2];
+                self.read_exact(&mut extra)?;
+                len = u16::from_be_bytes(extra) as u64;
+            } else if len == 127 {
+                let mut extra = [0u8; 8];
+                self.read_exact(&mut extra)?;
+                len = u64::from_be_bytes(extra);
+            }
+            if len > 8_000_000 {
+                return Err(WsErr::Fatal("调试帧过大".into()));
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                self.read_exact(&mut mask)?;
+            }
+            let mut payload = vec![0u8; len as usize];
+            if len > 0 {
+                self.read_exact(&mut payload)?;
+            }
+            if masked {
+                for (index, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[index % 4];
+                }
+            }
+            match opcode {
+                0x1 | 0x0 => {
+                    acc.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(acc).map_err(|err| WsErr::Fatal(err.to_string()));
+                    }
+                }
+                0x9 => self.send_frame(0xA, &payload)?,
+                0xA => {}
+                0x8 => return Err(WsErr::Fatal("调试连接已关闭".into())),
+                other => return Err(WsErr::Fatal(format!("未知帧 {other}"))),
+            }
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), WsErr> {
+        let mut offset = 0;
+        if !self.pending.is_empty() {
+            let count = self.pending.len().min(buf.len());
+            buf[..count].copy_from_slice(&self.pending[..count]);
+            self.pending.drain(..count);
+            offset = count;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while offset < buf.len() {
+            if Instant::now() > deadline {
+                return Err(if offset == 0 {
+                    WsErr::Timeout
+                } else {
+                    WsErr::Fatal("调试帧不完整".into())
+                });
+            }
+            match self.stream.read(&mut buf[offset..]) {
+                Ok(0) => return Err(WsErr::Fatal("调试连接已关闭".into())),
+                Ok(count) => offset += count,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if offset == 0 {
+                        return Err(WsErr::Timeout);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(WsErr::Fatal(err.to_string())),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ws_key() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let bytes = nanos.to_le_bytes();
+    let mut raw = [0u8; 16];
+    for (index, byte) in raw.iter_mut().enumerate() {
+        *byte = bytes[index % 8] ^ (index as u8).wrapping_mul(17);
+    }
+    base64(&raw)
+}
+
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= data.len() {
+        let value = ((data[index] as u32) << 16)
+            | ((data[index + 1] as u32) << 8)
+            | data[index + 2] as u32;
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        out.push(TABLE[((value >> 6) & 63) as usize] as char);
+        out.push(TABLE[(value & 63) as usize] as char);
+        index += 3;
+    }
+    if index < data.len() {
+        let mut value = (data[index] as u32) << 16;
+        let mut count = 1;
+        if index + 1 < data.len() {
+            value |= (data[index + 1] as u32) << 8;
+            count = 2;
+        }
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        if count == 2 {
+            out.push(TABLE[((value >> 6) & 63) as usize] as char);
+            out.push('=');
+        } else {
+            out.push('=');
+            out.push('=');
+        }
+    }
+    out
+}

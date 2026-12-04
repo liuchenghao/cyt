@@ -1,0 +1,25 @@
+[package]
+name = "cypress-tauri"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Tauri shell for the Cypress open/run rewrite"
+
+[lib]
+name = "cypress_tauri"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cypress-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.12", features = [] }
+tauri-plugin-dialog = "=2.8.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["NSScreen", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", features = ["NSGeometry"] }

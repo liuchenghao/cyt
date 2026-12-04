@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>More</title>
+</head>
+<body>
+  <main>
+    <h1>More</h1>
+    <ul id="items">
+      <li class="on">One</li>
+      <li>Two</li>
+      <li class="on">Three</li>
+    </ul>
+    <label><input id="agree" type="checkbox" /> Agree</label>
+    <select id="color">
+      <option value="">Pick</option>
+      <option value="red">Red</option>
+      <option value="blue">Blue</option>
+    </select>
+    <p id="picked"></p>
+    <form id="form">
+      <input id="note" name="note" />
+      <button id="send" type="submit">Send</button>
+    </form>
+    <p id="sent"></p>
+    <button id="dbl" type="button">Double</button>
+    <button id="menu" type="button">Menu</button>
+    <p id="taps"></p>
+    <button id="locked" type="button" disabled>Locked</button>
+    <button id="open" type="button">Open</button>
+    <p id="blank"></p>
+    <a id="jump" href="#section">Section</a>
+    <div id="section">Here</div>
+  </main>
+  <script>
+    document.getElementById('color').addEventListener('change', function () {
+      document.getElementById('picked').textContent = this.value
+    })
+    document.getElementById('form').addEventListener('submit', function (event) {
+      event.preventDefault()
+      document.getElementById('sent').textContent = document.getElementById('note').value
+    })
+    document.getElementById('dbl').addEventListener('dblclick', function () {
+      document.getElementById('taps').textContent = 'double'
+    })
+    document.getElementById('menu').addEventListener('contextmenu', function (event) {
+      event.preventDefault()
+      document.getElementById('taps').textContent = 'menu'
+    })
+  </script>
+</body>
+</html>
