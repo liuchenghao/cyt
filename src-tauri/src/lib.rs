@@ -401,15 +401,16 @@ fn route_hook(payload: &str) -> String {
     pattern = String(pattern || '').trim().replace(/^\*\*\/?/, '').replace(/^\*/, '').replace(/\*$/, '');
     return pattern.length > 0 && String(url).indexOf(pattern) !== -1;
   }}
-  function take(method, url) {{
+  function take(method, url, body) {{
     var stubs = window.__cypressTauriStubs || [];
     method = String(method || 'GET').toUpperCase();
     for (var i = stubs.length - 1; i >= 0; i--) {{
       var stub = stubs[i];
       if (String(stub.method || 'GET').toUpperCase() === method && matches(stub.pattern, url)) {{
         if (stub.alias) {{
+          var text = typeof body === 'string' ? body : '';
           window.__cypressTauriHits = window.__cypressTauriHits || [];
-          window.__cypressTauriHits.push(stub.alias);
+          window.__cypressTauriHits.push({{ alias: stub.alias, url: String(url || ''), body: text }});
         }}
         return stub;
       }}
@@ -424,7 +425,7 @@ fn route_hook(payload: &str) -> String {
     window.fetch = function(input, init) {{
       var url = typeof input === 'string' ? input : (input && input.url) || '';
       var method = (init && init.method) || (input && input.method) || 'GET';
-      var stub = take(method, url);
+      var stub = take(method, url, init && init.body);
       if (!stub) return origFetch.apply(this, arguments);
       return new Promise(function(resolve) {{
         wait(stub, function() {{
@@ -476,7 +477,7 @@ fn route_hook(payload: &str) -> String {
         if (event.type !== 'readystatechange' && typeof handler === 'function') handler.call(api, event);
       }},
       send: function(body) {{
-        var stub = take(method, url);
+        var stub = take(method, url, body);
         if (!stub) return real.send.apply(real, arguments);
         api._stub = stub;
         var text = stub.body == null ? '' : String(stub.body);

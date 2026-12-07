@@ -1022,8 +1022,7 @@ impl<'a> Cursor<'a> {
             if method == "then" {
                 let (start, end) = self.capture_balanced('(', ')')?;
                 let body = &self.src[start..end];
-                calls.extend(expects_from_then(body));
-                calls.extend(cookies_from_then(body));
+                calls.extend(sync_from_then(body));
             } else if matches!(method.as_str(), "window" | "task") {
                 let _ = self.capture_balanced('(', ')')?;
             } else {
@@ -1094,6 +1093,111 @@ fn number_field(source: &str, name: &str) -> Option<u64> {
     let rest = source.split(&token).nth(1)?.trim_start();
     let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     digits.parse().ok()
+}
+
+fn sync_from_then(body: &str) -> Vec<Call> {
+    let mut calls = Vec::new();
+    calls.extend(expects_from_then(body));
+    calls.extend(cookies_from_then(body));
+    calls.extend(request_from_then(body));
+    calls.extend(pathname_from_then(body));
+    calls.extend(cookie_value_from_then(body));
+    calls.extend(count_from_then(body));
+    calls.extend(storage_from_then(body));
+    calls
+}
+
+fn request_from_then(body: &str) -> Vec<Call> {
+    let mut calls = Vec::new();
+    for chunk in body.split("expect(").skip(1) {
+        let head = chunk.split(".to.").next().unwrap_or("");
+        if head.contains("request.url") {
+            if let Some(value) = chai_string(chunk, "include").or_else(|| chai_string(chunk, "contain")) {
+                calls.push(plain_call("should", vec!["include".into(), value]));
+            }
+        } else if head.contains("request.body") {
+            if let Some(key) = chai_string(chunk, "property") {
+                calls.push(plain_call("should", vec!["have.property".into(), key]));
+            }
+        }
+    }
+    calls
+}
+
+fn pathname_from_then(body: &str) -> Vec<Call> {
+    if !body.contains("location.pathname") {
+        return Vec::new();
+    }
+    let mut calls = vec![plain_call("location", vec!["pathname".into()])];
+    for chunk in body.split("expect(").skip(1) {
+        let head = chunk.split(".to.").next().unwrap_or("");
+        if !head.contains("location.pathname") {
+            continue;
+        }
+        if let Some(value) = chai_string(chunk, "not.include") {
+            calls.push(plain_call("should", vec!["not.include".into(), value]));
+        } else if let Some(value) = chai_string(chunk, "include").or_else(|| chai_string(chunk, "contain")) {
+            calls.push(plain_call("should", vec!["include".into(), value]));
+        } else if let Some(value) = chai_string(chunk, "eq") {
+            calls.push(plain_call("should", vec!["eq".into(), value]));
+        }
+    }
+    if calls.len() == 1 { Vec::new() } else { calls }
+}
+
+fn cookie_value_from_then(body: &str) -> Vec<Call> {
+    let mut calls = Vec::new();
+    for chunk in body.split("expect(").skip(1) {
+        let head = chunk.split(".to.").next().unwrap_or("");
+        if !head.contains(".value") || head.contains("request.") {
+            continue;
+        }
+        if let Some(value) = chai_string(chunk, "eq") {
+            calls.push(plain_call("should", vec!["eq".into(), value]));
+        }
+    }
+    calls
+}
+
+fn count_from_then(body: &str) -> Vec<Call> {
+    if !body.contains("expect(count") || body.contains("parseInt") {
+        return Vec::new();
+    }
+    let Some(bound) = number_after(body, "greaterThan") else {
+        return Vec::new();
+    };
+    vec![
+        plain_call("latestHits", vec![]),
+        plain_call("should", vec!["be.greaterThan".into(), bound]),
+    ]
+}
+
+fn storage_from_then(body: &str) -> Vec<Call> {
+    let mut calls = Vec::new();
+    if body.contains("sessionStorage.clear()") {
+        calls.push(plain_call("clearSession", vec![]));
+    }
+    if let Some(rest) = body.split("localStorage.setItem(").nth(1) {
+        if let Some(key) = first_quoted(rest) {
+            if let Some(value) = rest.split_once(',').and_then(|(_, item)| first_quoted(item)) {
+                calls.push(plain_call("writeStorage", vec![key, value]));
+            }
+        }
+    }
+    if body.contains("localStorage.getItem") && body.contains("not.be.null") {
+        if let Some(rest) = body.split("localStorage.getItem(").nth(1) {
+            if let Some(key) = first_quoted(rest) {
+                calls.push(plain_call("readStorage", vec![key]));
+                calls.push(plain_call("should", vec!["not.be.null".into()]));
+            }
+        }
+    }
+    calls
+}
+
+fn chai_string(chunk: &str, name: &str) -> Option<String> {
+    let token = format!(".{name}(");
+    first_quoted(chunk.split(&token).nth(1)?)
 }
 
 fn plain_call(method: &str, args: Vec<String>) -> Call {
@@ -1448,6 +1552,70 @@ mod tests {
         assert_eq!(chain[3][0].method, "setCookie");
         assert_eq!(chain[3][0].args[0], "username");
         assert_eq!(chain[3][1].args[1], "\u{4}Admin@123");
+    }
+
+    #[test]
+    fn syncs_request_location_cookie_count_and_storage() {
+        let source = r#"
+            it('同步', () => {
+              cy.wait('@phoneCode').then((xhr) => {
+                expect(xhr.request.url).to.include('phoneNumber=abc')
+              })
+              cy.wait('@loginCipher').then((xhr) => {
+                expect(xhr.request.body).to.have.property('key')
+                expect(xhr.request.body).to.have.property('reqBody')
+              })
+              cy.window().then((win) => {
+                expect(win.location.pathname, '应回到登录页').to.eq('/login')
+                expect(win.location.pathname, '不应改密').to.not.include('/resetPswd')
+              })
+              cy.getCookie('Admin-Token').then((c) => {
+                expect(c.value, '写入 token').to.eq('from-url')
+              })
+              cy.then(() => {
+                expect(count, '连点应多次提交').to.be.greaterThan(1)
+              })
+              cy.window().then((win) => {
+                win.sessionStorage.clear()
+                win.localStorage.setItem('themeConfigPrev', 'kept')
+              })
+              cy.window().then((win) => {
+                const prev = win.localStorage.getItem('themeConfigPrev')
+                expect(prev, '应残留').to.not.be.null
+              })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let methods = |index: usize| {
+            tests[0].commands[index]
+                .iter()
+                .map(|call| format!("{}:{}", call.method, call.args.join(",")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(methods(0), vec!["wait:@phoneCode".to_string(), "should:include,phoneNumber=abc".to_string()]);
+        assert_eq!(
+            methods(1),
+            vec![
+                "wait:@loginCipher".to_string(),
+                "should:have.property,key".to_string(),
+                "should:have.property,reqBody".to_string()
+            ]
+        );
+        assert_eq!(
+            methods(2),
+            vec![
+                "location:pathname".to_string(),
+                "should:eq,/login".to_string(),
+                "should:not.include,/resetPswd".to_string()
+            ]
+        );
+        assert_eq!(methods(3), vec!["getCookie:Admin-Token".to_string(), "should:eq,from-url".to_string()]);
+        assert_eq!(methods(4), vec!["latestHits:".to_string(), "should:be.greaterThan,1".to_string()]);
+        assert_eq!(
+            methods(5),
+            vec!["clearSession:".to_string(), "writeStorage:themeConfigPrev,kept".to_string()]
+        );
+        assert_eq!(methods(6), vec!["readStorage:themeConfigPrev".to_string(), "should:not.be.null".to_string()]);
     }
 
     #[test]

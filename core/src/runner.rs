@@ -500,7 +500,11 @@ fn apply_call(
         }
         "wait" => {
             if let Some(alias) = call.args[0].strip_prefix('@') {
-                session.wait_alias(alias, stop).map_err(classify)
+                session.wait_alias(alias, stop).map_err(classify)?;
+                if let Some((url, body)) = session.last_exchange(alias) {
+                    *subject = Some(Subject::Exchange { url, body });
+                }
+                Ok(())
             } else {
                 wait_ms(&call.args[0], stop)
             }
@@ -516,6 +520,28 @@ fn apply_call(
         "as" => session.alias_last(&call.args[0]).map_err(classify),
         "clearCookies" => session.clear_cookies().map_err(classify),
         "clearLocalStorage" => session.clear_storage().map_err(classify),
+        "clearSession" => session.page_eval("sessionStorage.clear()").map(|_| ()).map_err(classify),
+        "writeStorage" => {
+            let key = serde_json::to_string(&call.args[0]).unwrap_or_else(|_| "\"\"".into());
+            let value = serde_json::to_string(&call.args[1]).unwrap_or_else(|_| "\"\"".into());
+            session
+                .page_eval(&format!("localStorage.setItem({key}, {value})"))
+                .map(|_| ())
+                .map_err(classify)
+        }
+        "readStorage" => {
+            let key = serde_json::to_string(&call.args[0]).unwrap_or_else(|_| "\"\"".into());
+            let value = session
+                .page_eval(&format!("localStorage.getItem({key})"))
+                .map_err(classify)?;
+            *subject = Some(Subject::Text(value.as_str().unwrap_or("").to_string()));
+            Ok(())
+        }
+        "latestHits" => {
+            let count = session.latest_hits().map_err(classify)?;
+            *subject = Some(Subject::Text(count.to_string()));
+            Ok(())
+        }
         "setCookie" => {
             let value = if let Some(plain) = call.args[1].strip_prefix('\u{4}') {
                 session.encrypt_text(plain).map_err(classify)?
@@ -754,15 +780,15 @@ fn assert_should(
     let chainer = call.args[0].as_str();
     let expected = call.args.get(1).map(String::as_str);
     let third = call.args.get(2).map(String::as_str);
-    if matches!(chainer, "be.visible" | "exist" | "not.exist" | "be.null" | "be.disabled" | "be.enabled" | "be.checked" | "not.be.checked" | "be.empty" | "not.be.empty")
+    if matches!(chainer, "be.visible" | "exist" | "not.exist" | "be.null" | "not.be.null" | "be.disabled" | "be.enabled" | "be.checked" | "not.be.checked" | "be.empty" | "not.be.empty")
         && expected.is_some()
     {
         return Err(StepError::Failed("这个断言不接受第二个参数".into()));
     }
     if matches!(
         chainer,
-        "contain" | "include" | "have.text" | "have.value" | "eq" | "match" | "have.class" | "not.have.class"
-            | "be.lessThan" | "be.greaterThan"
+        "contain" | "include" | "not.contain" | "not.include" | "have.text" | "have.value" | "eq" | "match"
+            | "have.class" | "not.have.class" | "be.lessThan" | "be.greaterThan"
     ) && expected.is_none()
     {
         return Err(StepError::Failed("缺少期望值".into()));
@@ -778,6 +804,9 @@ fn assert_should(
     let chainer = chainer.to_string();
     if let Subject::Text(actual) = &subject {
         return judge_yielded(&chainer, &expected, actual).map_err(StepError::Failed);
+    }
+    if let Subject::Exchange { url, body } = &subject {
+        return judge_exchange(&chainer, &expected, url, body).map_err(StepError::Failed);
     }
     if let Subject::Hits(alias) = &subject {
         if chainer != "have.length" {
@@ -863,6 +892,7 @@ fn judge(chainer: &str, expected: &str, third: &str, state: &QueryState) -> Atte
         "be.empty" => state.found && state.empty,
         "not.be.empty" => state.found && !state.empty,
         "contain" | "include" => state.found && state.text.contains(expected),
+        "not.contain" | "not.include" => state.found && !state.text.contains(expected),
         "have.text" | "eq" => state.found && state.text == expected,
         "have.value" => state.found && state.value == expected,
         "have.class" => state.found && has_class(&state.classes, expected),
@@ -938,6 +968,27 @@ fn judge_yielded(chainer: &str, expected: &str, actual: &str) -> Result<(), Stri
                 Err(format!("实际是「{actual}」，不包含「{expected}」"))
             }
         }
+        "not.contain" | "not.include" => {
+            if actual.contains(expected) {
+                Err(format!("实际是「{actual}」，仍包含「{expected}」"))
+            } else {
+                Ok(())
+            }
+        }
+        "not.be.null" => {
+            if actual.is_empty() {
+                Err("值是空的".into())
+            } else {
+                Ok(())
+            }
+        }
+        "be.null" => {
+            if actual.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("值是「{actual}」"))
+            }
+        }
         _ => Err(format!("这个值不支持断言 {chainer}")),
     }
 }
@@ -955,10 +1006,40 @@ fn leading_int(text: &str) -> Option<i64> {
     digits.parse::<i64>().ok().map(|number| number * sign)
 }
 
+fn judge_exchange(chainer: &str, expected: &str, url: &str, body: &str) -> Result<(), String> {
+    match chainer {
+        "contain" | "include" => {
+            if url.contains(expected) {
+                Ok(())
+            } else {
+                Err(format!("地址是「{url}」，不包含「{expected}」"))
+            }
+        }
+        "not.contain" | "not.include" => {
+            if url.contains(expected) {
+                Err(format!("地址是「{url}」，仍包含「{expected}」"))
+            } else {
+                Ok(())
+            }
+        }
+        "have.property" => {
+            let value = serde_json::from_str::<serde_json::Value>(body)
+                .map_err(|_| format!("请求体不是 JSON：{body}"))?;
+            if value.get(expected).is_some() {
+                Ok(())
+            } else {
+                Err(format!("请求体没有「{expected}」"))
+            }
+        }
+        _ => Err(format!("这次请求不支持断言 {chainer}")),
+    }
+}
+
 fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {
     let ok = match chainer {
         "eq" | "have.text" => actual == expected,
         "contain" | "include" => actual.contains(expected),
+        "not.contain" | "not.include" => !actual.contains(expected),
         "match" => match regex::Regex::new(expected) {
             Ok(pattern) => pattern.is_match(actual),
             Err(err) => return Attempt::Fail(format!("正则无效: {err}")),
@@ -1015,6 +1096,7 @@ fn failure_reason(chainer: &str, expected: &str, third: &str, state: &QueryState
         "be.empty" => format!("内容是「{}」", state.text),
         "not.be.empty" => "元素是空的".into(),
         "contain" | "include" => format!("文本是「{}」，不包含「{expected}」", state.text),
+        "not.contain" | "not.include" => format!("文本是「{}」，仍包含「{expected}」", state.text),
         "have.text" | "eq" => format!("文本是「{}」，期望「{expected}」", state.text),
         "have.value" => format!("值是「{}」，期望「{expected}」", state.value),
         "have.class" => format!("类名是「{}」，没有「{expected}」", state.classes),
@@ -1181,6 +1263,16 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn request_exchange_checks_url_and_body_keys() {
+        assert!(super::judge_exchange("include", "phoneNumber=abc", "http://127.0.0.1/xhhp-api/phoneCode?phoneNumber=abc", "").is_ok());
+        assert!(super::judge_exchange("have.property", "key", "", r#"{"key":"a","reqBody":"b"}"#).is_ok());
+        assert!(super::judge_exchange("have.property", "missing", "", r#"{"key":"a"}"#).is_err());
+        assert!(super::judge_yielded("not.be.null", "", "kept").is_ok());
+        assert!(super::judge_yielded("not.be.null", "", "").is_err());
+        assert!(matches!(super::judge_text("not.include", "/resetPswd", "/login"), super::Attempt::Done));
+    }
 
     #[test]
     fn invoke_text_number_is_compared_once() {

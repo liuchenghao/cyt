@@ -63,6 +63,7 @@ pub(crate) enum Subject {
     Cookie(String),
     Text(String),
     Hits(String),
+    Exchange { url: String, body: String },
 }
 
 struct Route {
@@ -74,6 +75,14 @@ struct Route {
     delay: u64,
     hits: u32,
     waited: u32,
+    last_url: String,
+    last_body: String,
+}
+
+fn note_hit(route: &mut Route, url: &str, body: &str) {
+    route.hits += 1;
+    route.last_url = url.to_string();
+    route.last_body = body.to_string();
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +571,8 @@ impl ChromeSession {
                 delay,
                 hits: 0,
                 waited: 0,
+                last_url: String::new(),
+                last_body: String::new(),
             });
             return self.publish_script_routes();
         }
@@ -593,6 +604,8 @@ impl ChromeSession {
             delay,
             hits: 0,
             waited: 0,
+            last_url: String::new(),
+            last_body: String::new(),
         });
         Ok(())
     }
@@ -640,9 +653,18 @@ impl ChromeSession {
             return Ok(());
         };
         for item in list {
-            let Some(alias) = item.as_str() else { continue };
+            let alias = item
+                .as_str()
+                .or_else(|| item.get("alias").and_then(|value| value.as_str()))
+                .unwrap_or("")
+                .to_string();
+            if alias.is_empty() {
+                continue;
+            }
+            let url = item.get("url").and_then(|value| value.as_str()).unwrap_or("");
+            let body = item.get("body").and_then(|value| value.as_str()).unwrap_or("");
             if let Some(route) = self.routes.iter_mut().rev().find(|route| route.alias == alias) {
-                route.hits += 1;
+                note_hit(route, url, body);
             }
         }
         Ok(())
@@ -658,6 +680,30 @@ impl ChromeSession {
             .find(|route| route.alias == alias)
             .map(|route| i64::from(route.hits))
             .ok_or_else(|| format!("没有名为 {alias} 的拦截"))
+    }
+
+    pub(crate) fn latest_hits(&mut self) -> Result<i64, String> {
+        if self.script.is_some() {
+            self.absorb_hits()?;
+        }
+        self.routes
+            .iter()
+            .rev()
+            .find(|route| !route.alias.is_empty())
+            .map(|route| i64::from(route.hits))
+            .ok_or_else(|| "没有拦截".to_string())
+    }
+
+    pub(crate) fn last_exchange(&self, alias: &str) -> Option<(String, String)> {
+        self.routes
+            .iter()
+            .rev()
+            .find(|route| route.alias == alias)
+            .map(|route| (route.last_url.clone(), route.last_body.clone()))
+    }
+
+    pub(crate) fn page_eval(&mut self, expression: &str) -> Result<Value, String> {
+        self.eval(expression)
     }
 
     pub(crate) fn encrypt_text(&mut self, plain: &str) -> Result<String, String> {
@@ -801,13 +847,18 @@ impl ChromeSession {
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
+        let posted = event
+            .pointer("/params/request/postData")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
         let prepared = self
             .routes
             .iter_mut()
             .rev()
             .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
             .map(|route| {
-                route.hits += 1;
+                note_hit(route, &url, &posted);
                 (route.status, b64(route.body.as_bytes()))
             });
         if let Some((status, body)) = prepared {
@@ -959,7 +1010,7 @@ impl ChromeSession {
             .rev()
             .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
             .map(|route| {
-                route.hits += 1;
+                note_hit(route, &url, "");
                 (route.status, b64(route.body.as_bytes()))
             });
         if let Some((status, body)) = prepared {
@@ -1237,7 +1288,14 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   }}
   if (action === 'query') return pack(null);
   if (!el || (!visible(el) && action !== 'force')) return pack(null);
-  if (action === 'click' || action === 'force') {{ el.click(); return pack(null); }}
+  if (action === 'force') {{
+    const opts = {{ bubbles: true, cancelable: true, view: window }};
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    el.dispatchEvent(new MouseEvent('mouseup', opts));
+    el.dispatchEvent(new MouseEvent('click', opts));
+    return pack(null);
+  }}
+  if (action === 'click') {{ el.click(); return pack(null); }}
   if (action === 'dblclick') {{
     el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
     el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
