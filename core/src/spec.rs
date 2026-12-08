@@ -61,11 +61,25 @@ struct Function {
 }
 
 #[derive(Clone)]
+enum FactoryValue {
+    Param(String),
+    Literal(String),
+}
+
+#[derive(Clone)]
+struct Factory {
+    params: Vec<String>,
+    fields: Vec<(String, FactoryValue)>,
+}
+
+#[derive(Clone)]
 struct Env {
     bindings: HashMap<String, String>,
     functions: HashMap<String, Function>,
+    factories: HashMap<String, Factory>,
 }
 
+#[derive(Clone)]
 struct Cursor<'a> {
     src: &'a str,
     i: usize,
@@ -87,6 +101,7 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
     let mut env = Env {
         bindings: HashMap::new(),
         functions: HashMap::new(),
+        factories: HashMap::new(),
     };
     let mut cursor = Cursor {
         src: source,
@@ -290,7 +305,28 @@ impl<'a> Cursor<'a> {
             return Ok(format!("\u{2}{}", self.parse_regex()?));
         }
         if self.peek() == Some('(') {
-            return self.parse_route_handler();
+            if self.looks_like_route_handler() {
+                return self.parse_route_handler();
+            }
+            let mark = self.i;
+            let probe = self.clone();
+            let captured = probe.capture_balanced('(', ')').ok();
+            let segment = captured
+                .map(|(start, end)| &self.src[start..end])
+                .unwrap_or("");
+            let text = segment
+                .split("includes(")
+                .nth(1)
+                .and_then(first_quoted);
+            self.skip_expression()?;
+            match text {
+                Some(text) => return Ok(format!("\u{5}{text}")),
+                None => {
+                    self.i = mark;
+                    self.skip_expression()?;
+                    return Ok(SKIP_ARG.into());
+                }
+            }
         }
         if let Some(name) = self.read_ident() {
             let value = self.ident_value(env, &name)?;
@@ -328,10 +364,52 @@ impl<'a> Cursor<'a> {
             }
             return Err(self.err(&format!("不支持 Cypress.config({key})")));
         }
+        if let Some(factory) = env.factories.get(name).cloned() {
+            return self.call_factory(env, &factory);
+        }
         env.bindings
             .get(name)
             .cloned()
             .ok_or_else(|| self.err(&format!("不支持 {name}")))
+    }
+
+    fn call_factory(&mut self, env: &Env, factory: &Factory) -> Result<String, String> {
+        self.skip_ws();
+        self.expect('(')?;
+        let mut args = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                break;
+            }
+            if !args.is_empty() {
+                self.expect(',')?;
+                self.skip_ws();
+                if self.peek() == Some(')') {
+                    break;
+                }
+            }
+            let arg = self.parse_arg(env)?;
+            if arg != SKIP_ARG {
+                args.push(arg);
+            }
+        }
+        self.expect(')')?;
+        let mut bound: HashMap<String, String> = HashMap::new();
+        for (index, param) in factory.params.iter().enumerate() {
+            bound.insert(param.clone(), args.get(index).cloned().unwrap_or_default());
+        }
+        let mut map = serde_json::Map::new();
+        for (field, source) in &factory.fields {
+            let resolved = match source {
+                FactoryValue::Param(param_name) => bound.get(param_name).cloned(),
+                FactoryValue::Literal(literal) => Some(literal.clone()),
+            };
+            if let Some(resolved) = resolved {
+                map.insert(field.clone(), serde_json::Value::String(resolved));
+            }
+        }
+        Ok(serde_json::Value::Object(map).to_string())
     }
 
     fn parse_joined(&mut self, env: &Env) -> Result<String, String> {
@@ -409,16 +487,38 @@ impl<'a> Cursor<'a> {
             self.i = start + reply_end;
             source[..reply_end].to_string()
         };
-        let (_, reply) = reply_in(&body).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
+        let (_, reply) = reply_in(&body).ok_or_else(|| {
+            eprintln!("REPLY_IN body[:200]={:?}", &body[..body.len().min(200)]);
+            self.err("拦截函数里没有 req.reply")
+        })?;
         Ok(reply)
+    }
+
+    fn parse_or_value(&mut self, env: &Env) -> Result<Value, String> {
+        let first = self.parse_js_value(env)?;
+        loop {
+            let mark = self.i;
+            self.skip_ws();
+            if !self.rest().starts_with("||") {
+                self.i = mark;
+                break;
+            }
+            self.i += 2;
+            self.skip_ws();
+            let right = self.parse_js_value(env)?;
+            if falsy(&first) {
+                return Ok(right);
+            }
+            return Ok(first);
+        }
+        Ok(first)
     }
 
     fn parse_js_value(&mut self, env: &Env) -> Result<Value, String> {
         self.skip_ws();
         if self.at_string() {
             return Ok(Value::String(self.parse_string()?));
-        }
-        if self.eat_ident("true") {
+        }        if self.eat_ident("true") {
             return Ok(Value::Bool(true));
         }
         if self.eat_ident("false") {
@@ -452,11 +552,44 @@ impl<'a> Cursor<'a> {
         }
         if let Some(name) = self.read_ident() {
             if let Some(value) = env.bindings.get(&name) {
-                return Ok(Value::String(value.clone()));
+                let base = Value::String(value.clone());
+                return self.js_member(base, env);
+            }
+            if let Some(factory) = env.factories.get(&name).cloned() {
+                let text = self.call_factory(env, &factory)?;
+                let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+                return self.js_member(parsed, env);
             }
             return Err(self.err(&format!("不支持 {name}")));
         }
         Err(self.err("期望值"))
+    }
+
+    fn js_member(&mut self, base: Value, env: &Env) -> Result<Value, String> {
+        let mut value = base;
+        if let Value::String(text) = &value {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                if parsed.is_array() || parsed.is_object() {
+                    value = parsed;
+                }
+            }
+        }
+        loop {
+            let mark = self.i;
+            self.skip_ws();
+            if self.rest().starts_with(".length") {
+                self.i += ".length".len();
+                value = match value {
+                    Value::Array(items) => Value::from(items.len() as i64),
+                    Value::String(text) => Value::from(text.chars().count() as i64),
+                    other => return Err(self.err("值没有长度")),
+                };
+                continue;
+            }
+            self.i = mark;
+            break;
+        }
+        Ok(value)
     }
 
     fn parse_js_object(&mut self, env: &Env) -> Result<Value, String> {
@@ -474,7 +607,8 @@ impl<'a> Cursor<'a> {
             };
             self.skip_ws();
             self.expect(':')?;
-            map.insert(key, self.parse_js_value(env)?);
+            let value = self.parse_or_value(env)?;
+            map.insert(key, value);
             self.skip_ws();
             if self.eat(',') {
                 continue;
@@ -494,7 +628,7 @@ impl<'a> Cursor<'a> {
             if self.eat(']') {
                 break;
             }
-            items.push(self.parse_js_value(env)?);
+            items.push(self.parse_or_value(env)?);
             self.skip_ws();
             if self.eat(',') {
                 continue;
@@ -756,8 +890,75 @@ impl<'a> Cursor<'a> {
             self.finish_binding();
             return Ok(());
         }
+        if self.peek() == Some('(') && self.looks_like_arrow() {
+            if let Some(factory) = self.parse_factory()? {
+                env.factories.insert(name, factory);
+                self.finish_binding();
+                return Ok(());
+            }
+        }
         self.skip_expression()?;
         Ok(())
+    }
+
+    fn looks_like_arrow(&self) -> bool {
+        let mut cursor = self.clone();
+        let _ = cursor.capture_balanced('(', ')');
+        cursor.skip_ws();
+        cursor.rest().starts_with("=>")
+    }
+
+    fn looks_like_route_handler(&self) -> bool {
+        let mut cursor = self.clone();
+        let Ok((start, end)) = cursor.capture_balanced('(', ')') else {
+            return false;
+        };
+        let _ = start;
+        cursor.skip_ws();
+        if !cursor.rest().starts_with("=>") {
+            return false;
+        }
+        cursor.i += 2;
+        cursor.skip_ws();
+        let body = if cursor.peek() == Some('{') {
+            match cursor.capture_balanced('{', '}') {
+                Ok((start, end)) => &cursor.src[start..end],
+                Err(_) => return false,
+            }
+        } else {
+            &cursor.src[cursor.i..cursor.end]
+        };
+        body.contains("reply")
+    }
+
+    fn parse_factory(&mut self) -> Result<Option<Factory>, String> {
+        let mark = self.i;
+        let params = self.parse_params()?;
+        self.skip_ws();
+        if !self.rest().starts_with("=>") {
+            self.i = mark;
+            return Ok(None);
+        }
+        self.i += 2;
+        self.skip_ws();
+        if self.peek() != Some('(') {
+            self.i = mark;
+            return Ok(None);
+        }
+        self.bump();
+        self.skip_ws();
+        let (start, end) = self.capture_balanced('{', '}')?;
+        self.skip_ws();
+        if self.peek() == Some(')') {
+            self.bump();
+        } else {
+            self.i = mark;
+            return Ok(None);
+        }
+        let body = &self.src[start..end];
+        let fields = parse_object_fields(body)?;
+        let names: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
+        Ok(Some(Factory { params: names, fields }))
     }
 
     fn finish_binding(&mut self) {
@@ -780,6 +981,24 @@ impl<'a> Cursor<'a> {
                     self.bump();
                     self.skip_ws();
                     let _ = self.read_ident();
+                }
+                Some('=') if self.rest().starts_with("=>") => {
+                    self.i += 2;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some('{') | Some('(') | Some('[') => {
+                            let open = self.peek().unwrap();
+                            let close = match open {
+                                '(' => ')',
+                                '[' => ']',
+                                _ => '}',
+                            };
+                            let _ = self.capture_balanced(open, close)?;
+                        }
+                        _ => {
+                            self.skip_primary()?;
+                        }
+                    }
                 }
                 Some('(') | Some('[') | Some('{') => {
                     let open = self.peek().unwrap();
@@ -958,7 +1177,14 @@ fn parse_commands(
         match ident.as_str() {
             "const" | "let" | "var" => cursor.parse_binding(env)?,
             "function" => cursor.parse_function(env)?,
-            "return" => chains.extend(cursor.parse_invocation(env)?),
+            "return" => {
+                cursor.skip_ws();
+                if cursor.rest().starts_with("cy.") {
+                    chains.extend(cursor.parse_invocation(env)?);
+                } else {
+                    cursor.skip_statement()?;
+                }
+            }
             "cy" => chains.push(cursor.parse_chain(env)?),
             _ => chains.extend(cursor.finish_invocation(&ident, env)?),
         }
@@ -978,6 +1204,10 @@ impl<'a> Cursor<'a> {
 
     fn finish_invocation(&mut self, name: &str, env: &Env) -> Result<Vec<Vec<Call>>, String> {
         self.skip_ws();
+        if self.peek() != Some('(') {
+            self.skip_statement()?;
+            return Ok(Vec::new());
+        }
         self.expect('(')?;
         let args = self.parse_args(env)?.args;
         self.skip_ws();
@@ -1326,6 +1556,7 @@ fn reply_in(source: &str) -> Option<(usize, String)> {
     let env = Env {
         bindings: HashMap::new(),
         functions: HashMap::new(),
+        factories: HashMap::new(),
     };
     while cursor.i < cursor.end {
         if cursor.rest().starts_with("//") || cursor.rest().starts_with("/*") {
@@ -1362,6 +1593,42 @@ fn reply_in(source: &str) -> Option<(usize, String)> {
     None
 }
 
+fn parse_object_fields(body: &str) -> Result<Vec<(String, FactoryValue)>, String> {
+    let mut cursor = Cursor {
+        src: body,
+        i: 0,
+        end: body.len(),
+    };
+    let mut fields = Vec::new();
+    loop {
+        cursor.skip_ws();
+        if cursor.i >= cursor.end {
+            break;
+        }
+        let key = cursor.read_ident().ok_or_else(|| cursor.err("期望字段名"))?;
+        cursor.skip_ws();
+        if cursor.eat(':') {
+            cursor.skip_ws();
+            let value = if let Some(name) = cursor.read_ident() {
+                FactoryValue::Param(name)
+            } else if cursor.at_string() {
+                FactoryValue::Literal(cursor.parse_string()?)
+            } else {
+                return Err(cursor.err("期望字段值"));
+            };
+            fields.push((key, value));
+        } else {
+            fields.push((key.clone(), FactoryValue::Param(key)));
+        }
+        cursor.skip_ws();
+        if cursor.eat(',') {
+            continue;
+        }
+        break;
+    }
+    Ok(fields)
+}
+
 fn is_option_bag(value: &Value) -> bool {
     let Some(map) = value.as_object() else {
         return false;
@@ -1373,6 +1640,16 @@ fn is_option_bag(value: &Value) -> bool {
                 "timeout" | "force" | "log" | "multiple" | "withinSubject"
             )
         })
+}
+
+fn falsy(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(false) => true,
+        Value::String(text) => text.is_empty(),
+        Value::Number(number) => number.as_i64() == Some(0),
+        _ => false,
+    }
 }
 
 fn is_ident_start(ch: char) -> bool {
@@ -1637,9 +1914,86 @@ mod tests {
     }
 
     #[test]
+    fn parses_mock_system_time_or_default() {
+        let source = r#"
+            function mockSystemTime(dateStr) {
+              cy.intercept('GET', '/xhhp-api/public/systemDateTime', { statusCode: 200, body: { code: 200, msg: 'ok', data: dateStr || '2026-12-04 10:00:00' } }).as('systemDateTime')
+            }
+            describe('首页', () => {
+              beforeEach(() => { mockSystemTime() })
+              it('默认时间', () => { cy.visit('/index') })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let intercept = &tests[0].before_each[0][0];
+        assert_eq!(intercept.method, "intercept");
+        assert!(intercept.args[2].contains("2026-12-04 10:00:00"), "{:?}", intercept.args[2]);
+        assert_eq!(tests[0].before_each[0][1].method, "as");
+    }
+
+    #[test]
     fn parses_login_cy() {
         let path = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e/login.cy.js";
         let source = std::fs::read_to_string(path).expect("login.cy.js");
         parse_spec(&source).expect("login.cy.js 应能解析");
+    }
+
+    #[test]
+    fn factory_R_makes_a_row() {
+        let source = r#"
+            const R = (id, key, aid, name, status, formStatus, endTime) =>
+              ({ id, form_key: key, answerId: aid, name, status, formStatus, endTime })
+            function mockEvalList(rows) {
+              cy.intercept('GET', '**/user/form/searchUserTask*', { statusCode: 200, body: { code: 200, msg: 'ok', data: { records: rows, total: rows.length } } }).as('searchUserTask')
+            }
+            describe('首页', () => {
+              beforeEach(() => { mockEvalList([R(1, 'k1', 101, '评估一', 1, 2, '2099-01-01 00:00:00')]) })
+              it('加载', () => { cy.visit('/index') })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let chain = &tests[0].before_each[0];
+        assert_eq!(chain[0].method, "intercept");
+        assert!(
+            chain[0].args[2].contains("评估一"),
+            "行应包含名称：{:?}",
+            chain[0].args[2]
+        );
+    }
+
+    #[test]
+    fn reply_after_if_guard() {
+        let source = r#"
+            function trackEvalSearch() {
+              const reqs = []
+              cy.intercept('GET', '**/user/form/searchUserTask*', (req) => {
+                if (String(req.query.type) === '4') reqs.push(req.query)
+                return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })
+              })
+              return reqs
+            }
+            describe('首页', () => {
+              beforeEach(() => { trackEvalSearch() })
+              it('加载', () => { cy.visit('/index') })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        assert_eq!(tests[0].before_each[0][0].method, "intercept");
+        assert!(tests[0].before_each[0][0].args[2].contains("total"), "{:?}", tests[0].before_each[0][0].args[2]);
+    }
+
+    #[test]
+    fn reply_in_real_track() {
+        let body = r#"if (String(req.query.type) === '4') reqs.push(req.query)
+                return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
+        let (_, value) = super::reply_in(body).expect("应找到 reply");
+        assert!(value.contains("total"), "{value}");
+    }
+
+    #[test]
+    fn parses_home_cy() {
+        let path = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e/home.cy.js";
+        let source = std::fs::read_to_string(path).expect("home.cy.js");
+        parse_spec(&source).expect("home.cy.js 应能解析");
     }
 }
