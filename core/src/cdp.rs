@@ -19,6 +19,7 @@ pub(crate) struct Locator {
     pub text: Option<String>,
     pub finds: Vec<String>,
     pub filter: Option<String>,
+    pub parents: Option<String>,
     pub index: Option<i64>,
     pub inner_text: Option<String>,
     pub attr: Option<String>,
@@ -33,6 +34,7 @@ impl Locator {
             text: None,
             finds: Vec::new(),
             filter: None,
+            parents: None,
             index: None,
             inner_text: None,
             attr: None,
@@ -48,6 +50,7 @@ impl Locator {
             text: Some(text),
             finds: Vec::new(),
             filter: None,
+            parents: None,
             index: None,
             inner_text: None,
             attr: None,
@@ -1179,6 +1182,7 @@ struct FinderSpec<'a> {
     text: Option<&'a str>,
     finds: &'a [String],
     filter: Option<&'a str>,
+    parents: Option<&'a str>,
     index: Option<i64>,
     inner_text: Option<&'a str>,
     attr: Option<&'a str>,
@@ -1192,6 +1196,7 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
         text: locator.text.as_deref(),
         finds: &locator.finds,
         filter: locator.filter.as_deref(),
+        parents: locator.parents.as_deref(),
         index: locator.index,
         inner_text: locator.inner_text.as_deref(),
         attr: locator.attr.as_deref(),
@@ -1245,7 +1250,21 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   let nodes = base();
   for (const sel of spec.finds || []) nodes = nodes.flatMap((node) => [...node.querySelectorAll(sel)]);
   if (spec.filter === ':visible') nodes = nodes.filter((node) => visible(node));
+  else if (spec.filter && spec.filter.charCodeAt(0) === 5) {{
+    const needle = spec.filter.slice(1);
+    nodes = nodes.filter((node) => (node.textContent || '').includes(needle));
+  }}
   else if (spec.filter) nodes = nodes.filter((node) => node.matches(spec.filter));
+  if (spec.parents) {{
+    nodes = nodes.map((node) => {{
+      let cur = node && node.parentElement;
+      while (cur) {{
+        if (cur.matches(spec.parents)) return cur;
+        cur = cur.parentElement;
+      }}
+      return null;
+    }}).filter(Boolean);
+  }}
   if (spec.innerText) {{
     const pool = nodes.flatMap((node) => [node, ...node.querySelectorAll('*')]);
     const best = smallest(pool, spec.innerText);

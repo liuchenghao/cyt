@@ -306,14 +306,21 @@ impl<'a> Cursor<'a> {
         }
         if self.peek() == Some('(') {
             if self.looks_like_route_handler() {
-                return self.parse_route_handler();
+                return self.parse_route_handler(env);
             }
             let mark = self.i;
-            let probe = self.clone();
+            let mut probe = self.clone();
             let captured = probe.capture_balanced('(', ')').ok();
-            let segment = captured
-                .map(|(start, end)| &self.src[start..end])
-                .unwrap_or("");
+            if captured.is_some() {
+                probe.skip_ws();
+                if probe.rest().starts_with("=>") {
+                    probe.i += 2;
+                    probe.skip_ws();
+                    let _ = probe.skip_expression();
+                }
+            }
+            let end = probe.i;
+            let segment = if end > mark { &self.src[mark..end] } else { "" };
             let text = segment
                 .split("includes(")
                 .nth(1)
@@ -468,7 +475,7 @@ impl<'a> Cursor<'a> {
         Err(self.err("正则没有结束"))
     }
 
-    fn parse_route_handler(&mut self) -> Result<String, String> {
+    fn parse_route_handler(&mut self, env: &Env) -> Result<String, String> {
         let _ = self.capture_balanced('(', ')')?;
         self.skip_ws();
         if !self.rest().starts_with("=>") {
@@ -483,14 +490,11 @@ impl<'a> Cursor<'a> {
             let start = self.i;
             let source = &self.src[start..self.end];
             let (reply_end, _) =
-                reply_in(source).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
+                reply_in(source, env).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
             self.i = start + reply_end;
             source[..reply_end].to_string()
         };
-        let (_, reply) = reply_in(&body).ok_or_else(|| {
-            eprintln!("REPLY_IN body[:200]={:?}", &body[..body.len().min(200)]);
-            self.err("拦截函数里没有 req.reply")
-        })?;
+        let (_, reply) = reply_in(&body, env).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
         Ok(reply)
     }
 
@@ -565,7 +569,7 @@ impl<'a> Cursor<'a> {
         Err(self.err("期望值"))
     }
 
-    fn js_member(&mut self, base: Value, env: &Env) -> Result<Value, String> {
+    fn js_member(&mut self, base: Value, _env: &Env) -> Result<Value, String> {
         let mut value = base;
         if let Value::String(text) = &value {
             if let Ok(parsed) = serde_json::from_str::<Value>(text) {
@@ -582,7 +586,7 @@ impl<'a> Cursor<'a> {
                 value = match value {
                     Value::Array(items) => Value::from(items.len() as i64),
                     Value::String(text) => Value::from(text.chars().count() as i64),
-                    other => return Err(self.err("值没有长度")),
+                    _ => return Err(self.err("值没有长度")),
                 };
                 continue;
             }
@@ -910,10 +914,9 @@ impl<'a> Cursor<'a> {
 
     fn looks_like_route_handler(&self) -> bool {
         let mut cursor = self.clone();
-        let Ok((start, end)) = cursor.capture_balanced('(', ')') else {
+        let Ok((_start, _end)) = cursor.capture_balanced('(', ')') else {
             return false;
         };
-        let _ = start;
         cursor.skip_ws();
         if !cursor.rest().starts_with("=>") {
             return false;
@@ -1513,7 +1516,7 @@ fn number_after(body: &str, name: &str) -> Option<String> {
 
 fn check_arity(method: &str, args: &[String]) -> Result<(), String> {
     let valid = match method {
-        "visit" | "get" | "type" | "find" | "filter" | "eq" | "select" | "go" | "wait" | "as"
+        "visit" | "get" | "type" | "find" | "filter" | "parents" | "eq" | "select" | "go" | "wait" | "as"
         | "getCookie" | "trigger" => args.len() == 1,
         "intercept" => args.len() == 2 || args.len() == 3,
         "invoke" => args.len() == 1 || args.len() == 2,
@@ -1547,16 +1550,11 @@ fn encode_uri_component(value: &str) -> String {
     out
 }
 
-fn reply_in(source: &str) -> Option<(usize, String)> {
+fn reply_in(source: &str, env: &Env) -> Option<(usize, String)> {
     let mut cursor = Cursor {
         src: source,
         i: 0,
         end: source.len(),
-    };
-    let env = Env {
-        bindings: HashMap::new(),
-        functions: HashMap::new(),
-        factories: HashMap::new(),
     };
     while cursor.i < cursor.end {
         if cursor.rest().starts_with("//") || cursor.rest().starts_with("/*") {
@@ -1580,7 +1578,9 @@ fn reply_in(source: &str) -> Option<(usize, String)> {
                 continue;
             }
             cursor.bump();
-            let value = cursor.parse_js_value(&env).ok()?;
+            let Ok(value) = cursor.parse_js_value(env) else {
+                continue;
+            };
             cursor.skip_ws();
             if cursor.peek() == Some(')') {
                 cursor.bump();
@@ -1939,7 +1939,7 @@ mod tests {
     }
 
     #[test]
-    fn factory_R_makes_a_row() {
+    fn factory_r_makes_a_row() {
         let source = r#"
             const R = (id, key, aid, name, status, formStatus, endTime) =>
               ({ id, form_key: key, answerId: aid, name, status, formStatus, endTime })
@@ -1986,7 +1986,12 @@ mod tests {
     fn reply_in_real_track() {
         let body = r#"if (String(req.query.type) === '4') reqs.push(req.query)
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
-        let (_, value) = super::reply_in(body).expect("应找到 reply");
+        let env = super::Env {
+            bindings: std::collections::HashMap::new(),
+            functions: std::collections::HashMap::new(),
+            factories: std::collections::HashMap::new(),
+        };
+        let (_, value) = super::reply_in(body, &env).expect("应找到 reply");
         assert!(value.contains("total"), "{value}");
     }
 

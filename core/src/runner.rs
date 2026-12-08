@@ -619,7 +619,7 @@ fn apply_call(
                 wait_found(session, subject.as_ref().unwrap(), stop, budget)
             }
         }
-        "find" | "filter" | "eq" | "first" | "last" => {
+        "find" | "filter" | "parents" | "eq" | "first" | "last" => {
             refine(subject, call)?;
             if defer_exist {
                 Ok(())
@@ -680,6 +680,7 @@ fn refine(subject: &mut Option<Subject>, call: &Call) -> Result<(), StepError> {
     match call.method.as_str() {
         "find" => locator.finds.push(call.args[0].clone()),
         "filter" => locator.filter = Some(call.args[0].clone()),
+        "parents" => locator.parents = Some(call.args[0].clone()),
         "eq" => locator.index = Some(number_arg(&call.args[0])?),
         "first" => locator.index = Some(0),
         "last" => locator.index = Some(-1),
