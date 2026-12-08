@@ -24,6 +24,11 @@ pub(crate) struct Locator {
     pub inner_text: Option<String>,
     pub attr: Option<String>,
     pub text_regex: bool,
+    /// 链式操作序列：find/filter/parents/eq/first/last 按调用顺序记录，
+    /// 查询时严格按此顺序执行。Cypress 的这些命令语义依赖先后顺序
+    /// （如 `get(A).filter(B).first().find(C)` 是先筛卡片再在卡片内找），
+    /// 不能像旧实现那样固定按 finds→filter→parents→index 执行。
+    pub ops: Vec<Value>,
 }
 
 impl Locator {
@@ -39,6 +44,7 @@ impl Locator {
             inner_text: None,
             attr: None,
             text_regex: false,
+            ops: Vec::new(),
         }
     }
 
@@ -55,6 +61,7 @@ impl Locator {
             inner_text: None,
             attr: None,
             text_regex,
+            ops: Vec::new(),
         }
     }
 }
@@ -1180,10 +1187,7 @@ struct FinderSpec<'a> {
     kind: &'a str,
     selector: Option<&'a str>,
     text: Option<&'a str>,
-    finds: &'a [String],
-    filter: Option<&'a str>,
-    parents: Option<&'a str>,
-    index: Option<i64>,
+    ops: &'a [Value],
     inner_text: Option<&'a str>,
     attr: Option<&'a str>,
     text_regex: bool,
@@ -1194,10 +1198,7 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
         kind: &locator.kind,
         selector: locator.selector.as_deref(),
         text: locator.text.as_deref(),
-        finds: &locator.finds,
-        filter: locator.filter.as_deref(),
-        parents: locator.parents.as_deref(),
-        index: locator.index,
+        ops: &locator.ops,
         inner_text: locator.inner_text.as_deref(),
         attr: locator.attr.as_deref(),
         text_regex: locator.text_regex,
@@ -1248,31 +1249,38 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     return [...document.querySelectorAll(spec.selector)];
   }}
   let nodes = base();
-  for (const sel of spec.finds || []) nodes = nodes.flatMap((node) => [...node.querySelectorAll(sel)]);
-  if (spec.filter === ':visible') nodes = nodes.filter((node) => visible(node));
-  else if (spec.filter && spec.filter.charCodeAt(0) === 5) {{
-    const needle = spec.filter.slice(1);
-    nodes = nodes.filter((node) => (node.textContent || '').includes(needle));
-  }}
-  else if (spec.filter) nodes = nodes.filter((node) => node.matches(spec.filter));
-  if (spec.parents) {{
-    nodes = nodes.map((node) => {{
-      let cur = node && node.parentElement;
-      while (cur) {{
-        if (cur.matches(spec.parents)) return cur;
-        cur = cur.parentElement;
+  // 严格按链式调用顺序执行 find/filter/parents/index。Cypress 这些命令的语义
+  // 依赖先后：如 get(卡).filter(文本).first().find(输入) 是先筛出卡片、取第一张、
+  // 再在卡片内找输入；若固定先 find 后 filter 会把 filter 作用到错误的节点集上。
+  for (const op of spec.ops || []) {{
+    if (op.op === 'find') {{
+      nodes = nodes.flatMap((node) => [...node.querySelectorAll(op.sel)]);
+    }} else if (op.op === 'filter') {{
+      const arg = op.arg || '';
+      if (arg === ':visible') nodes = nodes.filter((node) => visible(node));
+      else if (arg.charCodeAt(0) === 5) {{
+        const needle = arg.slice(1);
+        nodes = nodes.filter((node) => (node.textContent || '').includes(needle));
       }}
-      return null;
-    }}).filter(Boolean);
+      else nodes = nodes.filter((node) => node.matches(arg));
+    }} else if (op.op === 'parents') {{
+      nodes = nodes.map((node) => {{
+        let cur = node && node.parentElement;
+        while (cur) {{
+          if (cur.matches(op.sel)) return cur;
+          cur = cur.parentElement;
+        }}
+        return null;
+      }}).filter(Boolean);
+    }} else if (op.op === 'index') {{
+      const i = op.i < 0 ? nodes.length + op.i : op.i;
+      nodes = i >= 0 && nodes[i] ? [nodes[i]] : [];
+    }}
   }}
   if (spec.innerText) {{
     const pool = nodes.flatMap((node) => [node, ...node.querySelectorAll('*')]);
     const best = smallest(pool, spec.innerText);
     nodes = best ? [best] : [];
-  }}
-  if (spec.index !== null && spec.index !== undefined) {{
-    const i = spec.index < 0 ? nodes.length + spec.index : spec.index;
-    nodes = i >= 0 && nodes[i] ? [nodes[i]] : [];
   }}
   const el = nodes[0] || null;
   const matchCount = nodes.length;
@@ -1371,6 +1379,21 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   }}
   if (action === 'input' || action === 'change') {{
     el.dispatchEvent(new Event(action, {{ bubbles: true }}));
+    return pack(null);
+  }}
+  // trigger 支持的鼠标类事件：element-ui 的 el-tooltip 靠 mouseenter/mouseover 拉起 popper
+  const mouseActions = ['mouseenter', 'mouseleave', 'mouseover', 'mouseout', 'mousedown', 'mouseup'];
+  if (mouseActions.includes(action)) {{
+    el.dispatchEvent(new MouseEvent(action, {{ bubbles: true, cancelable: true, view: window }}));
+    return pack(null);
+  }}
+  if (action === 'focus') {{
+    el.focus();
+    el.dispatchEvent(new FocusEvent('focus', {{ bubbles: false }}));
+    return pack(null);
+  }}
+  if (action === 'blur') {{
+    el.dispatchEvent(new FocusEvent('blur', {{ bubbles: false }}));
     return pack(null);
   }}
   if (action === 'type') {{

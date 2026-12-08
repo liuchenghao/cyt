@@ -1411,9 +1411,33 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         calls.push(plain_call("clearSession", vec![]));
     }
     if let Some(rest) = body.split("localStorage.setItem(").nth(1) {
-        if let Some(key) = first_quoted(rest) {
-            if let Some(value) = rest.split_once(',').and_then(|(_, item)| first_quoted(item)) {
-                calls.push(plain_call("writeStorage", vec![key, value]));
+        // setItem 的值可能是表达式（如 JSON.stringify({...})），不能用 first_quoted
+        // 只取第一个引号串（那会把 JSON.stringify({...}) 截断成残缺片段）。这里用
+        // Cursor + 空 Env 正规解析：先读 key 字符串，越过逗号，再用 parse_js_value
+        // 求值 value 表达式（parse_js_value 原生支持 JSON.stringify，返回其 JSON 字符串）。
+        let mut cursor = Cursor {
+            src: rest,
+            i: 0,
+            end: rest.len(),
+        };
+        let env = Env {
+            bindings: HashMap::new(),
+            functions: HashMap::new(),
+            factories: HashMap::new(),
+        };
+        cursor.skip_ws();
+        if let Ok(key) = cursor.parse_string() {
+            cursor.skip_ws();
+            if cursor.peek() == Some(',') {
+                cursor.bump();
+                cursor.skip_ws();
+                if let Ok(value) = cursor.parse_js_value(&env) {
+                    let value_str = match &value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    };
+                    calls.push(plain_call("writeStorage", vec![key, value_str]));
+                }
             }
         }
     }

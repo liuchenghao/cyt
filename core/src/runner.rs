@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use serde_json::json;
 use url::Url;
 
 use crate::cdp::{ChromeSession, Locator, QueryState, Subject};
@@ -569,7 +570,20 @@ fn apply_call(
             other => Err(StepError::Failed(format!("不支持 invoke {other}"))),
         },
         "trigger" => {
-            if !matches!(call.args[0].as_str(), "input" | "change") {
+            // 允许派发的原生事件名：input/change 用 Event，鼠标类用 MouseEvent，focus/blur 单独处理。
+            if !matches!(
+                call.args[0].as_str(),
+                "input"
+                    | "change"
+                    | "mouseenter"
+                    | "mouseleave"
+                    | "mouseover"
+                    | "mouseout"
+                    | "mousedown"
+                    | "mouseup"
+                    | "focus"
+                    | "blur"
+            ) {
                 return Err(StepError::Failed(format!("不支持 trigger {}", call.args[0])));
             }
             act(session, require_element(subject)?, &call.args[0], "", stop, true, budget)
@@ -678,12 +692,31 @@ fn refine(subject: &mut Option<Subject>, call: &Call) -> Result<(), StepError> {
         return Err(StepError::Failed("前面没有可作用的元素".into()));
     };
     match call.method.as_str() {
-        "find" => locator.finds.push(call.args[0].clone()),
-        "filter" => locator.filter = Some(call.args[0].clone()),
-        "parents" => locator.parents = Some(call.args[0].clone()),
-        "eq" => locator.index = Some(number_arg(&call.args[0])?),
-        "first" => locator.index = Some(0),
-        "last" => locator.index = Some(-1),
+        "find" => {
+            locator.finds.push(call.args[0].clone());
+            locator.ops.push(json!({ "op": "find", "sel": call.args[0] }));
+        }
+        "filter" => {
+            locator.filter = Some(call.args[0].clone());
+            locator.ops.push(json!({ "op": "filter", "arg": call.args[0] }));
+        }
+        "parents" => {
+            locator.parents = Some(call.args[0].clone());
+            locator.ops.push(json!({ "op": "parents", "sel": call.args[0] }));
+        }
+        "eq" => {
+            let i = number_arg(&call.args[0])?;
+            locator.index = Some(i);
+            locator.ops.push(json!({ "op": "index", "i": i }));
+        }
+        "first" => {
+            locator.index = Some(0);
+            locator.ops.push(json!({ "op": "index", "i": 0 }));
+        }
+        "last" => {
+            locator.index = Some(-1);
+            locator.ops.push(json!({ "op": "index", "i": -1 }));
+        }
         _ => {}
     }
     Ok(())
@@ -699,9 +732,11 @@ fn contains_subject(call: &Call, current: Option<&Subject>) -> Subject {
                     Some(pattern) => (pattern.to_string(), true),
                     None => (text.clone(), false),
                 };
+                // contains 的文本收窄作用在前面链式（get/filter/find/parents）产出的节点集上，
+                // 由 JS 末尾的 spec.innerText 统一处理；这里不再重置 index/ops，
+                // 否则会丢掉链式顺序（如 contains→parents→contains）。
                 next.inner_text = Some(text);
                 next.text_regex = text_regex;
-                next.index = None;
                 Subject::Element(next)
             } else {
                 Subject::Element(Locator::text(None, text.clone()))
@@ -802,7 +837,14 @@ fn assert_should(
     }
     let expected = expand_base(expected.unwrap_or(""), base_url);
     let third = expand_base(third.unwrap_or(""), base_url);
-    let chainer = chainer.to_string();
+    // `contain.text` / `not.contain.text` / `include.text` / `not.include.text`
+    // 是 `contain` 等的文本变体，断言语义完全一致，这里归一化成基础形式。
+    let chainer = match chainer.strip_suffix(".text") {
+        Some(base) if matches!(base, "contain" | "not.contain" | "include" | "not.include") => {
+            base.to_string()
+        }
+        _ => chainer.to_string(),
+    };
     if let Subject::Text(actual) = &subject {
         return judge_yielded(&chainer, &expected, actual).map_err(StepError::Failed);
     }
@@ -810,6 +852,27 @@ fn assert_should(
         return judge_exchange(&chainer, &expected, url, body).map_err(StepError::Failed);
     }
     if let Subject::Hits(alias) = &subject {
+        // `exist` / `not.exist` 表示拦截是否至少命中过一次；`have.length` 用精确命中次数。
+        if matches!(chainer.as_str(), "exist" | "not.exist") {
+            let want_hit = chainer == "exist";
+            let alias = alias.clone();
+            return poll(
+                stop,
+                budget,
+                || session.alias_hits(&alias).map_err(classify),
+                |count| {
+                    let hit = *count > 0;
+                    if hit == want_hit {
+                        Attempt::Done
+                    } else if want_hit {
+                        Attempt::Retry("拦截记录还没有命中".into())
+                    } else {
+                        Attempt::Fail(format!("拦截记录已命中 {count} 次，期望未命中"))
+                    }
+                },
+            )
+            .map(|_| ());
+        }
         if chainer != "have.length" {
             return Err(StepError::Failed(format!("拦截记录不支持断言 {chainer}")));
         }
