@@ -507,6 +507,15 @@ fn route_hook(payload: &str) -> String {
 }
 
 fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent) {
+    if event.status == "failed" {
+        eprintln!("失败 {} — {}", event.spec, event.test);
+        if !event.command.is_empty() {
+            eprintln!("  {}", event.command);
+        }
+        if !event.detail.is_empty() {
+            eprintln!("  {}", event.detail);
+        }
+    }
     if let Some(app) = app {
         let _ = app.emit("run://event", event);
     }
