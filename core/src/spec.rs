@@ -321,10 +321,7 @@ impl<'a> Cursor<'a> {
             }
             let end = probe.i;
             let segment = if end > mark { &self.src[mark..end] } else { "" };
-            let text = segment
-                .split("includes(")
-                .nth(1)
-                .and_then(first_quoted);
+            let text = includes_text(segment, env);
             self.skip_expression()?;
             match text {
                 Some(text) => return Ok(format!("\u{5}{text}")),
@@ -1512,6 +1509,18 @@ fn cookies_from_then(body: &str) -> Vec<Call> {
     calls
 }
 
+fn includes_text(segment: &str, env: &Env) -> Option<String> {
+    let rest = segment.split("includes(").nth(1)?.trim_start();
+    if let Some(quoted) = first_quoted(rest) {
+        return Some(quoted);
+    }
+    let name: String = rest.chars().take_while(|ch| is_ident_char(*ch)).collect();
+    if name.is_empty() {
+        return None;
+    }
+    env.bindings.get(&name).cloned()
+}
+
 fn first_quoted(source: &str) -> Option<String> {
     let trimmed = source.trim_start();
     let quote = trimmed.chars().next()?;
@@ -1575,46 +1584,761 @@ fn encode_uri_component(value: &str) -> String {
 }
 
 fn reply_in(source: &str, env: &Env) -> Option<(usize, String)> {
-    let mut cursor = Cursor {
+    let mut loose = Loose {
         src: source,
         i: 0,
         end: source.len(),
+        env,
+        before: 0,
+        locals: HashMap::new(),
+        resolving: Vec::new(),
     };
-    while cursor.i < cursor.end {
-        if cursor.rest().starts_with("//") || cursor.rest().starts_with("/*") {
-            cursor.skip_ws();
+    let mut best: Option<(Value, i64)> = None;
+    let mut end = 0;
+    while loose.i < loose.end {
+        if loose.rest().starts_with("//") || loose.rest().starts_with("/*") {
+            loose.skip_ws();
             continue;
         }
-        if cursor.at_string() {
-            cursor.skip_string().ok()?;
+        if loose.at_string() {
+            let _ = loose.read_string();
             continue;
         }
-        if cursor.rest().starts_with("reply") {
-            let after = cursor.i + "reply".len();
+        if loose.rest().starts_with("reply") {
+            let after = loose.i + "reply".len();
             let next = source[after..].chars().next();
             if next.is_some_and(|ch| is_ident_char(ch)) {
-                cursor.i = after;
+                loose.i = after;
                 continue;
             }
-            cursor.i = after;
-            cursor.skip_ws();
-            if cursor.peek() != Some('(') {
+            loose.i = after;
+            loose.skip_ws();
+            if loose.peek() != Some('(') {
                 continue;
             }
-            cursor.bump();
-            let Ok(value) = cursor.parse_js_value(env) else {
-                continue;
-            };
-            cursor.skip_ws();
-            if cursor.peek() == Some(')') {
-                cursor.bump();
+            loose.bump();
+            loose.before = loose.i;
+            let start = loose.i;
+            let value = loose.parse_expr();
+            if loose.i == start {
+                loose.bump();
             }
-            return Some((cursor.i, value.to_string()));
+            loose.skip_ws();
+            if loose.peek() == Some(')') {
+                loose.bump();
+            }
+            end = loose.i;
+            let score = richness(&value);
+            let replace = best.as_ref().map(|(_, prev)| score > *prev).unwrap_or(true);
+            if replace {
+                best = Some((value, score));
+            }
+            continue;
         }
-        let ch = source[cursor.i..].chars().next()?;
-        cursor.i += ch.len_utf8();
+        let ch = source[loose.i..].chars().next()?;
+        loose.i += ch.len_utf8();
     }
-    None
+    let (value, _) = best?;
+    Some((end, value.to_string()))
+}
+
+struct Loose<'a> {
+    src: &'a str,
+    i: usize,
+    end: usize,
+    env: &'a Env,
+    before: usize,
+    locals: HashMap<String, Value>,
+    resolving: Vec<String>,
+}
+
+impl<'a> Loose<'a> {
+    fn rest(&self) -> &str {
+        &self.src[self.i..self.end]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.i += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn at_string(&self) -> bool {
+        matches!(self.peek(), Some('\'' | '"' | '`'))
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            if self.i >= self.end {
+                return;
+            }
+            let rest = self.rest();
+            if rest.starts_with("//") {
+                self.i = rest.find('\n').map(|rel| self.i + rel + 1).unwrap_or(self.end);
+                continue;
+            }
+            if rest.starts_with("/*") {
+                self.i = rest.find("*/").map(|rel| self.i + rel + 2).unwrap_or(self.end);
+                continue;
+            }
+            let ch = rest.chars().next().unwrap();
+            if ch.is_whitespace() {
+                self.i += ch.len_utf8();
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn parse_expr(&mut self) -> Value {
+        self.parse_ternary()
+    }
+
+    fn parse_ternary(&mut self) -> Value {
+        let cond = self.parse_or();
+        self.skip_ws();
+        if self.peek() != Some('?') || self.rest().starts_with("?.") {
+            return cond;
+        }
+        self.bump();
+        let yes = self.parse_ternary();
+        self.skip_ws();
+        if self.peek() == Some(':') {
+            self.bump();
+        }
+        let no = self.parse_ternary();
+        match cond {
+            Value::Bool(true) => yes,
+            Value::Bool(false) => no,
+            _ => richer_value(yes, no),
+        }
+    }
+
+    fn parse_or(&mut self) -> Value {
+        let mut left = self.parse_eq();
+        loop {
+            self.skip_ws();
+            if !self.rest().starts_with("||") {
+                break;
+            }
+            self.i += 2;
+            let right = self.parse_eq();
+            if falsy(&left) {
+                left = right;
+            }
+        }
+        left
+    }
+
+    fn parse_eq(&mut self) -> Value {
+        let mut left = self.parse_add();
+        loop {
+            self.skip_ws();
+            let op = if self.rest().starts_with("===") || self.rest().starts_with("!==") {
+                3
+            } else if self.rest().starts_with("==") || self.rest().starts_with("!=") {
+                2
+            } else {
+                break;
+            };
+            let neg = self.rest().starts_with('!');
+            self.i += op;
+            let right = self.parse_add();
+            left = if left.is_null() || right.is_null() {
+                Value::Null
+            } else {
+                Value::Bool((left == right) != neg)
+            };
+        }
+        left
+    }
+
+    fn parse_add(&mut self) -> Value {
+        let mut left = self.parse_postfix();
+        loop {
+            self.skip_ws();
+            if self.peek() != Some('+') || self.rest().starts_with("++") {
+                break;
+            }
+            self.bump();
+            let right = self.parse_postfix();
+            left = add_values(left, right);
+        }
+        left
+    }
+
+    fn parse_postfix(&mut self) -> Value {
+        let mut value = self.parse_primary();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some('.') {
+                self.bump();
+                self.skip_ws();
+                let Some(member) = self.read_ident() else {
+                    value = Value::Null;
+                    break;
+                };
+                value = member_value(value, &member);
+                continue;
+            }
+            if self.peek() == Some('(') {
+                self.consume_args();
+                value = Value::Null;
+                continue;
+            }
+            break;
+        }
+        value
+    }
+
+    fn parse_primary(&mut self) -> Value {
+        self.skip_ws();
+        if self.at_string() {
+            return Value::String(self.read_string().unwrap_or_default());
+        }
+        if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            return self.read_number();
+        }
+        if self.peek() == Some('[') {
+            return self.parse_array();
+        }
+        if self.peek() == Some('{') {
+            return self.parse_object();
+        }
+        if self.peek() == Some('(') {
+            self.bump();
+            let value = self.parse_expr();
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                self.bump();
+            }
+            return value;
+        }
+        let Some(name) = self.read_ident() else {
+            return Value::Null;
+        };
+        if name == "true" {
+            return Value::Bool(true);
+        }
+        if name == "false" {
+            return Value::Bool(false);
+        }
+        if name == "null" || name == "undefined" {
+            return Value::Null;
+        }
+        self.skip_ws();
+        if name == "Array" && self.rest().starts_with(".from") {
+            return self.parse_array_from();
+        }
+        if name == "String" && self.peek() == Some('(') {
+            let inner = self.one_call_arg();
+            return if inner.is_null() {
+                Value::Null
+            } else {
+                Value::String(show_value(&inner))
+            };
+        }
+        if let Some(factory) = self.env.factories.get(&name).cloned() {
+            if self.peek() == Some('(') {
+                return self.apply_factory(&factory);
+            }
+        }
+        if self.peek() == Some('(') {
+            self.consume_args();
+            return Value::Null;
+        }
+        self.lookup(&name)
+    }
+
+    fn parse_array_from(&mut self) -> Value {
+        self.i += ".from".len();
+        self.skip_ws();
+        if self.peek() != Some('(') {
+            return Value::Array(Vec::new());
+        }
+        self.bump();
+        let spec = self.parse_expr();
+        self.skip_ws();
+        if self.peek() == Some(',') {
+            self.bump();
+        }
+        self.skip_ws();
+        let params = if self.peek() == Some('(') {
+            self.read_param_names()
+        } else {
+            Vec::new()
+        };
+        self.skip_ws();
+        if self.rest().starts_with("=>") {
+            self.i += 2;
+        }
+        let length = length_hint(&spec).clamp(0, 40);
+        let expr_at = self.i;
+        let saved_end = self.end;
+        if let Some(index_name) = params.get(1).cloned() {
+            self.locals.insert(index_name, Value::from(0));
+        }
+        let _ = self.parse_expr();
+        let expr_end = self.i;
+        self.end = saved_end;
+        let mut items = Vec::new();
+        for index in 0..length {
+            if let Some(index_name) = params.get(1) {
+                self.locals.insert(index_name.clone(), Value::from(index));
+            }
+            let saved = self.i;
+            self.i = expr_at;
+            self.end = expr_end;
+            items.push(self.parse_expr());
+            self.i = saved;
+            self.end = saved_end;
+        }
+        self.skip_ws();
+        if self.peek() == Some(')') {
+            self.bump();
+        }
+        Value::Array(items)
+    }
+
+    fn read_param_names(&mut self) -> Vec<String> {
+        self.bump();
+        let mut names = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                self.bump();
+                break;
+            }
+            if self.peek() == Some(',') {
+                self.bump();
+                continue;
+            }
+            if let Some(name) = self.read_ident() {
+                names.push(name);
+                continue;
+            }
+            break;
+        }
+        names
+    }
+
+    fn one_call_arg(&mut self) -> Value {
+        self.bump();
+        let value = self.parse_expr();
+        self.skip_ws();
+        if self.peek() == Some(')') {
+            self.bump();
+        }
+        value
+    }
+
+    fn consume_args(&mut self) {
+        if self.peek() != Some('(') {
+            return;
+        }
+        let mut depth = 0;
+        while self.i < self.end {
+            if self.at_string() {
+                let _ = self.read_string();
+                continue;
+            }
+            let Some(ch) = self.bump() else {
+                break;
+            };
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn apply_factory(&mut self, factory: &Factory) -> Value {
+        self.bump();
+        let mut args = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                self.bump();
+                break;
+            }
+            if !args.is_empty() {
+                if self.peek() == Some(',') {
+                    self.bump();
+                    self.skip_ws();
+                }
+                if self.peek() == Some(')') {
+                    self.bump();
+                    break;
+                }
+            }
+            let start = self.i;
+            args.push(self.parse_expr());
+            if self.i == start {
+                break;
+            }
+        }
+        let mut map = Map::new();
+        for (field, source) in &factory.fields {
+            let value = match source {
+                FactoryValue::Literal(text) => Value::String(text.clone()),
+                FactoryValue::Param(param) => factory
+                    .params
+                    .iter()
+                    .position(|item| item == param)
+                    .and_then(|index| args.get(index))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            };
+            map.insert(field.clone(), value);
+        }
+        Value::Object(map)
+    }
+
+    fn lookup(&mut self, name: &str) -> Value {
+        if let Some(value) = self.locals.get(name).cloned() {
+            return coerce_json(value);
+        }
+        if !self.resolving.iter().any(|item| item == name) {
+            if let Some(at) = decl_at(self.src, name, self.before) {
+                self.resolving.push(name.to_string());
+                let saved = (self.i, self.end, self.before);
+                self.i = at;
+                self.before = at;
+                let value = self.parse_expr();
+                self.i = saved.0;
+                self.end = saved.1;
+                self.before = saved.2;
+                self.resolving.pop();
+                self.locals.insert(name.to_string(), value.clone());
+                return value;
+            }
+        }
+        if let Some(text) = self.env.bindings.get(name) {
+            return coerce_json(Value::String(text.clone()));
+        }
+        Value::Null
+    }
+
+    fn parse_array(&mut self) -> Value {
+        self.bump();
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.i >= self.end || self.peek() == Some(']') {
+                if self.peek() == Some(']') {
+                    self.bump();
+                }
+                break;
+            }
+            if self.rest().starts_with("...") {
+                self.i += 3;
+                let value = self.parse_expr();
+                if let Value::Array(extra) = value {
+                    items.extend(extra);
+                } else if !value.is_null() {
+                    items.push(value);
+                }
+            } else {
+                let start = self.i;
+                items.push(self.parse_expr());
+                if self.i == start {
+                    break;
+                }
+            }
+            self.skip_ws();
+            if self.peek() == Some(',') {
+                self.bump();
+                continue;
+            }
+            if self.peek() == Some(']') {
+                self.bump();
+            }
+            break;
+        }
+        Value::Array(items)
+    }
+
+    fn parse_object(&mut self) -> Value {
+        self.bump();
+        let mut map = Map::new();
+        loop {
+            self.skip_ws();
+            if self.i >= self.end || self.peek() == Some('}') {
+                if self.peek() == Some('}') {
+                    self.bump();
+                }
+                break;
+            }
+            let key = if self.at_string() {
+                self.read_string().unwrap_or_default()
+            } else if let Some(name) = self.read_ident() {
+                name
+            } else {
+                break;
+            };
+            self.skip_ws();
+            if self.peek() == Some(':') {
+                self.bump();
+            } else {
+                break;
+            }
+            let start = self.i;
+            let value = self.parse_expr();
+            if self.i == start {
+                break;
+            }
+            map.insert(key, value);
+            self.skip_ws();
+            if self.peek() == Some(',') {
+                self.bump();
+                continue;
+            }
+            if self.peek() == Some('}') {
+                self.bump();
+            }
+            break;
+        }
+        Value::Object(map)
+    }
+
+    fn read_ident(&mut self) -> Option<String> {
+        let first = self.peek()?;
+        if !is_ident_start(first) {
+            return None;
+        }
+        let mut name = String::new();
+        name.push(first);
+        self.bump();
+        while let Some(ch) = self.peek() {
+            if !is_ident_char(ch) {
+                break;
+            }
+            name.push(ch);
+            self.bump();
+        }
+        Some(name)
+    }
+
+    fn read_number(&mut self) -> Value {
+        let start = self.i;
+        if self.peek() == Some('-') {
+            self.bump();
+        }
+        while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            self.bump();
+        }
+        let fraction = if self.peek() == Some('.') {
+            self.bump();
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.bump();
+            }
+            true
+        } else {
+            false
+        };
+        let text = &self.src[start..self.i];
+        if fraction {
+            text.parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null)
+        } else {
+            Value::from(text.parse::<i64>().unwrap_or(0))
+        }
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let quote = self.peek()?;
+        if !matches!(quote, '\'' | '"' | '`') {
+            return None;
+        }
+        self.bump();
+        let mut value = String::new();
+        while self.i < self.end {
+            let ch = self.bump()?;
+            if ch == '\\' {
+                if let Some(escaped) = self.bump() {
+                    value.push(escaped);
+                }
+                continue;
+            }
+            if ch == quote {
+                return Some(value);
+            }
+            value.push(ch);
+        }
+        Some(value)
+    }
+}
+
+fn decl_at(source: &str, name: &str, before: usize) -> Option<usize> {
+    let end = before.min(source.len());
+    let mut i = 0;
+    let mut found = None;
+    while i < end {
+        let rest = &source[i..end];
+        if rest.starts_with("//") {
+            i = rest.find('\n').map(|rel| i + rel + 1).unwrap_or(end);
+            continue;
+        }
+        if rest.starts_with("/*") {
+            i = rest.find("*/").map(|rel| i + rel + 2).unwrap_or(end);
+            continue;
+        }
+        let ch = rest.chars().next()?;
+        if matches!(ch, '\'' | '"' | '`') {
+            i += ch.len_utf8();
+            while i < end {
+                let inner = source[i..].chars().next()?;
+                i += inner.len_utf8();
+                if inner == '\\' {
+                    if let Some(escaped) = source[i..].chars().next() {
+                        i += escaped.len_utf8();
+                    }
+                    continue;
+                }
+                if inner == ch {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(keyword) = ["const ", "let ", "var "].iter().find(|keyword| rest.starts_with(*keyword)) {
+            let prev = source[..i].chars().next_back();
+            if prev.is_none_or(|item| !is_ident_char(item)) {
+                let mut at = i + keyword.len();
+                while at < end && source[at..].chars().next().is_some_and(|item| item.is_whitespace()) {
+                    at += source[at..].chars().next().unwrap().len_utf8();
+                }
+                if source[at..].starts_with(name) {
+                    let after = at + name.len();
+                    let boundary = source[after..].chars().next();
+                    if boundary.is_none_or(|item| !is_ident_char(item)) {
+                        let mut eq = after;
+                        while eq < end && source[eq..].chars().next().is_some_and(|item| item.is_whitespace()) {
+                            eq += source[eq..].chars().next().unwrap().len_utf8();
+                        }
+                        if source[eq..].starts_with('=') && !source[eq..].starts_with("==") {
+                            let mut value_at = eq + 1;
+                            while value_at < end && source[value_at..].chars().next().is_some_and(|item| item.is_whitespace()) {
+                                value_at += source[value_at..].chars().next().unwrap().len_utf8();
+                            }
+                            found = Some(value_at);
+                        }
+                    }
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+    found
+}
+
+fn coerce_json(value: Value) -> Value {
+    let Value::String(text) = &value else {
+        return value;
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(parsed) if parsed.is_array() || parsed.is_object() => parsed,
+        _ => value,
+    }
+}
+
+fn member_value(value: Value, member: &str) -> Value {
+    let value = coerce_json(value);
+    if member == "length" {
+        return match &value {
+            Value::Array(items) => Value::from(items.len() as i64),
+            Value::String(text) => Value::from(text.chars().count() as i64),
+            _ => Value::from(0),
+        };
+    }
+    match value {
+        Value::Object(map) => map.get(member).cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn length_hint(value: &Value) -> i64 {
+    match value {
+        Value::Number(number) => number.as_i64().unwrap_or(0),
+        Value::Object(map) => map.get("length").map(length_hint).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn add_values(left: Value, right: Value) -> Value {
+    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+        return Value::from(a + b);
+    }
+    if left.is_string() || right.is_string() {
+        return Value::String(format!("{}{}", show_value(&left), show_value(&right)));
+    }
+    if left.is_null() {
+        return right;
+    }
+    if right.is_null() {
+        return left;
+    }
+    Value::String(format!("{}{}", show_value(&left), show_value(&right)))
+}
+
+fn show_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn richness(value: &Value) -> i64 {
+    match value {
+        Value::Null => 0,
+        Value::Array(items) => 2 + items.len() as i64 * 3 + items.iter().map(richness).sum::<i64>(),
+        Value::Object(map) => {
+            let mut score = map.values().map(richness).sum::<i64>();
+            if records_of(map).is_some_and(|items| !items.is_empty()) {
+                score += 1000;
+            }
+            if let Some(body) = map.get("body").and_then(Value::as_object) {
+                if records_of(body).is_some_and(|items| !items.is_empty()) {
+                    score += 1000;
+                }
+            }
+            score
+        }
+        _ => 1,
+    }
+}
+
+fn records_of(map: &Map<String, Value>) -> Option<&Vec<Value>> {
+    map.get("records")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            map.get("data")
+                .and_then(Value::as_object)
+                .and_then(|data| data.get("records"))
+                .and_then(Value::as_array)
+        })
+}
+
+fn richer_value(yes: Value, no: Value) -> Value {
+    if richness(&yes) >= richness(&no) {
+        yes
+    } else {
+        no
+    }
 }
 
 fn parse_object_fields(body: &str) -> Result<Vec<(String, FactoryValue)>, String> {
@@ -2017,6 +2741,73 @@ mod tests {
         };
         let (_, value) = super::reply_in(body, &env).expect("应找到 reply");
         assert!(value.contains("total"), "{value}");
+    }
+
+    #[test]
+    fn reply_uses_local_rows_instead_of_failing() {
+        let source = r#"
+            const R = (id, key, name) => ({ id, form_key: key, name })
+            function mock() {
+              cy.intercept('GET', '**/user/form/searchUserTask*', (req) => {
+                if (String(req.query.type) !== '4') {
+                  req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })
+                  return
+                }
+                const rec = String(req.query.type) === '4'
+                  ? [R(1, 'k' + 1, '评估' + 0)]
+                  : []
+                req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: rec, total: 7.5 } } })
+              })
+            }
+            describe('首页', () => {
+              it('加载', () => { mock() })
+            })
+        "#;
+        let tests = parse_spec(source).expect("应能解析带局部变量的 reply");
+        let body = &tests[0].commands[0][0].args[2];
+        assert!(body.contains("评估0"), "{body}");
+        assert!(body.contains("7.5"), "{body}");
+    }
+
+    #[test]
+    fn e2e_specs_do_not_miss_req_reply() {
+        let dir = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e";
+        let mut misses = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("e2e 目录") {
+            let path = entry.expect("目录项").path();
+            if path.extension().and_then(|item| item.to_str()) != Some("js") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("读规格");
+            if let Err(err) = parse_spec(&source) {
+                if err.contains("拦截函数里没有 req.reply") {
+                    misses.push(format!("{}: {err}", path.display()));
+                }
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
+    }
+
+    #[test]
+    fn filter_includes_uses_the_parameter() {
+        let source = r#"
+            function cardOf(title) {
+              return cy.get('.table-card').filter((i, el) => el.textContent.includes(title)).first()
+            }
+            describe('首页', () => {
+              it('卡片', () => { cardOf('我的问卷') })
+            })
+        "#;
+        let tests = parse_spec(source).expect("filter 参数应能解析");
+        let filter = tests[0].commands[0].iter().find(|call| call.method == "filter").expect("filter");
+        assert_eq!(filter.args[0], "\u{5}我的问卷");
+    }
+
+    #[test]
+    fn parses_home_explore_r8() {
+        let path = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e/home-explore-r8.cy.js";
+        let source = std::fs::read_to_string(path).expect("home-explore-r8.cy.js");
+        parse_spec(&source).expect("home-explore-r8.cy.js 应能解析");
     }
 
     #[test]
