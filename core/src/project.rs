@@ -22,6 +22,11 @@ pub struct ProjectInfo {
     pub base_url: Option<String>,
     pub spec_pattern: String,
     pub specs: Vec<String>,
+    /// cypress.config.js 里的 viewportWidth / viewportHeight（像素）。
+    /// 引擎启动浏览器时窗口尺寸是写死的，与配置的视口不一致会导致有头模式下
+    /// 页面横向溢出、tooltip/校验提示被裁剪，`be.visible` 判负。这里读出来，
+    /// 由 runner 在会话建立后用 Emulation.setDeviceMetricsOverride 应用。
+    pub viewport: Option<(u32, u32)>,
 }
 
 const DEFAULT_SPEC_PATTERN: &str = "cypress/e2e/**/*.cy.{js,jsx,ts,tsx}";
@@ -115,7 +120,7 @@ pub fn load_project(root: &Path) -> Result<ProjectInfo, String> {
     if !root.is_dir() {
         return Err("项目路径不是目录".into());
     }
-    let (config_file, base_url, spec_pattern) = read_config(&root)?;
+    let (config_file, base_url, spec_pattern, viewport) = read_config(&root)?;
     let specs = collect_specs(&root, &spec_pattern)?;
     Ok(ProjectInfo {
         root: root.to_string_lossy().into_owned(),
@@ -123,23 +128,27 @@ pub fn load_project(root: &Path) -> Result<ProjectInfo, String> {
         base_url,
         spec_pattern,
         specs,
+        viewport,
     })
 }
 
-fn read_config(root: &Path) -> Result<(Option<String>, Option<String>, String), String> {
+fn read_config(
+    root: &Path,
+) -> Result<(Option<String>, Option<String>, String, Option<(u32, u32)>), String> {
     let Some(name) = CONFIG_FILES.iter().find(|name| root.join(name).is_file()) else {
-        return Ok((None, None, DEFAULT_SPEC_PATTERN.to_string()));
+        return Ok((None, None, DEFAULT_SPEC_PATTERN.to_string(), None));
     };
     let text = fs::read_to_string(root.join(name)).map_err(|err| format!("读配置失败: {err}"))?;
-    let (base_url, spec_pattern) = config_from_source(&text);
+    let (base_url, spec_pattern, viewport) = config_from_source(&text);
     Ok((
         Some((*name).to_string()),
         base_url,
         spec_pattern.unwrap_or_else(|| DEFAULT_SPEC_PATTERN.to_string()),
+        viewport,
     ))
 }
 
-fn config_from_source(source: &str) -> (Option<String>, Option<String>) {
+fn config_from_source(source: &str) -> (Option<String>, Option<String>, Option<(u32, u32)>) {
     let clean = strip_comments(source);
     let base_url = Regex::new(r#"baseUrl\s*:\s*['"]([^'"]+)['"]"#)
         .expect("baseUrl regex")
@@ -149,7 +158,32 @@ fn config_from_source(source: &str) -> (Option<String>, Option<String>) {
         .expect("specPattern regex")
         .captures(&clean)
         .and_then(|caps| caps.get(1).map(|item| item.as_str().to_string()));
-    (base_url, spec_pattern)
+    let viewport = parse_viewport(&clean);
+    (base_url, spec_pattern, viewport)
+}
+
+/// 从配置里读 viewportWidth / viewportHeight（整数像素）。两项都存在且合法才返回。
+fn parse_viewport(clean: &str) -> Option<(u32, u32)> {
+    let width = Regex::new(r#"viewportWidth\s*:\s*(\d+)"#)
+        .ok()?
+        .captures(clean)?
+        .get(1)?
+        .as_str()
+        .parse::<u32>()
+        .ok()?;
+    let height = Regex::new(r#"viewportHeight\s*:\s*(\d+)"#)
+        .ok()?
+        .captures(clean)?
+        .get(1)?
+        .as_str()
+        .parse::<u32>()
+        .ok()?;
+    // 过滤掉不合理尺寸，避免把浏览器弄成不可用窗口
+    if (1..=4000).contains(&width) && (1..=4000).contains(&height) {
+        Some((width, height))
+    } else {
+        None
+    }
 }
 
 fn strip_comments(source: &str) -> String {
@@ -346,8 +380,32 @@ mod tests {
             // baseUrl: 'http://commented.example'
             module.exports = { e2e: { baseUrl: "http://127.0.0.1:47653" } }
         "#;
-        let (base_url, _) = config_from_source(source);
+        let (base_url, _, _) = config_from_source(source);
         assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:47653"));
+    }
+
+    #[test]
+    fn parses_configured_viewport() {
+        let source = r#"
+            module.exports = { e2e: {
+                baseUrl: 'http://127.0.0.1:8888',
+                viewportWidth: 1440,
+                viewportHeight: 900,
+            } }
+        "#;
+        let (_, _, viewport) = config_from_source(source);
+        assert_eq!(viewport, Some((1440, 900)));
+        // 注释里的 viewport 不应生效
+        let commented = r#"
+            // viewportWidth: 800
+            module.exports = { e2e: { viewportWidth: 1024, viewportHeight: 768 } }
+        "#;
+        let (_, _, viewport) = config_from_source(commented);
+        assert_eq!(viewport, Some((1024, 768)));
+        // 缺一项则不应用
+        let partial = "module.exports = { e2e: { viewportWidth: 1024 } }";
+        let (_, _, viewport) = config_from_source(partial);
+        assert_eq!(viewport, None);
     }
 
     #[test]

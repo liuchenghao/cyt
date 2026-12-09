@@ -190,6 +190,25 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
     } else {
         open_session(&mut options)?
     };
+    // 应用 cypress.config.js 里配置的 viewport。浏览器窗口尺寸是启动时写死的，
+    // 与配置不一致会让页面在过小视口里横向溢出、tooltip/校验提示被裁剪，
+    // `be.visible` 判负。配置存在时用 Emulation.setDeviceMetricsOverride 对齐。
+    if let Some((width, height)) = project.viewport {
+        if let Err(err) = session.viewport(width as i64, height as i64) {
+            emit(
+                report,
+                RunEvent {
+                    id: 0,
+                    phase: "base".into(),
+                    status: "info".into(),
+                    spec: String::new(),
+                    test: String::new(),
+                    command: String::new(),
+                    detail: format!("应用配置 viewport 失败: {err}"),
+                },
+            );
+        }
+    }
     let mut next_id = 1u64;
     for spec in &specs {
         if options.stop.load(Ordering::Relaxed) {
