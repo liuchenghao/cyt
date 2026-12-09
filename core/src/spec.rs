@@ -542,6 +542,24 @@ impl<'a> Cursor<'a> {
             self.i = start + reply_end;
             source[..reply_end].to_string()
         };
+        // 先尝试条件分支（加法式：识别不出就回落静态单一 reply，保证现有用例零风险）
+        if let Some(branches) = conditional_replies(&body, env) {
+            let mut arr: Vec<Value> = Vec::new();
+            for b in &branches {
+                let mut m = Map::new();
+                m.insert("key".into(), Value::String(b.key.clone()));
+                m.insert("value".into(), Value::String(b.value.clone()));
+                let reply_val: Value = serde_json::from_str(&b.reply).unwrap_or(Value::Null);
+                m.insert("reply".into(), reply_val);
+                if b.key.is_empty() {
+                    m.insert("default".into(), Value::Bool(true));
+                }
+                arr.push(Value::Object(m));
+            }
+            let mut root = Map::new();
+            root.insert("branches".into(), Value::Array(arr));
+            return Ok(format!("\u{7}{}", Value::Object(root).to_string()));
+        }
         let (_, reply) = reply_in(&body, env).ok_or_else(|| self.err("拦截函数里没有 req.reply"))?;
         Ok(reply)
     }
@@ -1753,6 +1771,144 @@ fn check_arity(method: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// 拦截函数的条件分支：当 URL 的 query[key] == value 时返回 reply，否则用 default。
+/// 形态：`const k = req.query.key; if (String(k) === 'V') { return req.reply(A) } return req.reply(B)`
+/// 或直接 `if (String(req.query.key) === 'V') { return req.reply(A) } return req.reply(B)`。
+#[derive(Debug, Clone)]
+pub(crate) struct CondBranch {
+    pub key: String,
+    pub value: String,
+    pub reply: String,
+}
+
+/// 找到 handler body 里第一个顶层 `if`，返回 (条件表达式源码, if块源码, if块之后的源码)。
+fn split_if_block(body: &str) -> Option<(String, String, String)> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let if_pos = loop {
+        if i >= body.len() {
+            return None;
+        }
+        if body[i..].starts_with("if") {
+            let before_ok = i == 0 || !is_ident_char(body[..i].chars().last()?);
+            let mut j = i + 2;
+            while j < body.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            if before_ok && j < body.len() && bytes[j] == b'(' {
+                break i;
+            }
+        }
+        let ch = body[i..].chars().next()?;
+        i += ch.len_utf8();
+    };
+    let mut c = Cursor {
+        src: body,
+        i: if_pos,
+        end: body.len(),
+    };
+    c.i += 2; // 跳过 "if"
+    c.skip_ws();
+    let (cond_start, cond_end) = c.capture_balanced('(', ')').ok()?;
+    let cond = body[cond_start..cond_end].trim().to_string();
+    c.skip_ws();
+    if c.peek() != Some('{') {
+        return None;
+    }
+    let (blk_start, blk_end) = c.capture_balanced('{', '}').ok()?;
+    let if_block = body[blk_start..blk_end].to_string();
+    let after_if = body[blk_end..].to_string();
+    Some((cond, if_block, after_if))
+}
+
+/// 解析条件表达式 `String(X) === 'V'`（或 `==`），返回 (queryKey, value)。
+/// X 可以是 `req.query.key`，也可以是绑定到它的局部常量。不依赖 Regex。
+fn resolve_condition(cond: &str, bindings: &HashMap<String, String>) -> Option<(String, String)> {
+    // 找到 `String(` … `)` 包住的表达式
+    let sp = cond.find("String(")? + "String(".len();
+    let inner_end = cond[sp..].find(')')? + sp;
+    let expr = cond[sp..inner_end].trim().to_string();
+    // 运算符必须是相等比较（=== / ==），排除 !== / != ：负向守卫不是“命中此分支”的条件
+    let after = cond[inner_end + 1..].trim_start();
+    let is_equality = after.starts_with("===") || (after.starts_with("==") && !after[2..].starts_with('='));
+    if !is_equality {
+        return None;
+    }
+    let value = first_quoted_anywhere(after)?;
+    let key = if let Some(rest) = expr.strip_prefix("req.query.") {
+        rest.trim().to_string()
+    } else {
+        bindings.get(&expr)?.clone()
+    };
+    if key.is_empty() {
+        None
+    } else {
+        Some((key, value))
+    }
+}
+
+/// 在字符串里找第一个引号串（引号可在任意位置，前面允许 === / == 等）。
+fn first_quoted_anywhere(s: &str) -> Option<String> {
+    let mut i = 0;
+    while i < s.len() {
+        let ch = s[i..].chars().next()?;
+        if ch == '\'' || ch == '"' {
+            let rest = &s[i + 1..];
+            let end = rest.find(ch)?;
+            return Some(rest[..end].to_string());
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// 收集 handler body 里的 `const/var/let NAME = req.query.KEY` 绑定。手动扫描。
+fn query_bindings(body: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let needle = "req.query.";
+    let mut search_from = 0;
+    while let Some(rel) = body[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let after_pos = pos + needle.len();
+        // KEY = req.query. 之后的标识符
+        let key: String = body[after_pos..].chars().take_while(|ch| is_ident_char(*ch)).collect();
+        // 往前找 `NAME =`（NAME 是左值标识符），NAME 之前应是 const/let/var
+        let before = body[..pos].trim_end();
+        let eq_stripped = before.strip_suffix('=').map(str::trim_end).unwrap_or("");
+        let name: String = eq_stripped
+            .chars()
+            .rev()
+            .take_while(|ch| is_ident_char(*ch))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let kw_part = &eq_stripped[..eq_stripped.len() - name.len()];
+        let kw = kw_part.trim_end();
+        let is_decl = ["const", "let", "var"].iter().any(|k| kw.ends_with(k));
+        if !name.is_empty() && !key.is_empty() && is_decl {
+            map.insert(name, key);
+        }
+        search_from = after_pos;
+    }
+    map
+}
+
+/// 识别条件拦截。只有当：if 块内**确实含 req.reply**，且 if 之后还有默认 reply 时才返回 Some。
+/// 否则返回 None，调用方回落到静态单一 reply（保证既有单 reply 用例零风险）。
+fn conditional_replies(body: &str, env: &Env) -> Option<Vec<CondBranch>> {
+    let (cond, if_block, after_if) = split_if_block(body)?;
+    // if 块内必须有 reply，否则这不是条件返回（如 trackEvalSearch 的 if 里是 reqs.push）
+    let branch_reply = reply_in(&if_block, env).map(|(_, value)| value)?;
+    let (key, value) = resolve_condition(&cond, &query_bindings(body))?;
+    // 默认 reply：if 之后的第一份
+    let default_reply = reply_in(&after_if, env).map(|(_, value)| value)?;
+    Some(vec![
+        CondBranch { key, value, reply: branch_reply },
+        CondBranch { key: String::new(), value: String::new(), reply: default_reply },
+    ])
+}
+
 fn encode_uri_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
@@ -2953,6 +3109,48 @@ mod tests {
         };
         let (_, value) = super::reply_in(body, &env).expect("应找到 reply");
         assert!(value.contains("total"), "{value}");
+    }
+
+    #[test]
+    fn conditional_reply_envelope() {
+        // mockSurveyOnly 的真实形态：const 绑定 + if(String(k)==='V') reply(A) … reply(B)
+        let source = r#"
+            function mockSurveyOnly(rows) {
+              cy.intercept('GET', '**/user/form/searchUserTask*', (req) => {
+                const type = req.query.type
+                if (String(type) === '1') {
+                  return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: rows, total: rows.length } } })
+                }
+                return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })
+              }).as('searchUserTask')
+            }
+            describe('首页', () => {
+              it('加载', () => { mockSurveyOnly([]) })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let body = &tests[0].commands[0][0].args[2];
+        // 应生成条件信封（哨兵 \u{7} + branches）
+        assert!(body.starts_with('\u{7}'), "应为条件信封：{body:?}");
+        assert!(body.contains("\"key\":\"type\""), "应含分支 key=type：{body:?}");
+        assert!(body.contains("\"value\":\"1\""), "应含分支 value=1：{body:?}");
+        assert!(body.contains("\"default\""), "应含默认分支：{body:?}");
+    }
+
+    #[test]
+    fn negative_guard_is_not_conditional() {
+        // `!==` 负向守卫不应被当成条件分支，应回落静态单一 reply
+        let body = r#"if (String(req.query.type) !== '4') reqs.push(req.query)
+                return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
+        let env = super::Env {
+            bindings: std::collections::HashMap::new(),
+            functions: std::collections::HashMap::new(),
+            factories: std::collections::HashMap::new(),
+        };
+        assert!(
+            super::conditional_replies(body, &env).is_none(),
+            "!== 守卫不应启用条件分支"
+        );
     }
 
     #[test]

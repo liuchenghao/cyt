@@ -76,6 +76,15 @@ pub(crate) enum Subject {
     Exchange { url: String, body: String },
 }
 
+/// 条件拦截的分支：当 URL query[key] == value 时用本分支的 status/body。
+#[derive(Debug, Clone)]
+struct RouteBranch {
+    key: String,
+    value: String,
+    status: u16,
+    body: String,
+}
+
 struct Route {
     method: String,
     pattern: String,
@@ -87,6 +96,69 @@ struct Route {
     waited: u32,
     last_url: String,
     last_body: String,
+    /// query 条件分支（来自 `if (String(req.query.k)==='V') reply(A) … reply(B)`）。
+    /// 空 = 静态单 body（绝大多数拦截），非空 = 请求时按 query 匹配分支。
+    branches: Vec<RouteBranch>,
+}
+
+/// 从 URL 里取 query 参数值（不依赖完整 URL 解析，容忍相对/绝对地址）。
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+/// 最小 percent-decode（+ 转空格、%XX 十六进制），足够还原 `String(req.query.k)` 比较值。
+fn percent_decode(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 按请求 URL 的 query 选定分支；无匹配分支时用 Route 自身的 status/body（默认）。
+fn resolve_route_body(route: &Route, url: &str) -> (u16, String) {
+    if route.branches.is_empty() {
+        return (route.status, route.body.clone());
+    }
+    for branch in &route.branches {
+        if let Some(actual) = query_param(url, &branch.key) {
+            if actual == branch.value {
+                return (branch.status, branch.body.clone());
+            }
+        }
+    }
+    (route.status, route.body.clone())
 }
 
 fn note_hit(route: &mut Route, url: &str, body: &str) {
@@ -132,6 +204,7 @@ impl ChromeSession {
     pub(crate) fn launch(
         browser: &Path,
         headless: bool,
+        viewport: Option<(u32, u32)>,
         stop: Arc<AtomicBool>,
         pid_slot: Arc<Mutex<Option<u32>>>,
     ) -> Result<Self, String> {
@@ -144,6 +217,9 @@ impl ChromeSession {
         let log_path = profile.join("chrome.log");
         let log_file = File::create(&log_path).map_err(|err| err.to_string())?;
         let firefox = is_firefox(browser);
+        // 窗口尺寸：优先用 cypress.config.js 配置的 viewport，缺省 1100x800。
+        // 物理窗口与 CSS 视口一致，避免页面横向溢出裁剪 tooltip/校验提示。
+        let (win_w, win_h) = viewport.map(|(w, h)| (w as i64, h as i64)).unwrap_or((1100, 800));
         let mut command = Command::new(browser);
         if firefox {
             command
@@ -153,8 +229,8 @@ impl ChromeSession {
                 .arg("--remote-debugging-port")
                 .arg(port.to_string())
                 .arg("--remote-allow-hosts=127.0.0.1")
-                .arg("--width=1100")
-                .arg("--height=800");
+                .arg(format!("--width={win_w}"))
+                .arg(format!("--height={win_h}"));
             if headless {
                 command.arg("--headless");
             }
@@ -175,7 +251,7 @@ impl ChromeSession {
                 .arg("--no-service-autorun")
                 .arg("--password-store=basic")
                 .arg("--use-mock-keychain")
-                .arg("--window-size=1100,800");
+                .arg(format!("--window-size={win_w},{win_h}"));
             if headless {
                 command.arg("--headless=new").arg("--disable-gpu");
             }
@@ -571,7 +647,7 @@ impl ChromeSession {
 
     pub(crate) fn stub(&mut self, method: &str, pattern: &str, raw: &str) -> Result<(), String> {
         if self.script.is_some() {
-            let (status, body, delay) = split_stub(raw);
+            let (status, body, delay, branches) = split_stub_branches(raw);
             self.routes.push(Route {
                 method: method.to_string(),
                 pattern: pattern.to_string(),
@@ -583,6 +659,7 @@ impl ChromeSession {
                 waited: 0,
                 last_url: String::new(),
                 last_body: String::new(),
+                branches,
             });
             return self.publish_script_routes();
         }
@@ -604,7 +681,7 @@ impl ChromeSession {
             )?;
             self.fetch_on = true;
         }
-        let (status, body, delay) = split_stub(raw);
+        let (status, body, delay, branches) = split_stub_branches(raw);
         self.routes.push(Route {
             method: method.to_string(),
             pattern: pattern.to_string(),
@@ -616,6 +693,7 @@ impl ChromeSession {
             waited: 0,
             last_url: String::new(),
             last_body: String::new(),
+            branches,
         });
         Ok(())
     }
@@ -869,7 +947,8 @@ impl ChromeSession {
             .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
             .map(|route| {
                 note_hit(route, &url, &posted);
-                (route.status, b64(route.body.as_bytes()))
+                let (status, body) = resolve_route_body(route, &url);
+                (status, b64(body.as_bytes()))
             });
         if let Some((status, body)) = prepared {
             let id = self.send_only(
@@ -1021,7 +1100,8 @@ impl ChromeSession {
             .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
             .map(|route| {
                 note_hit(route, &url, "");
-                (route.status, b64(route.body.as_bytes()))
+                let (status, body) = resolve_route_body(route, &url);
+                (status, b64(body.as_bytes()))
             });
         if let Some((status, body)) = prepared {
             let id = self.send_only(
@@ -1438,6 +1518,45 @@ fn split_stub(raw: &str) -> (u16, String, u64) {
     let delay = value.get("delay").and_then(|item| item.as_u64()).unwrap_or(0);
     let body = value.get("body").cloned().unwrap_or(value);
     (status, body.to_string(), delay)
+}
+
+/// 解析拦截响应体。若带条件哨兵 `\u{7}`（来自 `if (String(req.query.k)==='V') reply(A) … reply(B)`），
+/// 展开为默认 status/body + query 条件分支；否则等同 `split_stub`（branches 为空，行为不变）。
+fn split_stub_branches(raw: &str) -> (u16, String, u64, Vec<RouteBranch>) {
+    let Some(rest) = raw.strip_prefix('\u{7}') else {
+        let (status, body, delay) = split_stub(raw);
+        return (status, body, delay, Vec::new());
+    };
+    let Ok(value) = serde_json::from_str::<Value>(rest) else {
+        let (status, body, delay) = split_stub(raw);
+        return (status, body, delay, Vec::new());
+    };
+    let Some(branches) = value.get("branches").and_then(|item| item.as_array()) else {
+        let (status, body, delay) = split_stub(raw);
+        return (status, body, delay, Vec::new());
+    };
+    let mut route_branches: Vec<RouteBranch> = Vec::new();
+    let mut default: Option<(u16, String, u64)> = None;
+    for item in branches {
+        let Some(reply) = item.get("reply") else {
+            continue;
+        };
+        let reply_raw = reply.to_string();
+        let (status, body, delay) = split_stub(&reply_raw);
+        let key = item.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let bvalue = item.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let is_default = item.get("default").and_then(|v| v.as_bool()).unwrap_or(false) || key.is_empty();
+        if is_default {
+            // 默认分支：填 Route 自身的 status/body（无匹配分支时用）
+            if default.is_none() {
+                default = Some((status, body, delay));
+            }
+        } else {
+            route_branches.push(RouteBranch { key, value: bvalue, status, body });
+        }
+    }
+    let (status, body, delay) = default.unwrap_or_else(|| split_stub(raw));
+    (status, body, delay, route_branches)
 }
 
 fn split_text_pattern(raw: String) -> (String, bool) {

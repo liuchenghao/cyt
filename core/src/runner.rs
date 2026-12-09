@@ -101,6 +101,9 @@ pub struct RunOptions {
     pub browser: PathBuf,
     pub headless: bool,
     pub base_url: Option<String>,
+    /// cypress.config.js 里配置的 viewport（宽, 高）。启动浏览器时用它设窗口尺寸，
+    /// 替代写死的尺寸，使物理窗口与 CSS 视口一致。
+    pub viewport: Option<(u32, u32)>,
     pub stop: Arc<AtomicBool>,
     pub pid: Arc<Mutex<Option<u32>>>,
     pub page: Option<Box<dyn FnMut(&str) -> Result<serde_json::Value, String> + Send>>,
@@ -131,6 +134,7 @@ pub fn probe_browser(browser: &Path) -> Result<String, String> {
     let session = ChromeSession::launch(
         browser,
         true,
+        None,
         Arc::new(AtomicBool::new(false)),
         Arc::new(Mutex::new(None)),
     )?;
@@ -190,25 +194,11 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
     } else {
         open_session(&mut options)?
     };
-    // 应用 cypress.config.js 里配置的 viewport。浏览器窗口尺寸是启动时写死的，
-    // 与配置不一致会让页面在过小视口里横向溢出、tooltip/校验提示被裁剪，
-    // `be.visible` 判负。配置存在时用 Emulation.setDeviceMetricsOverride 对齐。
-    if let Some((width, height)) = project.viewport {
-        if let Err(err) = session.viewport(width as i64, height as i64) {
-            emit(
-                report,
-                RunEvent {
-                    id: 0,
-                    phase: "base".into(),
-                    status: "info".into(),
-                    spec: String::new(),
-                    test: String::new(),
-                    command: String::new(),
-                    detail: format!("应用配置 viewport 失败: {err}"),
-                },
-            );
-        }
-    }
+    // 配置的 viewport 不再用 Emulation.setDeviceMetricsOverride 应用：在有头真窗口里
+    // 它会让 tooltip popper 定位错乱（元素不可见）。改为在浏览器启动时就把窗口尺寸
+    // 设成配置的 viewport（见 open_session / ChromeSession::launch），物理窗口=CSS 视口，
+    // 无坐标错配，既让登录/首页内容不溢出，又不破坏 tooltip。
+    options.viewport = project.viewport;
     let mut next_id = 1u64;
     for spec in &specs {
         if options.stop.load(Ordering::Relaxed) {
@@ -288,6 +278,7 @@ fn open_session(options: &mut RunOptions) -> Result<ChromeSession, String> {
     ChromeSession::launch(
         &options.browser,
         options.headless,
+        options.viewport,
         Arc::clone(&options.stop),
         Arc::clone(&options.pid),
     )
@@ -1378,6 +1369,7 @@ mod tests {
                 specs: Vec::new(),
                 browser: PathBuf::from(browser.path),
                 headless: true,
+                viewport: None,
                 base_url: Some(format!("http://127.0.0.1:{port}")),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
@@ -1406,6 +1398,7 @@ mod tests {
                 specs: Vec::new(),
                 browser: path,
                 headless: true,
+                viewport: None,
                 base_url: Some(format!("http://127.0.0.1:{port}")),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
@@ -1437,6 +1430,7 @@ mod tests {
                 specs: vec!["cypress/e2e/login-explore-r11.cy.js".into()],
                 browser: PathBuf::from(browser.path),
                 headless: true,
+                viewport: None,
                 base_url: Some("http://127.0.0.1:8888".into()),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
@@ -1467,6 +1461,7 @@ mod tests {
                 specs: vec!["cypress/e2e/login-explore-r16.cy.js".into()],
                 browser: PathBuf::from(browser.path),
                 headless: true,
+                viewport: None,
                 base_url: Some("http://127.0.0.1:8888".into()),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
@@ -1499,6 +1494,7 @@ mod tests {
                 specs: vec!["cypress/e2e/home.cy.js".into()],
                 browser: PathBuf::from(browser.path),
                 headless: true,
+                viewport: None,
                 base_url: Some(format!("http://127.0.0.1:{port}")),
                 stop: Arc::new(AtomicBool::new(false)),
                 pid: Arc::new(Mutex::new(None)),
