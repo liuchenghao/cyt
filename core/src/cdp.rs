@@ -1237,16 +1237,27 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }}
+  function queryAll(root, sel) {{
+    if (!sel) return [];
+    const visibleOnly = sel.indexOf(':visible') !== -1;
+    const parts = sel.replace(/:visible/g, '').split(',').map((item) => item.trim()).filter(Boolean);
+    const nodes = [];
+    const scope = root || document;
+    for (const part of parts) {{
+      try {{ nodes.push(...scope.querySelectorAll(part)); }} catch (e) {{}}
+    }}
+    return visibleOnly ? nodes.filter((node) => visible(node)) : nodes;
+  }}
   function base() {{
     if (spec.kind === 'text') {{
       const pool = spec.selector
-        ? [...document.querySelectorAll(spec.selector)]
+        ? queryAll(document, spec.selector)
         : [document.body, ...document.querySelectorAll('body *')];
       const best = smallest(pool, spec.text || '');
       return best ? [best] : [];
     }}
     if (!spec.selector) return [];
-    return [...document.querySelectorAll(spec.selector)];
+    return queryAll(document, spec.selector);
   }}
   let nodes = base();
   // 严格按链式调用顺序执行 find/filter/parents/index。Cypress 这些命令的语义
@@ -1254,7 +1265,7 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   // 再在卡片内找输入；若固定先 find 后 filter 会把 filter 作用到错误的节点集上。
   for (const op of spec.ops || []) {{
     if (op.op === 'find') {{
-      nodes = nodes.flatMap((node) => [...node.querySelectorAll(op.sel)]);
+      nodes = nodes.flatMap((node) => queryAll(node, op.sel));
     }} else if (op.op === 'filter') {{
       const arg = op.arg || '';
       if (arg === ':visible') nodes = nodes.filter((node) => visible(node));

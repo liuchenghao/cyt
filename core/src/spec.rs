@@ -229,7 +229,10 @@ impl<'a> Cursor<'a> {
         if self.eat(expected) {
             Ok(())
         } else {
-            Err(self.err(&format!("期望 {expected}")))
+            Err(self.err(&format!(
+                "期望 {expected} 附近 {:?}",
+                &self.rest()[..self.rest().len().min(48)]
+            )))
         }
     }
 
@@ -295,7 +298,7 @@ impl<'a> Cursor<'a> {
         if self.eat_ident("false") {
             return Ok("false".into());
         }
-        if self.eat_ident("null") {
+        if self.eat_ident("null") || self.eat_ident("undefined") {
             return Ok("null".into());
         }
         if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
@@ -410,15 +413,63 @@ impl<'a> Cursor<'a> {
                 FactoryValue::Literal(literal) => Some(literal.clone()),
             };
             if let Some(resolved) = resolved {
-                map.insert(field.clone(), serde_json::Value::String(resolved));
+                map.insert(field.clone(), json_literal(&resolved));
             }
         }
         Ok(serde_json::Value::Object(map).to_string())
     }
 
     fn parse_joined(&mut self, env: &Env) -> Result<String, String> {
+        if self.peek() == Some('`') {
+            return self.parse_template(env);
+        }
         let value = self.parse_string()?;
+        let value = self.apply_repeat(value)?;
         self.parse_joined_from(value, env)
+    }
+
+    fn parse_template(&mut self, env: &Env) -> Result<String, String> {
+        self.bump();
+        let mut value = String::new();
+        while self.i < self.end {
+            let ch = self.bump().ok_or_else(|| self.err("字符串没有结束"))?;
+            if ch == '\\' {
+                if let Some(escaped) = self.bump() {
+                    value.push(escaped);
+                }
+                continue;
+            }
+            if ch == '`' {
+                return Ok(value);
+            }
+            if ch == '$' && self.peek() == Some('{') {
+                self.bump();
+                self.skip_ws();
+                let name = self.read_ident().ok_or_else(|| self.err("期望插值"))?;
+                let piece = env.bindings.get(&name).cloned().unwrap_or_default();
+                value.push_str(&piece);
+                self.skip_ws();
+                self.expect('}')?;
+                continue;
+            }
+            value.push(ch);
+        }
+        Err(self.err("字符串没有结束"))
+    }
+
+    fn apply_repeat(&mut self, value: String) -> Result<String, String> {
+        self.skip_ws();
+        if !self.rest().starts_with(".repeat") {
+            return Ok(value);
+        }
+        self.i += ".repeat".len();
+        self.skip_ws();
+        self.expect('(')?;
+        self.skip_ws();
+        let count = self.parse_number()?.parse::<usize>().unwrap_or(0).min(2000);
+        self.skip_ws();
+        self.expect(')')?;
+        Ok(value.repeat(count))
     }
 
     fn parse_joined_from(&mut self, first: String, env: &Env) -> Result<String, String> {
@@ -518,14 +569,16 @@ impl<'a> Cursor<'a> {
     fn parse_js_value(&mut self, env: &Env) -> Result<Value, String> {
         self.skip_ws();
         if self.at_string() {
-            return Ok(Value::String(self.parse_string()?));
+            let text = self.parse_string()?;
+            let text = self.apply_repeat(text)?;
+            return Ok(Value::String(text));
         }        if self.eat_ident("true") {
             return Ok(Value::Bool(true));
         }
         if self.eat_ident("false") {
             return Ok(Value::Bool(false));
         }
-        if self.eat_ident("null") {
+        if self.eat_ident("null") || self.eat_ident("undefined") {
             return Ok(Value::Null);
         }
         if self.eat_ident("JSON") {
@@ -676,7 +729,20 @@ impl<'a> Cursor<'a> {
                 continue;
             }
             if quote == '`' && ch == '$' && self.peek() == Some('{') {
-                return Err(self.err("不支持模板字符串插值"));
+                value.push('$');
+                value.push('{');
+                self.bump();
+                let mut depth = 1;
+                while depth > 0 && self.i < self.end {
+                    let inner = self.bump().ok_or_else(|| self.err("字符串没有结束"))?;
+                    value.push(inner);
+                    if inner == '{' {
+                        depth += 1;
+                    } else if inner == '}' {
+                        depth -= 1;
+                    }
+                }
+                continue;
             }
             if ch == quote {
                 return Ok(value);
@@ -769,7 +835,9 @@ impl<'a> Cursor<'a> {
                 return Err(self.err(&format!("不支持 {ident}.{modifier}")));
             }
             match ident.as_str() {
-                "const" | "let" | "var" => self.parse_binding(env)?,
+                "const" | "let" | "var" => {
+                    let _ = self.parse_binding(env)?;
+                }
                 "function" => self.parse_function(env)?,
                 "describe" | "context" => self.parse_describe(&modifier, ctx, env)?,
                 "it" | "test" | "specify" => self.parse_it(&modifier, ctx, env)?,
@@ -863,43 +931,68 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    fn parse_binding(&mut self, env: &mut Env) -> Result<(), String> {
-        self.skip_ws();
-        let Some(name) = self.read_ident() else {
-            self.skip_statement()?;
-            return Ok(());
-        };
-        self.skip_ws();
-        if !self.eat('=') {
-            self.skip_statement()?;
-            return Ok(());
-        }
-        self.skip_ws();
-        if self.at_string() {
-            let value = self.parse_string()?;
-            env.bindings.insert(name, value);
-            self.finish_binding();
-            return Ok(());
-        }
-        if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            let value = self.parse_number()?;
-            env.bindings.insert(name, value);
-            self.finish_binding();
-            return Ok(());
-        }
-        if self.eat_ident("true") || self.eat_ident("false") || self.eat_ident("null") {
-            self.finish_binding();
-            return Ok(());
-        }
-        if self.peek() == Some('(') && self.looks_like_arrow() {
-            if let Some(factory) = self.parse_factory()? {
-                env.factories.insert(name, factory);
-                self.finish_binding();
-                return Ok(());
+    fn parse_binding(&mut self, env: &mut Env) -> Result<Vec<Vec<Call>>, String> {
+        let mut spawned = Vec::new();
+        loop {
+            self.skip_ws();
+            let Some(name) = self.read_ident() else {
+                self.skip_statement()?;
+                return Ok(spawned);
+            };
+            self.skip_ws();
+            if !self.eat('=') {
+                self.skip_statement()?;
+                return Ok(spawned);
             }
+            self.skip_ws();
+            if self.at_string() {
+                let value = self.parse_string()?;
+                let value = self.apply_repeat(value)?;
+                env.bindings.insert(name, value);
+            } else if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                let value = self.parse_number()?;
+                env.bindings.insert(name, value);
+            } else if self.eat_ident("true") || self.eat_ident("false") || self.eat_ident("null") || self.eat_ident("undefined") {
+            } else if self.peek() == Some('(') && self.looks_like_arrow() {
+                if let Some(factory) = self.parse_factory()? {
+                    env.factories.insert(name, factory);
+                } else {
+                    self.skip_expression()?;
+                }
+            } else {
+                let mark = self.i;
+                if let Some(rhs) = self.read_ident() {
+                    self.skip_ws();
+                    if self.peek() == Some('(') && env.functions.contains_key(&rhs) {
+                        self.i = mark;
+                        spawned.extend(self.finish_invocation(&rhs, env)?);
+                    } else if rhs == "new" {
+                        self.skip_ws();
+                        let _ = self.read_ident();
+                        self.skip_ws();
+                        if self.peek() == Some('(') {
+                            let _ = self.capture_balanced('(', ')')?;
+                        }
+                    } else if self.peek() == Some('(') || self.peek() == Some('.') {
+                        self.i = mark;
+                        self.skip_expression()?;
+                    } else {
+                        let value = self.ident_value(env, &rhs)?;
+                        env.bindings.insert(name, value);
+                    }
+                } else {
+                    self.skip_expression()?;
+                    self.finish_binding();
+                    return Ok(spawned);
+                }
+            }
+            self.skip_ws();
+            if self.eat(',') {
+                continue;
+            }
+            self.finish_binding();
+            return Ok(spawned);
         }
-        self.skip_expression()?;
-        Ok(())
     }
 
     fn looks_like_arrow(&self) -> bool {
@@ -1139,6 +1232,44 @@ impl<'a> Cursor<'a> {
                 self.bump();
             }
         }
+        if self.peek().is_some_and(is_ident_start)
+            && !self.rest().starts_with("function")
+            && !self.rest().starts_with("async")
+        {
+            let name = self.read_ident().ok_or_else(|| self.err("期望函数名"))?;
+            self.skip_ws();
+            let args = if self.peek() == Some('(') {
+                self.expect('(')?;
+                let parsed = self.parse_args(env)?;
+                self.skip_ws();
+                self.expect(')')?;
+                parsed.args
+            } else {
+                Vec::new()
+            };
+            self.skip_ws();
+            self.expect(')')?;
+            self.skip_ws();
+            let _ = self.eat(';');
+            let function = env
+                .functions
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| self.err(&format!("不支持的语句 {name}")))?;
+            let mut local = env.clone();
+            for (index, param) in function.params.iter().enumerate() {
+                let value = args.get(index).cloned().unwrap_or_default();
+                local.bindings.insert(param.name.clone(), value);
+            }
+            let commands = parse_commands(self.src, function.start, function.end, &mut local)?;
+            match kind {
+                "before" => ctx.before.extend(commands),
+                "beforeEach" => ctx.before_each.extend(commands),
+                "afterEach" => ctx.after_each.extend(commands),
+                _ => ctx.after.extend(commands),
+            }
+            return Ok(());
+        }
         let (start, end) = self.callback_span()?;
         self.skip_ws();
         self.expect(')')?;
@@ -1175,7 +1306,7 @@ fn parse_commands(
             .read_ident()
             .ok_or_else(|| cursor.err("期望 cy 命令"))?;
         match ident.as_str() {
-            "const" | "let" | "var" => cursor.parse_binding(env)?,
+            "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
                 cursor.skip_ws();
@@ -1186,7 +1317,13 @@ fn parse_commands(
                 }
             }
             "cy" => chains.push(cursor.parse_chain(env)?),
-            _ => chains.extend(cursor.finish_invocation(&ident, env)?),
+            _ => {
+                if !env.functions.contains_key(&ident) && cursor.peek() == Some('.') {
+                    cursor.skip_statement()?;
+                } else {
+                    chains.extend(cursor.finish_invocation(&ident, env)?);
+                }
+            }
         }
     }
     Ok(chains)
@@ -1208,8 +1345,49 @@ impl<'a> Cursor<'a> {
             self.skip_statement()?;
             return Ok(Vec::new());
         }
+        if !env.functions.contains_key(name) {
+            if self.peek() == Some('(') {
+                let _ = self.capture_balanced('(', ')')?;
+            }
+            self.skip_ws();
+            if self.peek() == Some('{') {
+                let _ = self.capture_balanced('{', '}')?;
+            }
+            self.skip_ws();
+            let _ = self.eat(';');
+            return Ok(Vec::new());
+        }
         self.expect('(')?;
-        let args = self.parse_args(env)?.args;
+        let mut leading = Vec::new();
+        let mut args = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                break;
+            }
+            if !args.is_empty() || !leading.is_empty() {
+                self.expect(',')?;
+                self.skip_ws();
+                if self.peek() == Some(')') {
+                    break;
+                }
+            }
+            let mark = self.i;
+            if let Some(nested) = self.read_ident() {
+                self.skip_ws();
+                if self.peek() == Some('(') && env.functions.contains_key(&nested) {
+                    self.i = mark;
+                    leading.extend(self.finish_invocation(&nested, env)?);
+                    args.push(String::new());
+                    continue;
+                }
+                self.i = mark;
+            }
+            let arg = self.parse_arg(env)?;
+            if arg != SKIP_ARG {
+                args.push(arg);
+            }
+        }
         self.skip_ws();
         self.expect(')')?;
         let function = env
@@ -1227,6 +1405,11 @@ impl<'a> Cursor<'a> {
             local.bindings.insert(param.name.clone(), value);
         }
         let mut body = parse_commands(self.src, function.start, function.end, &mut local)?;
+        if !leading.is_empty() {
+            let mut merged = leading;
+            merged.append(&mut body);
+            body = merged;
+        }
         self.skip_ws();
         if self.peek() == Some('.') {
             let extra = self.parse_chain(env)?;
@@ -1253,7 +1436,7 @@ impl<'a> Cursor<'a> {
                 let (start, end) = self.capture_balanced('(', ')')?;
                 let body = &self.src[start..end];
                 calls.extend(sync_from_then(body));
-            } else if matches!(method.as_str(), "window" | "task") {
+            } else if matches!(method.as_str(), "window" | "task" | "on") {
                 let _ = self.capture_balanced('(', ')')?;
             } else {
                 self.expect('(')?;
@@ -1988,7 +2171,7 @@ impl<'a> Loose<'a> {
         let mut map = Map::new();
         for (field, source) in &factory.fields {
             let value = match source {
-                FactoryValue::Literal(text) => Value::String(text.clone()),
+                FactoryValue::Literal(text) => json_literal(text),
                 FactoryValue::Param(param) => factory
                     .params
                     .iter()
@@ -2357,10 +2540,18 @@ fn parse_object_fields(body: &str) -> Result<Vec<(String, FactoryValue)>, String
         cursor.skip_ws();
         if cursor.eat(':') {
             cursor.skip_ws();
-            let value = if let Some(name) = cursor.read_ident() {
-                FactoryValue::Param(name)
+            let value = if cursor.peek().is_some_and(|ch| ch == '-' || ch.is_ascii_digit()) {
+                FactoryValue::Literal(cursor.parse_number()?)
             } else if cursor.at_string() {
                 FactoryValue::Literal(cursor.parse_string()?)
+            } else if cursor.eat_ident("true") {
+                FactoryValue::Literal("true".into())
+            } else if cursor.eat_ident("false") {
+                FactoryValue::Literal("false".into())
+            } else if cursor.eat_ident("null") {
+                FactoryValue::Literal("null".into())
+            } else if let Some(name) = cursor.read_ident() {
+                FactoryValue::Param(name)
             } else {
                 return Err(cursor.err("期望字段值"));
             };
@@ -2388,6 +2579,27 @@ fn is_option_bag(value: &Value) -> bool {
                 "timeout" | "force" | "log" | "multiple" | "withinSubject"
             )
         })
+}
+
+fn json_literal(text: &str) -> Value {
+    if text == "true" {
+        return Value::Bool(true);
+    }
+    if text == "false" {
+        return Value::Bool(false);
+    }
+    if text == "null" {
+        return Value::Null;
+    }
+    if let Ok(number) = text.parse::<i64>() {
+        return Value::from(number);
+    }
+    if let Ok(number) = text.parse::<f64>() {
+        if let Some(number) = serde_json::Number::from_f64(number) {
+            return Value::Number(number);
+        }
+    }
+    Value::String(text.to_string())
 }
 
 fn falsy(value: &Value) -> bool {
@@ -2808,6 +3020,45 @@ mod tests {
         let path = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e/home-explore-r8.cy.js";
         let source = std::fs::read_to_string(path).expect("home-explore-r8.cy.js");
         parse_spec(&source).expect("home-explore-r8.cy.js 应能解析");
+    }
+
+    #[test]
+    fn parses_the_reported_specs() {
+        let dir = "/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front/cypress/e2e";
+        let names = [
+            "home-defect-evidence.cy.js",
+            "home-explore-r1.cy.js",
+            "home-explore-r2.cy.js",
+            "home-explore-r9.cy.js",
+            "home-explore-r12.cy.js",
+            "home-explore-r13.cy.js",
+            "home-explore-r16.cy.js",
+            "home-explore-r17.cy.js",
+            "home-explore-r18.cy.js",
+            "home-explore-r19.cy.js",
+            "home-explore-r20.cy.js",
+            "home-explore-r21.cy.js",
+            "home-explore-r22.cy.js",
+            "home-explore-r23.cy.js",
+            "home-explore-r24.cy.js",
+            "home-explore-r25.cy.js",
+            "home-explore-r26.cy.js",
+            "home-explore-r27.cy.js",
+            "home-explore-r28.cy.js",
+            "home.cy.js",
+            "login-explore-r4.cy.js",
+            "login-explore-r14b.cy.js",
+            "login-explore-r18.cy.js",
+            "login.cy.js",
+        ];
+        let mut errors = Vec::new();
+        for name in names {
+            let source = std::fs::read_to_string(format!("{dir}/{name}")).unwrap_or_default();
+            if let Err(err) = parse_spec(&source) {
+                errors.push(format!("{name}: {err}"));
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     #[test]
