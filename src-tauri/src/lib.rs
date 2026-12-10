@@ -786,8 +786,12 @@ fn place_aut_window(window: &WebviewWindow) {
         return;
     };
     let visible = screen.visibleFrame();
-    let width = (visible.size.width - 160.0).clamp(640.0, 1100.0);
-    let height = (visible.size.height - 160.0).clamp(480.0, 800.0);
+    // AUT 窗口上限提到 1440x900（与 cypress.config.js 的 viewportWidth/Height 一致）：
+    // 首页 .table-card 是 min-width:1100px，之前 clamp 到 1100x800 会让页面横向溢出，
+    // tooltip/表单校验提示被裁剪，`be.visible` 判负。上限放开后，大屏上窗口能开到
+    // 配置的视口尺寸，页面不溢出。
+    let width = (visible.size.width - 160.0).clamp(640.0, 1440.0);
+    let height = (visible.size.height - 160.0).clamp(480.0, 900.0);
     let frame = NSRect::new(
         NSPoint::new(
             visible.origin.x + visible.size.width - width - 36.0,
@@ -814,8 +818,9 @@ fn place_on_main_screen(window: &tauri::WebviewWindow) -> Result<(), Box<dyn std
     let marker = MainThreadMarker::new().ok_or("窗口定位不在主线程")?;
     let screen = NSScreen::mainScreen(marker).ok_or("没有主屏幕")?;
     let visible = screen.visibleFrame();
-    let width = (visible.size.width - 80.0).clamp(720.0, 1080.0);
-    let height = (visible.size.height - 80.0).clamp(520.0, 720.0);
+    // 同 place_aut_window：上限提到 1440x900，避免首页在过窄窗口里横向溢出。
+    let width = (visible.size.width - 80.0).clamp(720.0, 1440.0);
+    let height = (visible.size.height - 80.0).clamp(520.0, 900.0);
     let frame = NSRect::new(
         NSPoint::new(
             visible.origin.x + 40.0,

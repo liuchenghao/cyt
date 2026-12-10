@@ -108,6 +108,8 @@ main.append(bar, metrics, panel, note)
 
 const state = { project: null, running: false, pinning: false, pinCursor: 0 }
 const groups = new Map()
+// 已实时计入通过/失败计数的用例 id，避免同一用例 running→passed 重复计。
+const countedIds = new Set()
 
 function setBanner(message, kind) {
   banner.textContent = message || ''
@@ -169,6 +171,7 @@ function resetLog() {
   log.replaceChildren(empty)
   nodes.clear()
   groups.clear()
+  countedIds.clear()
   passedCount.textContent = '0'
   failedCount.textContent = '0'
 }
@@ -484,8 +487,26 @@ function applyEvent(event) {
     applyPin(event)
     return
   }
-  if (event.phase === 'test') rowFor(event, 'case')
+  if (event.phase === 'test') {
+    rowFor(event, 'case')
+    countTest(event)
+  }
   if (event.phase === 'command') rowFor(event, 'cmd')
+}
+
+// 实时更新通过/失败计数（PRD 5：通过数、失败数实时更新）。
+// 只在用例阶段（phase==='test'）出结果时计一次，按 event.id 去重，
+// 避免 running→passed 或同一用例多事件重复计。运行结束后用权威 summary 覆盖。
+function countTest(event) {
+  const status = event.status
+  if (status !== 'passed' && status !== 'failed') return
+  if (countedIds.has(event.id)) return
+  countedIds.add(event.id)
+  if (status === 'passed') {
+    passedCount.textContent = String(Number(passedCount.textContent) + 1)
+  } else {
+    failedCount.textContent = String(Number(failedCount.textContent) + 1)
+  }
 }
 
 function showSummary(summary) {
