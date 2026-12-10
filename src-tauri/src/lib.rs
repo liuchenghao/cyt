@@ -395,6 +395,28 @@ fn route_hook(payload: &str) -> String {
     format!(
         r#"(function() {{
   window.Cypress = window.Cypress || {{}};
+  // WKWebView 在后台/非聚焦窗口会节流 CSS 动画帧，element-ui 的淡入过渡
+  // （表单校验提示、tooltip popper）会卡在 opacity:0，`be.visible` 判负。
+  // 测试环境下禁用过渡/动画，让元素立即到达最终态（真实 Cypress 也默认关动画）。
+  if (!window.__cypressTauriNoAnim) {{
+    window.__cypressTauriNoAnim = true;
+    var noAnim = document.createElement('style');
+    // WKWebView 后台窗口冻结动画时钟：transitionend 永不派发，Vue 过渡类
+    // （el-zoom-in-top-enter / el-fade-in-linear-enter 的 opacity:0）卡死。
+    // 缩短时长无效（时钟不走）。直接用 !important 把这些类的起始帧属性钉到
+    // 最终态：opacity:1、transform:none。过渡类摘不摘都无所谓，视觉立即到位。
+    noAnim.textContent = [
+      '*, *::before, *::after {{ transition-duration: 0.001s !important; transition-delay: 0s !important; animation-duration: 0.001s !important; animation-delay: 0s !important; }}',
+      '[class*="-enter"], [class*="-enter-active"], [class*="-enter-to"],',
+      '[class*="-appear"], [class*="-appear-active"], [class*="-appear-to"] {{',
+      '  opacity: 1 !important; transform: none !important;',
+      '}}',
+      // leave 类不钉 opacity:0：Vue 在 leave-to 阶段元素仍在 DOM，
+      // 钉 0 配合过渡时钟冻结会让 `not.exist` 前的元素判定混乱；
+      // leave 的最终移除由 Vue 的 transitionend/timeout 兜底，保持原样即可。
+    ].join('\n');
+    (document.head || document.documentElement).appendChild(noAnim);
+  }}
   window.__cypressTauriStubs = {payload};
   if (window.__cypressTauriHooked) return;
   window.__cypressTauriHooked = true;
@@ -412,6 +434,25 @@ fn route_hook(payload: &str) -> String {
           var text = typeof body === 'string' ? body : '';
           window.__cypressTauriHits = window.__cypressTauriHits || [];
           window.__cypressTauriHits.push({{ alias: stub.alias, url: String(url || ''), body: text }});
+        }}
+        // query 条件分支：按请求 URL 的 query 参数选分支（与 Chrome CDP 路径一致）。
+        // 无分支或无匹配时用 stub 自身的默认 status/body。
+        var brs = stub.branches || [];
+        if (brs.length) {{
+          var q = String(url).split('?')[1] || '';
+          var pairs = q ? q.split('&') : [];
+          for (var bi = 0; bi < brs.length; bi++) {{
+            var br = brs[bi];
+            for (var pi = 0; pi < pairs.length; pi++) {{
+              var eq = pairs[pi].indexOf('=');
+              var k = eq === -1 ? pairs[pi] : pairs[pi].slice(0, eq);
+              var v = eq === -1 ? '' : pairs[pi].slice(eq + 1);
+              try {{ v = decodeURIComponent(v.replace(/\+/g, ' ')); }} catch (e) {{}}
+              if (k === br.key && v === br.value) {{
+                return {{ method: stub.method, pattern: stub.pattern, alias: '', delay: stub.delay, status: br.status, body: br.body }};
+              }}
+            }}
+          }}
         }}
         return stub;
       }}

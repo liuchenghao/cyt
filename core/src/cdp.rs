@@ -385,7 +385,38 @@ impl ChromeSession {
 
     pub(crate) fn go(&mut self, delta: i64) -> Result<(), String> {
         if self.script.is_some() {
-            return self.leave(&format!("history.go({delta})"));
+            // SPA 的后退/前进是 popstate 路由切换：不产生新文档加载，
+            // tauriNav 标记留在同一 document 上，leave()/wait_motion 会一直等
+            // “新文档”而超时（页面没有加载完）。改为等 location.href 变化即可，
+            // 与 Chrome 路径（history.go + 短暂等待 + wait_ready）行为对齐。
+            let before = self.eval_retry("location.href")?;
+            let before = before.as_str().unwrap_or("").to_string();
+            self.eval(&format!("history.go({delta})"))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if self.stopped() {
+                    return Err("已停止".into());
+                }
+                let href = match self.eval("location.href") {
+                    Ok(value) => value.as_str().unwrap_or("").to_string(),
+                    Err(err) if transient(&err) => String::new(),
+                    Err(err) => return Err(err),
+                };
+                if !href.is_empty() && href != before && href != "about:blank" {
+                    // SPA 后退到已加载过的路由：拦截脚本在导航时已随文档恢复，
+                    // 但 popstate 路由渲染出的新组件发出的请求需要 stub 就位。
+                    // 重发一次路由表，确保后退后的页面请求仍被拦截。
+                    let _ = self.publish_script_routes();
+                    thread::sleep(Duration::from_millis(80));
+                    return Ok(());
+                }
+                if Instant::now() > deadline {
+                    // URL 没变也放行：可能后退到同一 URL（hash 相同）或历史为空，
+                    // 交给后续断言判定，而不是在这里报“页面没有加载完”。
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
         }
         self.eval(&format!("history.go({delta})"))?;
         thread::sleep(Duration::from_millis(50));
@@ -724,6 +755,16 @@ impl ChromeSession {
                         "body": route.body,
                         "alias": route.alias,
                         "delay": route.delay,
+                        // query 条件分支也下发给 WebView 的 JS 拦截，
+                        // 否则 WebView 模式仍返回静态默认 body（survey 数据丢失）。
+                        "branches": route.branches.iter().map(|b| {
+                            json!({
+                                "key": b.key,
+                                "value": b.value,
+                                "status": b.status,
+                                "body": b.body,
+                            })
+                        }).collect::<Vec<_>>(),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -1292,20 +1333,35 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   const action = {action};
   const extra = {extra};
   function textOf(el) {{ return (el.innerText || el.textContent || ''); }}
+  function depthOf(el) {{
+    let d = 0;
+    let cur = el;
+    while (cur) {{ d++; cur = cur.parentElement; }}
+    return d;
+  }}
   function smallest(list, needle) {{
     let best = null;
     let bestLen = Infinity;
     let bestVisible = false;
+    let bestDepth = -1;
     for (const el of list) {{
       if (!el) continue;
       const t = textOf(el);
       const matched = spec.textRegex ? new RegExp(needle).test(t) : t.includes(needle);
       if (!matched) continue;
       const shown = visible(el);
-      if (!best || (shown && !bestVisible) || (shown === bestVisible && t.length < bestLen)) {{
+      const d = depthOf(el);
+      // 优先可见；其次文本更短；长度完全相同则优先更深（内层）元素。
+      // Cypress 的 contains 返回最内层匹配：如 td 只含一个 span，两者文本等长，
+      // 应返回 span 而非 td，否则后续 .parents('td') 找不到祖先。
+      if (!best
+        || (shown && !bestVisible)
+        || (shown === bestVisible && t.length < bestLen)
+        || (shown === bestVisible && t.length === bestLen && d > bestDepth)) {{
         best = el;
         bestLen = t.length;
         bestVisible = shown;
+        bestDepth = d;
       }}
     }}
     return best;
