@@ -1,0 +1,80 @@
+import { call } from './api.js'
+import { el, button, field, notice } from './ui.js'
+
+export function createSettings({ onSaved }) {
+  const root = el('section', 'workspace-view settings-view')
+  root.hidden = true
+  const heading = el('header', 'view-heading')
+  heading.append(el('h1', null, '设置'), el('p', 'muted', '配置 Pi 模型、兼容接口和 Skill 搜索目录。'))
+  const form = el('form', 'settings-form card')
+  const provider = field('Provider', { placeholder: '例如 openai、anthropic' })
+  const model = field('模型', { placeholder: '模型 ID' })
+  const baseUrl = field('API Base URL（可选）', { type: 'url', placeholder: 'https://api.example.com/v1' })
+  const apiKey = field('API Key', { type: 'password', placeholder: '填写新的 API Key' })
+  apiKey.input.autocomplete = 'new-password'
+  const keyHint = el('p', 'muted')
+  const clearKey = el('input')
+  clearKey.type = 'checkbox'
+  const clearLabel = el('label', 'check-label')
+  clearLabel.append(clearKey, el('span', null, '清除已保存的 API Key'))
+  const skills = field('Skill 路径（每行一个文件或目录）', {
+    tag: 'textarea', placeholder: '/path/to/skills\n/path/to/SKILL.md',
+  })
+  const save = button('保存设置', null, 'primary')
+  save.type = 'submit'
+  const feedback = notice()
+  form.append(provider.wrapper, model.wrapper, baseUrl.wrapper, apiKey.wrapper, keyHint,
+    clearLabel, skills.wrapper, save, feedback.node)
+  root.append(heading, form)
+  let dirty = false
+  let loaded = false
+  form.addEventListener('input', () => { dirty = true })
+
+  function render(settings) {
+    provider.input.value = settings.provider || ''
+    model.input.value = settings.model || ''
+    baseUrl.input.value = settings.baseUrl || ''
+    apiKey.input.value = ''
+    clearKey.checked = false
+    keyHint.textContent = settings.hasApiKey
+      ? 'API Key 已保存；留空保留现有密钥。密钥不会回传到界面。'
+      : 'API Key 保存在本机设置中。也可使用 Pi 已配置的凭据。'
+    skills.input.value = (settings.skillPaths || []).join('\n')
+    dirty = false
+  }
+
+  async function load() {
+    if (loaded || dirty) return
+    save.disabled = true
+    feedback.set('正在读取设置…')
+    try {
+      render(await call('ai_settings_get'))
+      loaded = true
+      feedback.set()
+    } catch (error) { feedback.set(error, 'bad') }
+    finally { save.disabled = false }
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    save.disabled = true
+    feedback.set('正在保存…')
+    const settings = {
+      provider: provider.input.value.trim(),
+      model: model.input.value.trim(),
+      baseUrl: baseUrl.input.value.trim(),
+      skillPaths: skills.input.value.split('\n').map((value) => value.trim()).filter(Boolean),
+      clearApiKey: clearKey.checked,
+    }
+    if (apiKey.input.value.trim()) settings.apiKey = apiKey.input.value.trim()
+    try {
+      render(await call('ai_settings_save', { settings }))
+      loaded = true
+      feedback.set('设置已保存', 'ok')
+      onSaved()
+    } catch (error) { feedback.set(error, 'bad') }
+    finally { save.disabled = false }
+  })
+
+  return { root, load }
+}

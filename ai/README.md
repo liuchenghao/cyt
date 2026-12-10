@@ -1,0 +1,114 @@
+# Pi AI service
+
+Run with Node 22+: `node ai/service.mjs`. Dependencies are the application's installed
+`@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, and
+`@earendil-works/pi-coding-agent` (checked against 1.9.0).
+
+The service owns AI proposals and specification writes. The Rust runner owns execution,
+pause/resume, page snapshots, Cypress parser validation, and any approved page script execution.
+No AI tool writes files or executes shell/browser scripts.
+
+## JSON Lines contract
+
+One UTF-8 JSON object per line on stdin/stdout:
+
+```json
+{"id":"transport-1","command":"ai_adjust","args":{"id":"ui-job-1","project":"/project","spec":"cypress/e2e/home.cy.js","test":"首页标题","instruction":"根据页面结构更新定位器","pageContext":"{\"url\":\"http://localhost/index\"}"}}
+```
+
+Responses are `{id,ok,data,error}`. `id` is the transport request ID, `error` is `null`
+on success and a string on failure, and `data` is `null` on failure. Transport IDs must be
+unique while pending. Responses may arrive out of order; correlate them using `id`.
+
+Streaming notifications are:
+
+```json
+{"event":"ai-event","data":{"id":"ui-job-1","type":"text_delta","text":"正在生成"}}
+```
+
+Events use `args.id` when supplied, otherwise the transport ID. Event `type` is one of
+`started`, `text_delta`, `tool_execution_start`, `tool_execution_end`, `completed`,
+`cancelled`, `error`. Started includes `spec` and `test`, tool events include `toolName`
+and `isError`, completed includes `proposalId`, and error/cancelled include `text`.
+`completed` means the proposal is ready, not that a file or page changed.
+
+All commands also accept the same name without `ai_`.
+
+| Command | Args | Result |
+| --- | --- | --- |
+| `ai_settings_get` | `{}` | Public settings + `hasApiKey` |
+| `ai_settings_save` | `{settings: {...}}` or a settings object directly | Public settings + `hasApiKey` |
+| `ai_skills` | `{project}` | Array of `{name,description,path,filePath}` |
+| `ai_generate` | `{project,instruction,skillPath,spec?,test?,pageContext?,id?}` | Proposal |
+| `ai_adjust` | `{project,spec,instruction,test?,skillPath?,pageContext?,id?}` | Proposal |
+| `ai_apply` | `{project,proposalId}` | `{proposalId,specPath,backupPath,fileChanged,pageScript}` |
+| `ai_cancel` | `{id}` or `{requestId}`; `{}` cancels all | `{cancelled: [clientIds...]}` |
+
+`ai_generate` requires a selected discovered Skill. Its default output path is
+`cypress/e2e/ai-generated.cy.js`. `ai_adjust` requires an existing spec. Page context may
+be a JSON snapshot string or an object and is included in model context as data.
+
+A proposal is `{proposalId,summary,specPath,original,updated,pageScript}`. `original`
+and `updated` are complete file contents. `pageScript` is a proposed, synchronous page
+change and is empty unless needed. The service never runs it. The caller must display
+and review the proposal before applying it, and separately handle page script execution.
+
+`ai_apply` accepts the stored proposal ID, not replacement content from the client. It
+checks the canonical project and exact current source (including whether the target
+existed), rejects symlink paths and writes outside `cypress/**/*.cy.{js,jsx,ts,tsx}`,
+backs up an existing source, and atomically replaces the spec. New specs have
+`backupPath: null`. A page-only proposal returns `fileChanged: false`. Applying consumes
+the proposal. Review or validate `updated` using the runner parser before applying;
+parser validation and rerunning the selected case belong to the caller.
+
+## Settings and authentication
+
+Settings live in `$CYPRESS_TAURI_AI_HOME/settings.json`, defaulting to
+`~/.cypress-tauri/ai/settings.json`; backups live below the same directory. Settings
+writes use mode 0600 and atomic rename. The API never returns the stored `apiKey`.
+Fields are `provider`, `model`, `baseUrl`, `apiKey`, and `skillPaths` (absolute path array).
+An omitted or blank API key preserves the saved key; set `clearApiKey: true` to remove it.
+The Rust host launches `node` from PATH; set `CYPRESS_TAURI_NODE` to an absolute Node
+executable before starting the desktop app if needed.
+
+With `baseUrl`, an OpenAI Chat Completions compatible provider is registered via
+`pi-ai.createProvider` and the coding SDK's `ModelRuntime`. `model` is then required.
+A saved key wins, then existing Pi credentials for the provider or
+`CYPRESS_TAURI_AI_API_KEY` / `OPENAI_API_KEY`. A keyless compatible server receives the
+non-secret placeholder token `cypress-tauri-keyless` required by the OpenAI client.
+Without `baseUrl`, the standard Pi model catalog, auth file/OAuth and environment auth
+are used, with saved provider/model overrides or Pi's default selection. No login UI
+or credential copying is performed by this service.
+
+Skills are discovered recursively in project `.agents/skills`, `.pi/skills`, `skills`,
+root `SKILL.md`, and configured `skillPaths` (directory or `SKILL.md`). Skill instructions
+are included explicitly; arbitrary project extensions, packages and shell tools are not
+loaded. Agents can only use `project_read` and `project_list`, confined to the project
+and selected Skill directory. `pi-agent-core` enforces the tool allowlist and call limit.
+
+There can be at most four active jobs, each with an independent in-memory SDK session.
+A job times out after 180 seconds; cancellation works during SDK startup and streaming.
+Only 100 proposals are retained in memory; restarting the service discards unapplied
+proposals. Diagnostics use stderr, while stdout is exclusively the protocol. No API keys
+or generated files are needed to run the tests:
+
+```sh
+node --test ai/service.test.mjs
+```
+
+The tests include a real three-package SDK session against a local fake SSE endpoint,
+plus mock sessions for cancellation/concurrency, stale-source and path protection,
+backup writes, secret handling, discovery and protocol behavior.
+
+For the full desktop bridge + WebView smoke check, build the debug binary, start Vite
+on port 14720, close other Cypress Tauri instances so port 14721 is free, then run
+`npm run test:desktop` from a macOS desktop session. This check launches its own app,
+uses a temporary project/settings directory and local model endpoint, verifies
+pause/context/adjust/parser/apply/backup/page script/resume/rerun/generation, then
+closes only the process it launched and removes its temporary files.
+
+The current host runs the service from this source checkout and requires Node plus
+installed npm dependencies. Standalone application distribution still needs service
+and Node dependency packaging. Page changes currently target the system WebView;
+Chrome and Firefox can run specifications but do not support page snapshots or
+AI page script application through this integration.

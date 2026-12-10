@@ -1,0 +1,60 @@
+[hidden] { display: none !important; }
+
+.workspace { min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
+.main { height: 100%; }
+.workspace-nav { display: grid; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.workspace-nav button { text-align: left; border-color: transparent; color: var(--muted); padding: 9px 10px; }
+.workspace-nav button.active { background: rgba(174, 184, 240, 0.1); color: var(--ink); }
+.workspace-view { height: 100%; overflow: auto; padding: 24px; }
+.view-heading { display: grid; gap: 8px; margin-bottom: 18px; }
+h1 { margin: 0; font-size: 22px; font-weight: 580; }
+h3 { margin: 0 0 8px; font-size: 13px; font-weight: 550; }
+.muted { color: var(--muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.project-label, .target-label { color: var(--muted); font-size: 12px; margin: 0 0 14px; overflow-wrap: anywhere; }
+.card { border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 18px; }
+.settings-form, .ai-form { display: grid; gap: 14px; }
+.settings-form { max-width: 720px; }
+.form-field { display: grid; gap: 7px; font-size: 13px; }
+.form-field > span { color: var(--muted); }
+textarea { width: 100%; min-height: 72px; resize: vertical; border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 10px; color: var(--ink); font: inherit; font-size: 13px; line-height: 1.6; }
+textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); outline-offset: 2px; }
+.check-label { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+.check-label input { width: auto; accent-color: var(--run); }
+.form-notice { font-size: 13px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.form-notice.bad { color: var(--bad); }
+.form-notice.ok { color: var(--good); }
+.form-notice:empty { display: none; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.settings-form > button, .ai-form > button { justify-self: start; }
+.ai-workbench { display: grid; gap: 16px; }
+.ai-stream > summary, .source-review > summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.stream-output { min-height: 50px; max-height: 240px; overflow: auto; margin: 12px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, Menlo, monospace; color: var(--muted); }
+.proposal { display: grid; gap: 14px; }
+.proposal-summary { font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+.proposal-diff { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); max-height: 420px; overflow: auto; font: 12px/1.65 ui-monospace, Menlo, monospace; }
+.diff-line { display: block; min-height: 1.65em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line.added { color: var(--good); background: rgba(125, 206, 160, 0.06); }
+.diff-line.removed { color: var(--bad); background: rgba(224, 139, 125, 0.06); }
+.diff-line.context { color: var(--muted); }
+.source-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.source-columns > div { min-width: 0; }
+.source-code { margin: 10px 0 0; padding: 10px; background: var(--bg); border-radius: 6px; max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, Menlo, monospace; }
+.ai-drawer { position: fixed; z-index: 10; right: 0; top: 0; bottom: 0; width: min(660px, 90vw); background: var(--side); border-left: 1px solid var(--line); box-shadow: -16px 0 40px rgba(0, 0, 0, 0.3); padding: 18px; overflow: auto; }
+.drawer-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
+.drawer-heading h2 { font-size: 16px; }
+.ai-adjust { color: var(--run); font-size: 12px; padding: 2px 8px; white-space: nowrap; }
+.case { grid-template-columns: 3px 22px 36px minmax(0, 1fr) auto auto; }
+
+@media (max-width: 800px) {
+  .workspace-view { padding: 16px; }
+  .source-columns { grid-template-columns: 1fr; }
+  .panel-head { flex-wrap: wrap; gap: 6px; }
+  .hint { margin-left: 0; }
+}
+@media (max-width: 640px) {
+  .shell { grid-template-rows: auto minmax(0, 1fr); }
+  .workspace-nav { grid-template-columns: repeat(3, 1fr); }
+  .workspace-nav button { text-align: center; }
+  .ai-drawer { width: 100%; }
+  .case { gap: 4px; padding-left: 6px; padding-right: 6px; grid-template-columns: 2px 18px 28px minmax(0, 1fr) auto auto; }
+}

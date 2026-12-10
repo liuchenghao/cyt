@@ -6,9 +6,14 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "test": "node --test ai/service.test.mjs src/tests/*.test.mjs",
+    "test:desktop": "node src/tests/desktop-smoke.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
+    "@earendil-works/pi-agent-core": "1.9.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
     "@tauri-apps/api": "2.12.5",
     "@tauri-apps/plugin-dialog": "2.8.4"
   },

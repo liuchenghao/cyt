@@ -141,7 +141,22 @@
 
 - `cy.task`。
 - `cy.window().then` 里随意访问 Vue 实例。
-- 拦截函数里按查询参数返回不同 body。现在保留解析成功的那份 `req.reply`。
+- 拦截函数里的任意 JavaScript；已支持按查询参数选择固定 `req.reply` 分支。
 - `httpOnly` Cookie。
 - 别名除命中次数、最后一次 URL 和 body 以外的行为。
 - 组件测试、时间旅行、Cypress Cloud、截图时间轴。
+
+## 10. Pi AI 工作区
+
+- 导航包含运行、Skill 生成和设置；保留项目选择、逐条运行和实时计数。
+- 使用 `@earendil-works/pi-ai`、`pi-agent-core`、`pi-coding-agent` 的实际 SDK，通过本地 Node JSON Lines 服务通信。
+- 设置支持提供商、模型、OpenAI 兼容地址、API Key 和 Skill 路径。密钥保存在本机权限为 0600 的设置文件中，接口只返回是否已保存。
+- 生成前选择项目与 Skill；运行日志中每条用例提供 AI 调整入口，支持流式输出和取消。
+- 调整前在命令边界确认暂停；读取到的当前页面与用户指定的页面上下文一起传入，继续运行由用户明确操作。
+- 返回完整规格修改建议与可选页面脚本，展示差异及源码；规格通过运行器解析检查后才允许保存。
+- 保存检查原文件是否发生变化并备份；页面脚本单独审阅、单独执行。AI 会话工具只允许读取项目及所选 Skill。
+- 当前页面读取和脚本执行只支持系统 WebView，切换到外部浏览器时明确报错，避免操作先前保留的页面。
+- 保存不会替换当前运行已解析的命令；结束当前运行后重跑该用例，才读取新规格。
+- 开发环境需 Node.js 22 和 `npm install`。当前桌面壳从源码目录启动 `ai/service.mjs`，独立分发时仍需打包 Node 服务及其依赖。
+- 验证命令：`node --test ai/service.test.mjs src/tests/*.test.mjs`、`npm run build`、`cargo test -p cypress-tauri --lib`、`cargo test -p cypress-core`。
+- 服务协议、认证、Skill 发现与备份位置见 [ai/README.md](ai/README.md)。

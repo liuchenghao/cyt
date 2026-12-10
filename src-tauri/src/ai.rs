@@ -1,0 +1,194 @@
+use super::*;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::AtomicU64;
+
+type Reply = Result<Value, String>;
+type Pending = Arc<Mutex<HashMap<String, Sender<Reply>>>>;
+
+struct Process {
+    child: Child,
+    stdin: ChildStdin,
+    pending: Pending,
+    closed: Arc<AtomicBool>,
+}
+impl Drop for Process {
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+}
+
+#[derive(Default)]
+pub(super) struct AiService {
+    process: Mutex<Option<Process>>,
+    sequence: AtomicU64,
+    validated: Mutex<std::collections::HashSet<String>>,
+}
+
+impl AiService {
+    fn request(&self, state: &AppState, command: &str, args: Value) -> Reply {
+        let id = self.sequence.fetch_add(1, Ordering::SeqCst).to_string();
+        let (sender, receiver) = mpsc::channel();
+        let pending = self.send(state, json!({"id": id, "command": command, "args": args}), &id, sender)?;
+        let result = receiver.recv_timeout(Duration::from_secs(600));
+        pending.lock().map_err(|e| e.to_string())?.remove(&id);
+        result.map_err(|_| "AI 服务响应超时或进程已退出".to_string())?
+    }
+
+    fn send(&self, state: &AppState, message: Value, id: &str, sender: Sender<Reply>) -> Result<Pending, String> {
+        let mut slot = self.process.lock().map_err(|e| e.to_string())?;
+        if let Some(process) = slot.as_mut() {
+            if process.child.try_wait().map_err(|e| e.to_string())?.is_some() { slot.take(); }
+        }
+        if slot.is_none() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+            let script = root.join("ai/service.mjs");
+            let mut child = Command::new(std::env::var("CYPRESS_TAURI_NODE").unwrap_or("node".into()))
+                .arg(script).current_dir(&root)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+                .spawn().map_err(|e| format!("无法启动 Pi AI 服务，请安装 Node.js 22 并运行 npm install: {e}"))?;
+            let stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
+            let stdout = child.stdout.take().ok_or("没有 AI 输出通道")?;
+            let process_pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+            let pending = Arc::clone(&process_pending);
+            let closed = Arc::new(AtomicBool::new(false));
+            let reader_closed = Arc::clone(&closed);
+            let app = state.app.lock().ok().and_then(|slot| slot.clone());
+            let events = Arc::clone(&state.events);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+                    if value.get("event").and_then(Value::as_str) == Some("ai-event") {
+                        if let Some(app) = &app { let _ = app.emit("ai-event", &value["data"]); }
+                        events.publish(&json!({"event":"ai-event","payload":value["data"]}).to_string());
+                        continue;
+                    }
+                    let id = value["id"].as_str().map(str::to_owned)
+                        .unwrap_or_else(|| value["id"].to_string());
+                    if let Ok(mut calls) = pending.lock() {
+                        if let Some(sender) = calls.remove(&id) {
+                            let response = if value["ok"] == true { Ok(value["data"].clone()) }
+                                else { Err(value["error"].as_str().unwrap_or("AI 服务失败").to_string()) };
+                            let _ = sender.send(response);
+                        }
+                    }
+                }
+                if let Ok(mut calls) = pending.lock() {
+                    reader_closed.store(true, Ordering::SeqCst);
+                    for (_, sender) in calls.drain() { let _ = sender.send(Err("Pi AI 服务已退出".into())); }
+                }
+            });
+            *slot = Some(Process { child, stdin, pending: process_pending, closed });
+        }
+        let process = slot.as_mut().ok_or("AI 服务未启动")?;
+        {
+            let mut pending = process.pending.lock().map_err(|e| e.to_string())?;
+            if process.closed.load(Ordering::SeqCst) { return Err("Pi AI 服务已退出，请重试".into()); }
+            pending.insert(id.to_owned(), sender);
+        }
+        if let Err(error) = writeln!(process.stdin, "{message}").and_then(|_| process.stdin.flush()) {
+            process.pending.lock().map_err(|e| e.to_string())?.remove(id);
+            return Err(error.to_string());
+        }
+        Ok(Arc::clone(&process.pending))
+    }
+}
+
+pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> Reply {
+    if command == "ai_apply" {
+        ensure_editable(state)?;
+        let id = args["proposalId"].as_str().ok_or("缺少提案 ID")?;
+        if !state.ai.validated.lock().map_err(|e| e.to_string())?.contains(id) {
+            return Err("提案未通过运行器语法检查，请重新生成".into());
+        }
+    }
+    if command == "ai_adjust" {
+        ensure_editable(state)?;
+        if let Ok(context) = page_context(state) {
+            args["pageContext"] = json!({"currentPage":context,"requestedPage":args.get("pageContext")});
+        }
+    }
+    let mut result = state.ai.request(state, command, args)?;
+    if matches!(command, "ai_generate" | "ai_adjust") {
+        let source = result["updated"].as_str().ok_or("AI 没有返回规格内容")?;
+        let validation = cypress_core::validate_spec(source);
+        match validation {
+            Ok(tests) => {
+                if let Some(id) = result["proposalId"].as_str() {
+                    state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.to_owned());
+                }
+                result["validation"] = json!({"ok":true,"tests":tests});
+            }
+            Err(error) => { result["validation"] = json!({"ok":false,"error":error}); }
+        }
+    }
+    Ok(result)
+}
+
+async fn request(state: Arc<AppState>, command: &'static str, args: Value) -> Reply {
+    tauri::async_runtime::spawn_blocking(move || ai_dispatch(&state, command, args))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_process_round_trip_does_not_return_credentials() {
+        let state = AppState {
+            stop: Arc::new(AtomicBool::new(false)), control: RunControl::default(),
+            ai: AiService::default(), running: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(Mutex::new(None)),
+            events: Arc::new(EventBus { listeners: Mutex::new(Vec::new()) }),
+            app: Mutex::new(None), live: Arc::new(LiveSession::new()), page: Mutex::new(None),
+            active_browser: Mutex::new(String::new()),
+        };
+        let response = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
+        assert!(response.get("apiKey").is_none());
+        assert!(response["hasApiKey"].is_boolean());
+        let second = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
+        assert_eq!(response, second);
+        {
+            let mut slot = state.ai.process.lock().unwrap();
+            let process = slot.as_mut().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+        }
+        let restarted = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
+        assert_eq!(response, restarted);
+        assert!(ai_dispatch(&state, "ai_apply", json!({"proposalId":"unvalidated"})).is_err());
+        *state.active_browser.lock().unwrap() = "/browser/chrome".into();
+        assert!(page_context(&state).unwrap_err().contains("仅支持系统 WebView"));
+        assert!(apply_page(&state, "document.title = 'updated'").unwrap_err().contains("仅支持系统 WebView"));
+    }
+}
+
+#[tauri::command]
+pub(super) async fn ai_settings_get(state: State<'_, Arc<AppState>>) -> Reply {
+    request(Arc::clone(state.inner()), "ai_settings_get", json!({})).await
+}
+#[tauri::command]
+pub(super) async fn ai_settings_save(state: State<'_, Arc<AppState>>, settings: Value) -> Reply {
+    request(Arc::clone(state.inner()), "ai_settings_save", json!({"settings":settings})).await
+}
+#[tauri::command]
+pub(super) async fn ai_skills(state: State<'_, Arc<AppState>>, project: String) -> Reply {
+    request(Arc::clone(state.inner()), "ai_skills", json!({"project":project})).await
+}
+#[tauri::command]
+pub(super) async fn ai_generate(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
+    self::request(Arc::clone(state.inner()), "ai_generate", request).await
+}
+#[tauri::command]
+pub(super) async fn ai_adjust(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
+    self::request(Arc::clone(state.inner()), "ai_adjust", request).await
+}
+#[tauri::command]
+pub(super) async fn ai_apply(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
+    self::request(Arc::clone(state.inner()), "ai_apply", request).await
+}
+#[tauri::command]
+pub(super) async fn ai_cancel(state: State<'_, Arc<AppState>>, id: String) -> Reply {
+    request(Arc::clone(state.inner()), "ai_cancel", json!({"id":id})).await
+}

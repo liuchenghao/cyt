@@ -1,0 +1,127 @@
+import { call } from './api.js'
+import { el, button, notice } from './ui.js'
+import { diffLines } from './proposal-diff.js'
+
+export function createProposal({ runner, refresh, rerun, onBusy = () => {} }) {
+  const root = el('section', 'proposal card')
+  root.hidden = true
+  const title = el('h2', null, '待审阅方案')
+  const summary = el('p', 'proposal-summary')
+  const path = el('p', 'muted')
+  const diff = el('pre', 'proposal-diff')
+  diff.setAttribute('aria-label', '用例修改差异')
+  const full = el('details', 'source-review')
+  full.append(el('summary', null, '查看修改前后的完整源码'))
+  const sources = el('div', 'source-columns')
+  const before = el('pre', 'source-code')
+  const after = el('pre', 'source-code')
+  const oldSource = el('div')
+  const newSource = el('div')
+  oldSource.append(el('h3', null, '修改前'), before)
+  newSource.append(el('h3', null, '修改后'), after)
+  sources.append(oldSource, newSource)
+  full.append(sources)
+  const pageReview = el('details', 'source-review')
+  pageReview.append(el('summary', null, '查看指定页面的调整脚本'))
+  const script = el('pre', 'source-code')
+  pageReview.append(script)
+  const validation = el('p', 'form-notice')
+  const feedback = notice()
+  const apply = button('应用用例修改', applySpec, 'primary')
+  const applyPage = button('执行页面调整', applyPageScript)
+  const run = button('重跑此用例', runCase)
+  const actions = el('div', 'actions')
+  actions.append(apply, applyPage, run)
+  root.append(title, summary, path, validation, diff, full, pageReview,
+    el('p', 'muted', '先审阅再应用。继续运行会执行已解析的原有步骤；保存后的用例需要重跑才生效。'), actions, feedback.node)
+  let proposal = null
+  let project = ''
+  let target = null
+  let busy = false
+  let applied = false
+  let pageApplied = false
+  let externalLocked = false
+
+  function sync(locked = externalLocked) {
+    externalLocked = locked
+    const context = runner.getContext()
+    const differentProject = context.project !== project
+    apply.disabled = externalLocked || busy || !proposal || applied || differentProject || proposal.validation?.ok !== true || proposal.original === proposal.updated
+    applyPage.disabled = externalLocked || busy || !proposal?.pageScript || pageApplied || differentProject
+    run.hidden = !target
+    run.disabled = externalLocked || busy || context.running || !applied || differentProject
+  }
+
+  async function perform(action) {
+    if (busy || !proposal) return
+    if (runner.getContext().project !== project) return feedback.set('项目已改变，请为当前项目重新生成方案。', 'bad')
+    busy = true
+    onBusy(true)
+    sync()
+    feedback.set('正在处理…')
+    try { await action() }
+    catch (error) { feedback.set(error, 'bad') }
+    finally { busy = false; onBusy(false); sync() }
+  }
+
+  function applySpec() {
+    return perform(async () => {
+      await runner.pause()
+      await call('ai_apply', { request: { project, proposalId: proposal.proposalId } })
+      applied = true
+      await refresh()
+      feedback.set('用例修改已保存。可继续当前运行，或结束当前运行后重跑此用例。', 'ok')
+    })
+  }
+
+  function applyPageScript() {
+    return perform(async () => {
+      await runner.pause()
+      await call('ai_page_apply', { script: proposal.pageScript })
+      pageApplied = true
+      feedback.set('页面调整已执行；可在被测窗口检查效果。', 'ok')
+    })
+  }
+
+  function runCase() {
+    return perform(async () => {
+      if (runner.getContext().running) throw new Error('请先结束当前运行，再重跑此用例。')
+      await rerun(target)
+      feedback.set('重跑已结束，请在运行日志中查看结果。', 'ok')
+    })
+  }
+
+  function show(value, context) {
+    if (!value?.proposalId || typeof value.original !== 'string' || typeof value.updated !== 'string') {
+      throw new Error('AI 返回的修改方案不完整，请重试。')
+    }
+    proposal = value
+    project = context.project
+    target = context.target || null
+    applied = false
+    pageApplied = false
+    root.hidden = false
+    summary.textContent = value.summary || '请审阅以下修改'
+    validation.textContent = value.validation?.ok === true
+      ? `运行器解析检查通过${value.validation.tests?.length ? `，包含 ${value.validation.tests.length} 条用例` : ''}。`
+      : `运行器解析检查未通过，无法保存用例：${value.validation?.error || '未获得解析检查结果'}`
+    validation.className = `form-notice ${value.validation?.ok === true ? 'ok' : 'bad'}`
+    path.textContent = value.specPath || ''
+    before.textContent = value.original
+    after.textContent = value.updated
+    script.textContent = value.pageScript || ''
+    pageReview.hidden = !value.pageScript
+    applyPage.hidden = !value.pageScript
+    diff.replaceChildren()
+    const lines = diffLines(value.original, value.updated)
+    for (const line of lines) {
+      const prefix = line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' '
+      diff.append(el('span', `diff-line ${line.kind}`, `${prefix} ${line.text}\n`))
+    }
+    if (!lines.length) diff.textContent = '用例源码没有变化。'
+    feedback.set()
+    sync()
+  }
+
+  return { root, show, sync, clear: () => { proposal = null; root.hidden = true } }
+}

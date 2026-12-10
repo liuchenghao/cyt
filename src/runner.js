@@ -1,0 +1,484 @@
+import { call, desktop, subscribe } from './api.js'
+import { open } from '@tauri-apps/plugin-dialog'
+import { el } from './ui.js'
+import { createRunnerView, renderSummary } from './runner-view.js'
+
+export function createRunner({ side, root, onAdjust, onProject, onState }) {
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root)
+const nodes = new Map()
+const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0 }
+const groups = new Map()
+const pauseBtn = el('button', null, '暂停')
+pauseBtn.disabled = true
+bar.insertBefore(pauseBtn, stopBtn)
+pauseBtn.addEventListener('click', () => {
+  (state.paused ? resume() : pause()).catch((error) => setError(String(error)))
+})
+// 已实时计入通过/失败计数的用例 id，避免同一用例 running→passed 重复计。
+const countedIds = new Set()
+
+function setBanner(message, kind) {
+  banner.textContent = message || ''
+  banner.className = kind === 'ok' ? 'banner ok' : 'banner'
+}
+
+function setError(message) {
+  setBanner(message, 'bad')
+}
+
+function setStatus(text, kind) {
+  status.textContent = text
+  statusCard.className = kind ? `metric ${kind}` : 'metric'
+}
+
+function syncRun() {
+  onState({ ...state })
+  projectInput.readOnly = desktop || state.running
+  openBtn.disabled = state.running
+  exampleBtn.disabled = state.running
+  pauseBtn.disabled = !state.running
+  pauseBtn.textContent = state.paused ? '继续运行' : '暂停'
+  const boxes = [...specs.querySelectorAll('input')]
+  const selected = boxes.filter((input) => input.checked).length
+  specCount.textContent = boxes.length ? `${selected}/${boxes.length}` : '0'
+  allBtn.textContent = boxes.length && selected === boxes.length ? '取消' : '全选'
+  if (!state.running) runBtn.disabled = selected === 0 || browserSelect.options.length === 0
+  for (const button of log.querySelectorAll('.run')) button.disabled = state.running
+}
+
+function selectedSpecs() {
+  return [...specs.querySelectorAll('input:checked')].map((input) => input.value)
+}
+
+function specParts(spec) {
+  const parts = spec.split('/')
+  const file = parts.pop() || spec
+  return { file, dir: parts.join('/') }
+}
+
+function renderProject(info) {
+  state.project = info
+  projectInput.value = info.root
+  projectInput.title = info.root
+  if (!baseInput.value) baseInput.value = info.baseUrl || ''
+  specs.replaceChildren()
+  for (const spec of info.specs) {
+    const row = el('label', 'spec')
+    const input = el('input')
+    input.type = 'checkbox'
+    input.checked = true
+    input.value = spec
+    input.addEventListener('change', syncRun)
+    const { file, dir } = specParts(spec)
+    const name = el('span', 'spec-name')
+    name.append(el('b', null, file), el('span', null, dir))
+    row.append(input, name)
+    specs.append(row)
+  }
+  syncRun()
+  onProject(info)
+  setError(info.specs.length ? '' : '没有找到规格')
+}
+
+function resetLog() {
+  log.replaceChildren(empty)
+  nodes.clear()
+  groups.clear()
+  countedIds.clear()
+  passedCount.textContent = '0'
+  failedCount.textContent = '0'
+}
+
+function groupKey(event) {
+  return `${event.spec || ''}\n${event.test || ''}`
+}
+
+function ensureGroup(event) {
+  const key = groupKey(event)
+  let group = groups.get(key)
+  if (!group) {
+    group = el('div', 'group shut')
+    group.append(el('div', 'steps'))
+    groups.set(key, group)
+    log.append(group)
+  }
+  return group
+}
+
+function setGroupOpen(group, open) {
+  if (!group) return
+  group.classList.toggle('shut', !open)
+  const fold = group.querySelector('.case .fold')
+  if (!fold) return
+  fold.textContent = open ? '▾' : '▸'
+  fold.setAttribute('aria-expanded', open ? 'true' : 'false')
+}
+
+function toggleFold(node, fold) {
+  if (node.classList.contains('case')) {
+    const group = node.parentElement
+    const shut = group.classList.toggle('shut')
+    fold.textContent = shut ? '▸' : '▾'
+    fold.setAttribute('aria-expanded', shut ? 'false' : 'true')
+    return
+  }
+  const open = node.classList.toggle('open')
+  node.classList.toggle('clamp', !open)
+  fold.textContent = open ? '▾' : '▸'
+  fold.setAttribute('aria-expanded', open ? 'true' : 'false')
+}
+
+function rowText(event) {
+  if (event.phase === 'command') {
+    return `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
+  }
+  return `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
+}
+
+function paint(node, event, kind) {
+  for (const name of ['passed', 'failed', 'running', 'pinned', 'info']) node.classList.remove(name)
+  node.classList.add(event.status || 'info')
+  const quiet = kind === 'cmd' && (event.status === 'passed' || event.status === 'pinned')
+  node.children[2].textContent = quiet ? '' : statusText(event.status)
+  const text = rowText(event)
+  node.children[3].textContent = text
+  if (kind !== 'cmd') return
+  const long = text.length > 88
+  node.children[1].classList.toggle('idle', !long)
+  if (!long) {
+    node.classList.remove('clamp', 'open')
+    return
+  }
+  if (!node.classList.contains('open')) {
+    node.classList.add('clamp')
+    node.children[1].textContent = '▸'
+    node.children[1].setAttribute('aria-expanded', 'false')
+  }
+}
+
+function rowFor(event, kind) {
+  empty.remove()
+  let node = nodes.get(event.id)
+  if (!node) {
+    node = el('div', kind)
+    node.dataset.spec = event.spec || ''
+    node.dataset.test = event.test || ''
+    const fold = el('button', 'fold', '▸')
+    fold.type = 'button'
+    fold.setAttribute('aria-label', kind === 'case' ? '展开或收起用例' : '展开或收起命令')
+    fold.setAttribute('aria-expanded', 'false')
+    fold.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      toggleFold(node, fold)
+    })
+    node.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return
+      toggleFold(node, fold)
+    })
+    const line = el('span', 'line')
+    const play = el('button', 'run', '运行')
+    play.type = 'button'
+    play.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      runRow(node)
+    })
+    node.append(el('span', 'rail'), fold, el('span', 'tag'), line, play)
+    if (kind === 'case' && event.test) {
+      const adjust = el('button', 'ai-adjust', 'AI 调整')
+      adjust.type = 'button'
+      adjust.setAttribute('aria-label', `AI 调整用例 ${event.test}`)
+      adjust.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        onAdjust({ spec: event.spec, test: event.test })
+      })
+      node.append(adjust)
+    }
+    nodes.set(event.id, node)
+    const group = ensureGroup(event)
+    if (kind === 'case') {
+      const steps = group.querySelector('.steps')
+      group.insertBefore(node, steps)
+      if (!event.test) {
+        fold.classList.add('idle')
+        play.classList.add('idle')
+      }
+    } else {
+      const steps = group.querySelector('.steps')
+      steps.append(node)
+      node.dataset.index = String(steps.querySelectorAll('.cmd').length)
+    }
+  }
+  paint(node, event, kind)
+  if (kind === 'case') setGroupOpen(node.parentElement, event.status === 'running')
+  if (!state.pinning) log.scrollTop = log.scrollHeight
+}
+
+async function runRow(node) {
+  if (!state.project || state.running) return
+  const spec = node.dataset.spec
+  const test = node.dataset.test
+  if (!spec || !test) return
+  const command = node.classList.contains('cmd') ? Number(node.dataset.index || '0') : 0
+  for (const item of log.querySelectorAll('.picked, .later, .running')) {
+    item.classList.remove('picked', 'later', 'running')
+  }
+  node.classList.add('picked')
+  const group = node.closest('.group')
+  setGroupOpen(group, true)
+  state.running = true
+  state.paused = false
+  state.pinning = true
+  state.pinCursor = 0
+  runBtn.disabled = true
+  stopBtn.disabled = false
+  syncRun()
+  setBanner('正在运行这一条，前置步骤会一起执行', 'ok')
+  setStatus('运行中', 'running')
+  syncRun()
+  try {
+    const summary = await call('run_specs', {
+      request: {
+        project: state.project.root,
+        specs: [spec],
+        browser: browserSelect.value,
+        headless: modeSelect.value === 'headless',
+        baseUrl: baseInput.value.trim() || null,
+        untilSpec: spec,
+        untilTest: test,
+        untilCommand: command,
+        keepOpen: modeSelect.value !== 'headless',
+      },
+    })
+    if (group && node.classList.contains('cmd') && !summary.cancelled && !summary.failed) {
+      let after = false
+      for (const row of group.querySelectorAll('.cmd')) {
+        if (after) row.classList.add('later')
+        if (row === node) after = true
+      }
+    }
+    if (summary.cancelled) {
+      setBanner('已停止', 'bad')
+      setStatus('已停止', '')
+    } else if (summary.failed) {
+      setBanner('没能跑到这一条', 'bad')
+      setStatus('有失败', 'bad')
+    } else {
+      setBanner('已停在这一条', 'ok')
+      setStatus('已停下', 'running')
+    }
+  } catch (error) {
+    setError(String(error))
+    setStatus('已中断', 'bad')
+  } finally {
+    state.running = false
+    state.paused = false
+    state.pinning = false
+    stopBtn.disabled = true
+    syncRun()
+  }
+}
+
+function applyPin(event) {
+  if (event.phase === 'test') {
+    const group = groups.get(groupKey(event))
+    const row = group?.querySelector('.case')
+    if (!row) return
+    paint(row, event, 'case')
+    setGroupOpen(group, true)
+    return
+  }
+  if (event.phase !== 'command') return
+  const group = groups.get(groupKey(event))
+  const rows = group ? [...group.querySelectorAll('.cmd')] : []
+  if (event.status === 'running') {
+    const row = rows[state.pinCursor]
+    state.pinCursor += 1
+    if (row) paint(row, event, 'cmd')
+    return
+  }
+  const row = rows[Math.max(state.pinCursor - 1, 0)]
+  if (row) paint(row, event, 'cmd')
+}
+
+function statusText(status) {
+  if (status === 'passed') return '通过'
+  if (status === 'failed') return '失败'
+  if (status === 'running') return '运行'
+  if (status === 'pinned') return '停下'
+  return '信息'
+}
+
+async function loadInfo() {
+  const info = await call('app_info')
+  browserSelect.replaceChildren()
+  for (const browser of info.browsers) {
+    const option = el('option', null, browser.label || browser.name)
+    option.value = browser.path
+    browserSelect.append(option)
+  }
+  if (!info.browsers.length) setError('没有找到 Chrome 或 Firefox')
+  syncRun()
+}
+
+allBtn.addEventListener('click', () => {
+  const boxes = [...specs.querySelectorAll('input')]
+  const check = boxes.some((input) => !input.checked)
+  for (const input of boxes) input.checked = check
+  syncRun()
+})
+
+async function choose(path) {
+  const info = await call('open_project', { path })
+  renderProject(info)
+}
+
+openBtn.addEventListener('click', async () => {
+  setError('')
+  let path = projectInput.value.trim()
+  if (desktop) {
+    const picked = await open({ directory: true })
+    if (!picked) return
+    path = picked
+  }
+  if (!path) {
+    setError('先填写项目目录，或点示例')
+    return
+  }
+  await choose(path).catch((error) => setError(String(error)))
+})
+
+exampleBtn.addEventListener('click', async () => {
+  setError('')
+  try {
+    const path = await call('example_path')
+    await choose(path)
+  } catch (error) {
+    setError(String(error))
+  }
+})
+
+verifyBtn.addEventListener('click', async () => {
+  const path = browserSelect.value
+  if (!path) return
+  setError('')
+  try {
+    const version = await call('verify_browser', { path })
+    setBanner(version, 'ok')
+  } catch (error) {
+    setError(String(error))
+  }
+})
+
+runBtn.addEventListener('click', async () => {
+  if (!state.project || state.running) return
+  state.running = true
+  state.paused = false
+  runBtn.disabled = true
+  stopBtn.disabled = false
+  resetLog()
+  setError('')
+  setStatus('运行中', 'running')
+  syncRun()
+  try {
+    const summary = await call('run_specs', {
+      request: {
+        project: state.project.root,
+        specs: selectedSpecs(),
+        browser: browserSelect.value,
+        headless: modeSelect.value === 'headless',
+        baseUrl: baseInput.value.trim() || null,
+        keepOpen: modeSelect.value !== 'headless',
+      },
+    })
+    passedCount.textContent = String(summary.passed)
+    failedCount.textContent = String(summary.failed)
+    renderSummary(log, summary, rowFor)
+    setStatus(summary.failed ? '有失败' : '已通过', summary.failed ? 'bad' : 'good')
+  } catch (error) {
+    setError(String(error))
+    setStatus('已中断', 'bad')
+  } finally {
+    state.running = false
+    state.paused = false
+    stopBtn.disabled = true
+    syncRun()
+  }
+})
+
+stopBtn.addEventListener('click', () => {
+  call('stop_run').catch((error) => setError(String(error)))
+})
+
+function applyEvent(event) {
+  if (!event) return
+  if (event.phase === 'base' && event.detail) baseInput.value = event.detail
+  if (state.pinning) {
+    applyPin(event)
+    return
+  }
+  if (event.phase === 'test') {
+    rowFor(event, 'case')
+    countTest(event)
+  }
+  if (event.phase === 'command') rowFor(event, 'cmd')
+}
+
+// Terminal events count once; the completed summary stays authoritative.
+function countTest(event) {
+  const status = event.status
+  if (status !== 'passed' && status !== 'failed') return
+  if (countedIds.has(event.id)) return
+  countedIds.add(event.id)
+  if (status === 'passed') {
+    passedCount.textContent = String(Number(passedCount.textContent) + 1)
+  } else {
+    failedCount.textContent = String(Number(failedCount.textContent) + 1)
+  }
+}
+
+
+subscribe('run://event', applyEvent, setError)
+
+loadInfo().catch((error) => setError(String(error)))
+
+async function pause() {
+  if (!state.running || state.paused) return
+  await call('pause_run')
+  if (state.running) {
+    state.paused = true
+    setStatus('已暂停', 'running')
+    setBanner('运行已暂停，可调整用例；点击继续运行恢复。', 'ok')
+    syncRun()
+  }
+}
+
+async function resume() {
+  if (!state.running || !state.paused) return
+  await call('resume_run')
+  state.paused = false
+  setStatus('运行中', 'running')
+  setBanner('已继续运行', 'ok')
+  syncRun()
+}
+
+function rerun({ spec, test }) {
+  if (state.running) throw new Error('请先结束当前运行，再重跑此用例。')
+  const row = [...log.querySelectorAll('.case')].find((node) => node.dataset.spec === spec && node.dataset.test === test)
+  if (!row) throw new Error('该用例尚无运行记录，请先运行对应规格。')
+  return runRow(row)
+}
+
+return {
+  getContext: () => ({ ...state, project: state.project?.root || '', browser: browserSelect.value }),
+  pause, resume, rerun,
+  refreshProject: async () => {
+    if (!state.project) return
+    const selected = new Set(selectedSpecs())
+    const previous = new Set(state.project.specs)
+    await choose(state.project.root)
+    for (const input of specs.querySelectorAll('input')) input.checked = !previous.has(input.value) || selected.has(input.value)
+    syncRun()
+  },
+}
+
+}

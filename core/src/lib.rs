@@ -12,6 +12,15 @@ pub use runner::{
     probe_browser, run_project, LiveSession, RunEvent, RunOptions, RunSummary, TestResult, Until,
 };
 
+/// Validate an AI proposal against the same static command parser used for execution.
+pub fn validate_spec(source: &str) -> Result<Vec<String>, String> {
+    let tests = spec::parse_spec(source)?;
+    if tests.is_empty() {
+        return Err("规格没有可运行的用例".into());
+    }
+    Ok(tests.iter().map(|test| test.title()).collect())
+}
+
 use std::net::TcpListener;
 
 pub(crate) fn free_port() -> Result<u16, String> {
