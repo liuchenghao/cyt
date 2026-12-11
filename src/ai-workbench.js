@@ -64,6 +64,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
   let cancelled = false
   let skillsProject = null
   let skillEntries = []
+  let skillChosen = false
 
   function sync() {
     const context = runner.getContext()
@@ -92,7 +93,10 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
         const path = typeof entry === 'string' ? entry : entry.path || entry.filePath
         if (path) skill.append(option(path, typeof entry === 'string' ? entry : entry.name || path))
       }
-      if ([...skill.options].some((entry) => entry.value === previous)) skill.value = previous
+      const previousExists = [...skill.options].some((entry) => entry.value === previous)
+      const defaultSkill = skillEntries.find((entry) => entry.name === 'code-test-design')
+      if (previous && previousExists || skillChosen && previousExists) skill.value = previous
+      else if (defaultSkill) skill.value = defaultSkill.path || defaultSkill.filePath
       skillsProject = project
       skillDescription.textContent = skillEntries.length
         ? `发现 ${skillEntries.length} 个 Skill。`
@@ -102,6 +106,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
   }
 
   skill.addEventListener('change', () => {
+    skillChosen = true
     const entry = skillEntries.find((item) => typeof item !== 'string' && (item.path || item.filePath) === skill.value)
     skillDescription.textContent = entry?.description || ''
   })
@@ -131,9 +136,21 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
 
   subscribe('ai-event', (event) => {
     if (!activeId || event.id !== activeId || cancelled) return
-    if (event.text) {
+    let text = event.text || ''
+    if (event.type === 'model') {
+      text = `实际模型：${event.provider} / ${event.model}\n`
+      feedback.set(`正在使用 ${event.model} 生成方案…`)
+    } else if (event.type === 'tool_execution_start') {
+      text = `${event.toolName === 'project_read' ? '读取文件' : '查看目录'}：${event.path || '项目'}\n`
+      feedback.set('AI 正在读取项目源码…')
+    } else if (event.type === 'tool_execution_end' && event.isError) {
+      text = `读取未完成：${event.toolName}；AI 将依据已有信息继续。\n`
+    } else if (event.type === 'finalizing' || event.type === 'repairing') {
+      feedback.set(text)
+    }
+    if (text) {
       const prefix = ['text', 'text_delta', 'delta'].includes(event.type) ? '' : `\n[${event.type}] `
-      stream.textContent = (stream.textContent + prefix + event.text).slice(-200000)
+      stream.textContent = (stream.textContent + prefix + text).slice(-200000)
       stream.scrollTop = stream.scrollHeight
     }
   }, (error) => feedback.set(error, 'bad'))

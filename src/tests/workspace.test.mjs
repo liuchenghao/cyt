@@ -22,14 +22,15 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
 
     await js(`__click('Skill 生成')`)
     await waitFor('document.querySelector(".workspace-view:not([hidden]) .ai-form select").options.length === 2')
+    assert.equal(await js('document.querySelector(".workspace-view:not([hidden]) .ai-form select").value'), '/skills/SKILL.md', 'code-test-design is selected by default')
     await js(`{
       const root = document.querySelector('.workspace-view:not([hidden])');
-      root.querySelector('select').value = '/skills/SKILL.md';
       root.querySelector('textarea').value = '根据 Skill 覆盖首页';
       __submit(root);
     }`)
     await waitFor('!document.querySelector(".workspace-view:not([hidden]) .proposal").hidden')
-    assert.equal(await js('document.querySelector(".workspace-view:not([hidden]) .stream-output").textContent'), '正在分析 Skill…')
+    const output = await js('document.querySelector(".workspace-view:not([hidden]) .stream-output").textContent')
+    for (const text of ['custom / configured-model', '读取文件：src/views/survey.vue', '正在整理最终提案', '正在分析 Skill…']) assert.ok(output.includes(text), output)
     assert.equal(await js('__calls.find(call => call.command === "ai_generate").args.request.skillPath'), '/skills/SKILL.md')
     assert.ok((await js('document.querySelector(".proposal-diff").textContent')).includes('+ it("case", () => cy.get(".new"))'))
     await js(`__click('应用用例修改')`)

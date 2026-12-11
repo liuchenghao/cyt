@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test ai/service.test.mjs src/tests/*.test.mjs",
+    "test": "node --test ai/*.test.mjs src/tests/*.test.mjs",
     "test:desktop": "node src/tests/desktop-smoke.mjs",
     "tauri": "tauri"
   },

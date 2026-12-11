@@ -7,6 +7,7 @@ const systemPrompt = `你是 Cypress Tauri 用例助手。仅提出可审阅修�
 不得通过删除断言、跳过测试或篡改预期掩盖失败；遇到真实应用缺陷在 summary 中说明。
 运行器使用静态 Cypress 子集，优先使用已有规格中的命令写法，避免任意 JavaScript 回调。
 返回唯一 JSON 对象，不要 Markdown：{summary,specPath,original,updated,pageScript}。
+本服务中的提案是供用户审阅的草案，不是直接写入文件的产物；把 Skill 的流程、风险和审核规则用于设计，但不要因为 Skill 要求停在审核而返回空的 updated。生成任务必须返回至少一份最小、完整、可审阅的 Cypress 规格；证据不足或功能有歧义时，在 summary 中标明限制和待确认点，并用已确认证据生成保守用例。
 original 必须逐字等于输入规格快照，updated 是修改后的完整文件，specPath 必须等于选定路径。
 页面变化仅在用户明确要求时通过 pageScript 提出；否则 pageScript 为空字符串。
 pageScript 是待用户审阅后在当前被测页面执行的同步 JavaScript，不得发起网络、读写本地文件或凭据。

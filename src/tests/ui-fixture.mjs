@@ -30,10 +30,13 @@ export const fixture = `
     else if (command === 'open_project') data = { root: args.path, baseUrl: 'http://localhost:8888', specs: ['cypress/e2e/home.cy.js'] };
     else if (command === 'ai_settings_get') data = window.__settings;
     else if (command === 'ai_settings_save') data = {...window.__settings, ...args.settings, hasApiKey: true};
-    else if (command === 'ai_skills') data = [{name: '测试 Skill', path: '/skills/SKILL.md', description: '生成测试'}];
+    else if (command === 'ai_skills') data = [{name: 'code-test-design', path: '/skills/SKILL.md', description: '生成测试'}];
     else if (command === 'run_specs') data = await new Promise(resolve => {window.__finishRun = resolve});
     else if (command === 'pause_run') data = await new Promise(resolve => {window.__finishPause = () => resolve({paused: true})});
     else if (command === 'ai_generate' || command === 'ai_adjust') {
+      window.__emit({ event: 'ai-event', payload: {id: args.request.id, type: 'model', provider: 'custom', model: 'configured-model'} });
+      window.__emit({ event: 'ai-event', payload: {id: args.request.id, type: 'tool_execution_start', toolName: 'project_read', path: 'src/views/survey.vue'} });
+      window.__emit({ event: 'ai-event', payload: {id: args.request.id, type: 'finalizing', text: '正在整理最终提案…'} });
       window.__emit({ event: 'ai-event', payload: {id: args.request.id, type: 'text_delta', text: '正在分析 Skill…'} });
       if (window.__holdAi) data = await new Promise(resolve => {window.__finishAi = resolve});
       else data = window.__proposal;

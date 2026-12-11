@@ -28,10 +28,15 @@ Streaming notifications are:
 
 Events use `args.id` when supplied, otherwise the transport ID. Event `type` is one of
 `started`, `text_delta`, `tool_execution_start`, `tool_execution_end`, `completed`,
-`cancelled`, `error`. Started includes `spec` and `test`, tool events include `toolName`
-and `isError`, completed includes `proposalId`, and error/cancelled include `text`.
-`completed` means the proposal is ready, not that a file or page changed.
-
+`cancelled`, `error`, `model`, `finalizing`, and `repairing`. Started includes `spec` and `test`; model
+includes `provider` and `model`; finalizing announces that source reading has stopped and
+the final proposal is being prepared; repairing announces that an incomplete model response
+is being retried; tool events include `toolName`, `path`, and `isError`, completed includes
+`proposalId`, and error/cancelled include `text`.
+If the model's first final response is malformed or has an empty `updated`, the service makes
+one repair request in the same session without tools. It still stores nothing unless the
+repaired proposal passes the normal validation and snapshot checks. `completed` means the
+proposal is ready, not that a file or page changed.
 All commands also accept the same name without `ai_`.
 
 | Command | Args | Result |
@@ -81,10 +86,15 @@ are used, with saved provider/model overrides or Pi's default selection. No logi
 or credential copying is performed by this service.
 
 Skills are discovered recursively in project `.agents/skills`, `.pi/skills`, `skills`,
-root `SKILL.md`, and configured `skillPaths` (directory or `SKILL.md`). Skill instructions
+root `SKILL.md`, configured `skillPaths` (directory or `SKILL.md`), and the runner's bundled
+`.agents/skills`. The bundled `code-test-design` is selected by default for generation
+and adjustment; users can select another Skill or explicitly omit one for adjustment.
+Skill instructions
 are included explicitly; arbitrary project extensions, packages and shell tools are not
 loaded. Agents can only use `project_read` and `project_list`, confined to the project
-and selected Skill directory. `pi-agent-core` enforces the tool allowlist and call limit.
+and selected Skill directory. `pi-agent-core` enforces the tool allowlist and call limit. If the read-call limit ends
+a turn on tool calls, the controller disables further tools and requests a final proposal
+from the same selected model, while instructing it not to invent missing evidence.
 
 There can be at most four active jobs, each with an independent in-memory SDK session.
 A job times out after 180 seconds; cancellation works during SDK startup and streaming.
@@ -93,7 +103,7 @@ proposals. Diagnostics use stderr, while stdout is exclusively the protocol. No 
 or generated files are needed to run the tests:
 
 ```sh
-node --test ai/service.test.mjs
+node --test ai/*.test.mjs src/tests/*.test.mjs
 ```
 
 The tests include a real three-package SDK session against a local fake SSE endpoint,

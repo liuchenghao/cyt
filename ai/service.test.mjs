@@ -74,8 +74,8 @@ test('skills discover project and configured SKILL.md, deduplicate and skip syml
   fs.writeFileSync(configured, '---\nname: configured\ndescription: 测试\n---\n规则')
   fs.symlinkSync(path.dirname(configured), path.join(path.dirname(configured), 'loop'))
   const skills = discoverSkills(f.project, [configured, path.dirname(configured), f.skillPath])
-  assert.equal(skills.length, 2)
-  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured']))
+  assert.equal(skills.length, 3)
+  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design']))
 })
 
 test('review-only generation streams client id, preserves snapshot and applies exact stored proposal with backup', async t => {
@@ -158,6 +158,28 @@ test('concurrent jobs are independent, cancel uses client id, duplicate jobs fai
   await rejectedTwo
   assert.ok(sessions.every(session => session.disposed))
   assert.equal(controller.active.size, 0)
+})
+
+test('cancel while finalizing aborts the second prompt and creates no proposal', async t => {
+  const f = fixture(t)
+  const session = fakeSession('')
+  let prompts = 0
+  let rejectFinal
+  session.setActiveToolsByName = names => assert.deepEqual(names, [])
+  session.prompt = async () => {
+    if (++prompts === 1) session.messages.push({ role: 'assistant', stopReason: 'toolUse' })
+    else await new Promise((_resolve, reject) => { rejectFinal = reject })
+  }
+  session.abort = async () => { session.aborted = true; rejectFinal?.(new Error('cancelled')) }
+  const controller = new AiController({ home: f.home, createSession: async () => session })
+  const running = controller.dispatch('ai_adjust', { id: 'finalize', project: f.project, spec: f.spec, instruction: '调整' })
+  const rejected = assert.rejects(running, /取消/)
+  await tick()
+  assert.equal(prompts, 2)
+  controller.cancel('finalize')
+  await rejected
+  assert.ok(session.disposed && session.aborted)
+  assert.equal(controller.proposals.proposals.size, 0)
 })
 
 test('cancel during session startup disposes late factory result and creates no proposal', async t => {

@@ -57,7 +57,8 @@ export class AiController {
     const snapshot = readSpec(project, args.spec || 'cypress/e2e/ai-generated.cy.js', command === 'ai_adjust')
     const settings = this.settings.read()
     const skills = discoverSkills(project, settings.skillPaths)
-    const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath) : null
+    const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
+      : args.skillPath === null ? null : skills.find(item => item.name === 'code-test-design')
     if (args.skillPath && !skill) throw new Error('所选 Skill 不在已发现的项目或配置目录内')
     if (command === 'ai_generate' && !skill) throw new Error('生成用例前请选择 Skill')
     const job = { id, controller: new AbortController(), session: null }
@@ -74,20 +75,41 @@ export class AiController {
       void creating.then(session => { if (signal.aborted) session.dispose() }, () => {})
       job.session = await abortable(creating, signal)
       signal.throwIfAborted()
+      if (job.session.model) event({ type: 'model', provider: job.session.model.provider, model: job.session.model.id })
       unsubscribe = job.session.subscribe(value => {
         if (signal.aborted) return
         if (value.type === 'message_update' && value.assistantMessageEvent?.type === 'text_delta') {
           event({ type: 'text_delta', text: value.assistantMessageEvent.delta })
         } else if (value.type === 'tool_execution_start' || value.type === 'tool_execution_end') {
-          event({ type: value.type, toolName: value.toolName, isError: value.isError || false })
+          event({ type: value.type, toolName: value.toolName, path: value.args?.path, isError: value.isError || false })
         }
       })
       await abortable(job.session.prompt(proposalPrompt(command, args, snapshot, skill)), signal)
       signal.throwIfAborted()
-      const final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
+      let final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
+      // A tool-only turn can end when every pending tool call hits the read guard.
+      if (final?.stopReason === 'toolUse') {
+        event({ type: 'finalizing', text: '已结束源码读取，正在整理最终提案…' })
+        job.session.setActiveToolsByName([])
+        await abortable(job.session.prompt('读取阶段已结束，禁止继续调用工具。请只依据已经读取的证据，返回约定的完整 JSON 提案 {summary,specPath,original,updated,pageScript}。提案是供用户审阅的草案，不是直接写文件；即使证据不足或存在歧义，也必须返回一份最小、完整、可审阅的 Cypress 规格，把未确认点写进 summary。生成任务的 updated 绝不能为空；不得编造未读取的应用行为，不得删除断言来掩盖不确定性。'), signal)
+        signal.throwIfAborted()
+        final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
+      }
       if (final?.stopReason === 'error' || final?.stopReason === 'aborted') throw new Error(final.errorMessage || 'AI 请求失败')
       if (final?.stopReason === 'length') throw new Error('AI 输出达到长度限制，请缩小调整范围')
-      const result = this.proposals.add(project, snapshot, job.session.getLastAssistantText())
+      let result
+      try {
+        result = this.proposals.add(project, snapshot, job.session.getLastAssistantText())
+      } catch (error) {
+        if (!/提案摘要和规格内容不能为空|提案不是有效 JSON|提案缺少字符串字段/.test(error.message)) throw error
+        event({ type: 'repairing', text: '模型首次提案不完整，正在请求可审阅版本…' })
+        job.session.setActiveToolsByName?.([])
+        await abortable(job.session.prompt('上一次返回不是可应用的完整提案。不要解释或拒绝生成，请只返回唯一 JSON 对象 {summary,specPath,original,updated,pageScript}；updated 必须是非空的完整 Cypress 规格，original 必须逐字等于输入快照。证据不足时生成最小保守用例，并在 summary 中记录限制。不要调用工具。'), signal)
+        signal.throwIfAborted()
+        final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
+        if (final?.stopReason === 'error' || final?.stopReason === 'aborted') throw new Error(final.errorMessage || 'AI 请求失败')
+        result = this.proposals.add(project, snapshot, job.session.getLastAssistantText())
+      }
       event({ type: 'completed', proposalId: result.proposalId })
       return result
     } catch (error) {

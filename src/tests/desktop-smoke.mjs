@@ -64,7 +64,7 @@ try {
   assert.equal(settings.model, 'mock-model')
   assert.equal('apiKey' in settings, false)
   const skills = await call('ai_skills', { project })
-  assert.equal(skills.length, 1)
+  assert.equal(skills.length, 2)
   const running = call('run_specs', { request: { project, specs: [spec], browser: 'webview://tauri', headless: false, baseUrl: endpoint, keepOpen: true } })
   // Attach rejection immediately while waiting for the pause boundary.
   let runError
@@ -78,6 +78,7 @@ try {
   const result = await call('ai_adjust', { request })
   assert.equal(result.validation.ok, true, JSON.stringify(result.validation))
   assert.equal(result.updated, updated)
+  assert.equal(modelRequests[0].model, 'mock-model', 'desktop settings select the model used by the real Pi request')
   assert.match(JSON.stringify(modelRequests[0].messages), /保留用户指定页面说明/)
   assert.match(JSON.stringify(modelRequests[0].messages), /currentPage/)
   const applied = await call('ai_apply', { request: { project, proposalId: result.proposalId } })

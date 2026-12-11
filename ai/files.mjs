@@ -1,5 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const bundledSkills = fileURLToPath(new URL('../.agents/skills', import.meta.url))
 
 export function projectRoot(project) {
   if (typeof project !== 'string' || !project.trim()) throw new Error('请先选择项目')
@@ -56,7 +59,7 @@ export function discoverSkills(project, configured = []) {
   const root = projectRoot(project)
   const candidates = [
     path.join(root, '.agents', 'skills'), path.join(root, '.pi', 'skills'),
-    path.join(root, 'skills'), path.join(root, 'SKILL.md'), ...configured,
+    path.join(root, 'skills'), path.join(root, 'SKILL.md'), ...configured, bundledSkills,
   ]
   const skills = new Map()
   const seen = new Set()
