@@ -13,6 +13,8 @@ export const fixture = `
   window.__emit = (event) => streams.forEach(source => source.onmessage?.({data: JSON.stringify(event)}));
   window.__runEvent = (status) => window.__emit({ id: 'case-1', phase: 'test', status,
     spec: 'cypress/e2e/home.cy.js', test: '首页 / case', command: '', detail: '' });
+  window.__commandEvent = (status, id = 'step-1', command = 'get ".old"') => window.__emit({ id, phase: 'command', status,
+    spec: 'cypress/e2e/home.cy.js', test: '首页 / case', command, detail: '' });
   window.__click = (text, scope = document) => {
     const node = [...scope.querySelectorAll('button')].find(node => node.textContent === text && !node.closest('[hidden]'));
     if (!node) throw new Error('Missing button: ' + text);

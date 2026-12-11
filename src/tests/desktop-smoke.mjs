@@ -106,7 +106,8 @@ try {
   if (runError) throw runError
   const context = JSON.parse(await call('ai_page_context'))
   assert.equal(context.url.startsWith(endpoint), true)
-  const request = { id: 'desktop-smoke', project, spec, test: 'smoke / title', instruction: '缩短等待，并在当前页面设置标记', pageContext: '保留用户指定页面说明' }
+  const request = { id: 'desktop-smoke', project, spec, test: 'smoke / title', instruction: '', skillPath: null,
+    pageContext: { url: endpoint, description: '保留用户指定页面说明，并缩短等待' } }
   const result = await call('ai_adjust', { request })
   assert.equal(result.validation.ok, true, JSON.stringify(result.validation))
   assert.equal(result.updated, updated)
@@ -114,9 +115,17 @@ try {
   assert.equal(adjustRequest.model, 'mock-model', 'desktop settings select the model used by the real Pi request')
   assert.match(JSON.stringify(adjustRequest.messages), /保留用户指定页面说明/)
   assert.match(JSON.stringify(adjustRequest.messages), /currentPage/)
-  const applied = await call('ai_apply', { request: { project, proposalId: result.proposalId } })
-  assert.equal(await readFile(applied.backupPath, 'utf8'), original)
-  assert.equal(await readFile(path.join(project, spec), 'utf8'), updated)
+  await assert.rejects(call('ai_apply', { request: { project, proposalId: result.proposalId } }), /语法检查|不会写入源文件/)
+  assert.equal(await readFile(path.join(project, spec), 'utf8'), original)
+  const incremental = updated.replace('50', '20')
+  proposal.original = updated
+  proposal.updated = incremental
+  const second = await call('ai_adjust', { request: { ...request, id: 'desktop-adjust-again', sourceOverride: updated,
+    pageContext: { description: '再次缩短等待，保留其余用例' } } })
+  assert.equal(second.validation.ok, true)
+  assert.equal(second.original, updated)
+  assert.equal(second.updated, incremental)
+  assert.equal(await readFile(path.join(project, spec), 'utf8'), original)
   await call('ai_page_apply', { script: result.pageScript })
   const changed = JSON.parse(await call('ai_page_context'))
   assert.match(changed.html, /data-ai-adjusted="yes"/)
@@ -124,13 +133,29 @@ try {
   const summary = await running
   assert.equal(summary.failed, 0, JSON.stringify(summary))
   assert.equal(summary.passed, 1, JSON.stringify(summary))
-  const rerun = await call('run_specs', { request: { project, specs: [spec], browser: 'webview://tauri', headless: false, baseUrl: endpoint, keepOpen: true, untilSpec: spec, untilTest: 'smoke / title', untilCommand: 0 } })
+  const rerunRequest = { project, specs: [spec], browser: 'webview://tauri', headless: false, baseUrl: endpoint,
+    keepOpen: true, untilSpec: spec, untilTest: 'smoke / title', untilCommand: 0 }
+  const rerun = await call('run_specs', { request: { ...rerunRequest, overrides: { [spec]: incremental } } })
   assert.equal(rerun.failed, 0, JSON.stringify(rerun))
   assert.equal(rerun.tests[0].status, 'pinned')
-  proposal.original = updated
-  const generated = await call('ai_generate', { request: { ...request, id: 'desktop-generate', skillPath: skills[0].path } })
+  assert.equal(await readFile(path.join(project, spec), 'utf8'), original)
+  // A failing in-memory version proves that the desktop run request reaches the executor.
+  const failing = incremental.replace("'Kitchen'", "'Overlay missing'")
+  const failure = await call('run_specs', { request: { ...rerunRequest, overrides: { [spec]: failing } } })
+  assert.equal(failure.failed, 1, JSON.stringify(failure))
+  assert.equal(failure.tests[0].status, 'failed')
+  const restored = await call('run_specs', { request: { ...rerunRequest, overrides: {} } })
+  assert.equal(restored.failed, 0, JSON.stringify(restored))
+  assert.equal(restored.tests[0].status, 'pinned')
+  assert.equal(await readFile(path.join(project, spec), 'utf8'), original)
+  proposal.original = original
+  proposal.updated = updated
+  const generated = await call('ai_generate', { request: { ...request, instruction: '生成可审阅的标题用例', id: 'desktop-generate', skillPath: skills[0].path } })
   assert.equal(generated.validation.ok, true)
-  console.log('PASS: desktop → Rust → Node → actual Pi SDK → mock SSE → parser → backup/apply; WebView pause/context/page apply/resume: 1 passed, 0 failed')
+  const applied = await call('ai_apply', { request: { project, proposalId: generated.proposalId } })
+  assert.equal(await readFile(applied.backupPath, 'utf8'), original)
+  assert.equal(await readFile(path.join(project, spec), 'utf8'), updated)
+  console.log('PASS: desktop → Rust → Node → actual Pi SDK → mock SSE → structured adjustment with no Skill → incremental memory runs → expected failure → restore; source unchanged; generation backup/apply preserved; WebView pause/context/page apply/resume passed')
 } catch (error) {
   console.error(output)
   throw error

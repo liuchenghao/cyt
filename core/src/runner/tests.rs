@@ -22,6 +22,24 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
 }
 
 #[test]
+fn pinned_run_does_not_hide_failure_in_last_step() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut session = super::ChromeSession::from_script(
+        Box::new(|_| panic!("本测试只执行 viewport")),
+        Arc::clone(&stop), Arc::new(Mutex::new(None)),
+    );
+    let source = "it('bad viewport', () => { cy.viewport(0, 800) })";
+    let test = super::parse_spec(source).unwrap().remove(0);
+    for command in [0, 1] {
+        let limit = super::Until { spec: "spec.cy.js".into(), test: test.title(), command };
+        let result = super::run_case(&mut session, "spec.cy.js", &test, "http://localhost", &stop,
+            Some(&limit), &|_| {}, &mut 1).ok().unwrap();
+        assert_eq!(result.status, "failed", "步骤失败不能标成已停下");
+        assert!(result.error.unwrap().contains("viewport"));
+    }
+}
+
+#[test]
 fn request_exchange_checks_url_and_body_keys() {
     assert!(super::judge_exchange("include", "phoneNumber=abc", "http://127.0.0.1/xhhp-api/phoneCode?phoneNumber=abc", "").is_ok());
     assert!(super::judge_exchange("have.property", "key", "", r#"{"key":"a","reqBody":"b"}"#).is_ok());
@@ -40,6 +58,39 @@ fn invoke_text_number_is_compared_once() {
 }
 
 #[test]
+fn run_project_executes_memory_override_without_changing_source() {
+    let browser = browsers()
+        .into_iter()
+        .find(|item| item.name == "chrome")
+        .expect("本机需要 Chrome");
+    let project = example_project().unwrap();
+    let spec = "cypress/e2e/home.cy.js";
+    let path = project.join(spec);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let overlay = original.replace("Kitchen", "Overlay title");
+    let summary = run_project(
+        RunOptions {
+            project: project.clone(),
+            specs: vec![spec.into()],
+            overrides: [(spec.to_string(), overlay)].into_iter().collect(),
+            browser: PathBuf::from(browser.path),
+            headless: true,
+            viewport: None,
+            base_url: Some(format!("http://127.0.0.1:{}", free_port().unwrap())),
+            stop: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(Mutex::new(None)),
+            page: None,
+            until: None,
+            hold: None,
+        },
+        &|_| {},
+    ).unwrap();
+    assert_eq!(summary.failed, 1, "覆盖版断言应失败：{summary:?}");
+    assert_eq!(summary.passed, 1, "同规格其他用例仍应正常执行：{summary:?}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original, "执行覆盖不能修改源文件");
+}
+
+#[test]
 fn kitchen_reports_two_passes_and_one_failure() {
     let browser = browsers()
         .into_iter()
@@ -50,6 +101,7 @@ fn kitchen_reports_two_passes_and_one_failure() {
         RunOptions {
             project: example_project().unwrap(),
             specs: Vec::new(),
+            overrides: Default::default(),
             browser: PathBuf::from(browser.path),
             headless: true,
             viewport: None,
@@ -79,6 +131,7 @@ fn firefox_runs_kitchen_when_installed() {
         RunOptions {
             project: example_project().unwrap(),
             specs: Vec::new(),
+            overrides: Default::default(),
             browser: path,
             headless: true,
             viewport: None,
@@ -111,6 +164,7 @@ fn login_r11_against_local_app() {
         RunOptions {
             project: PathBuf::from("/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front"),
             specs: vec!["cypress/e2e/login-explore-r11.cy.js".into()],
+            overrides: Default::default(),
             browser: PathBuf::from(browser.path),
             headless: true,
             viewport: None,
@@ -142,6 +196,7 @@ fn login_r16_against_local_app() {
         RunOptions {
             project: PathBuf::from("/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front"),
             specs: vec!["cypress/e2e/login-explore-r16.cy.js".into()],
+            overrides: Default::default(),
             browser: PathBuf::from(browser.path),
             headless: true,
             viewport: None,
@@ -175,6 +230,7 @@ fn stops_at_the_chosen_command_and_keeps_the_browser() {
         RunOptions {
             project: example_project().unwrap(),
             specs: vec!["cypress/e2e/home.cy.js".into()],
+            overrides: Default::default(),
             browser: PathBuf::from(browser.path),
             headless: true,
             viewport: None,

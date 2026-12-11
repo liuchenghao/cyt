@@ -125,8 +125,10 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         let validation = cypress_core::validate_spec(source);
         match validation {
             Ok(tests) => {
-                if let Some(id) = result["proposalId"].as_str() {
-                    state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.to_owned());
+                if command == "ai_generate" {
+                    if let Some(id) = result["proposalId"].as_str() {
+                        state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.to_owned());
+                    }
                 }
                 result["validation"] = json!({"ok":true,"tests":tests});
             }

@@ -4,7 +4,9 @@ Run with Node 22+: `node ai/service.mjs`. Dependencies are the application's ins
 `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, and
 `@earendil-works/pi-coding-agent` (checked against 1.9.0).
 
-The service owns AI proposals and specification writes. The Rust runner owns execution,
+The service owns AI drafts and reviewed writes for single-spec generation. Case adjustments
+are memory overlays owned by the frontend and passed to the Rust runner; they never write a spec.
+The Rust runner owns execution,
 pause/resume, page snapshots, Cypress parser validation, and any approved page script execution.
 No AI tool writes files or executes shell/browser scripts.
 
@@ -45,15 +47,26 @@ All commands also accept the same name without `ai_`.
 | `ai_settings_save` | `{settings: {...}}` or a settings object directly | Public settings + `hasApiKey` |
 | `ai_skills` | `{project}` | Array of `{name,description,path,filePath}` |
 | `ai_generate` | `{project,instruction,skillPath,spec?,test?,pageContext?,id?}` | Proposal |
-| `ai_adjust` | `{project,spec,instruction,test?,skillPath?,pageContext?,id?}` | Proposal |
+| `ai_adjust` | `{project,spec,instruction,test?,pageContext?,caseDescription?,steps?,sourceOverride?,id?}` | Memory-overlay proposal (no Skill required) |
 | `ai_apply` | `{project,proposalId}` | `{proposalId,specPath,backupPath,fileChanged,pageScript}` |
 | `ai_project_generate` | `{id,source:"url"\|"project",url,instruction,pageContext,project?,skillPath?}` | Batch project draft |
 | `ai_project_save` | `{projectId,projectName,destination?}` | `{projectId,projectPath,files}` |
 | `ai_cancel` | `{id}` or `{requestId}`; `{}` cancels all | `{cancelled: [clientIds...]}` |
 
 `ai_generate` requires a selected discovered Skill. Its default output path is
-`cypress/e2e/ai-generated.cy.js`. `ai_adjust` requires an existing spec. Page context may
-be a JSON snapshot string or an object and is included in model context as data.
+`cypress/e2e/ai-generated.cy.js`. `ai_adjust` requires an existing spec and accepts an empty
+`instruction` when the user supplies a page, case, or step adjustment description. Its UI
+sends `skillPath: null`. `steps` contains `{index,command,description}` for selected steps.
+Page context may be a JSON snapshot string or an object and is included in model context as data;
+the desktop host includes both `currentPage` and `requestedPage` when a WebView is available.
+
+Adjustments return complete spec contents. `sourceOverride`, when present, is the current
+memory version, and the proposal's `original` must match it exactly. After review and parser
+validation, the frontend stores `updated` by project and spec and passes selected versions as
+`run_specs.request.overrides`. Subsequent adjustments build on that version. Restoring removes
+all adjustments for the current spec; the next run reads the disk source. Overlays disappear
+when the app closes. They are limited to 1 MiB per spec, 100 specs and 4 MiB per run.
+`ai_apply` rejects adjustment proposals; it only writes proposals from single-spec generation.
 
 A proposal is `{proposalId,summary,specPath,original,updated,pageScript}`. `original`
 and `updated` are complete file contents. `pageScript` is a proposed, synchronous page
@@ -117,8 +130,8 @@ or credential copying is performed by this service.
 
 Skills are discovered recursively in project `.agents/skills`, `.pi/skills`, `skills`,
 root `SKILL.md`, configured `skillPaths` (directory or `SKILL.md`), and the runner's bundled
-`.agents/skills`. The bundled `code-test-design` is selected by default for generation
-and adjustment; users can select another Skill or explicitly omit one for adjustment.
+`.agents/skills`. The bundled `code-test-design` is selected by default for generation.
+Case adjustment has no Skill selector and does not load Skill rules.
 Skill instructions
 are included explicitly; arbitrary project extensions, packages and shell tools are not
 loaded. Agents can only use `project_read` and `project_list`, confined to the project
@@ -144,7 +157,8 @@ For the full desktop bridge + WebView smoke check, build the debug binary, start
 on port 14720, close other Cypress Tauri instances so port 14721 is free, then run
 `npm run test:desktop` from a macOS desktop session. This check launches its own app,
 uses a temporary project/settings directory and local model endpoint, verifies
-pause/context/adjust/parser/apply/backup/page script/resume/rerun/generation, plus independent
+pause/context/adjust/parser, incremental memory overlays without source writes, restoration,
+generation backup/apply, page script/resume/rerun, plus independent
 link probing before any test session, batch generation in both modes, invalid-batch blocking,
 project saving/loading and a passing run of the saved specs, then
 closes only the process it launched and removes its temporary files.

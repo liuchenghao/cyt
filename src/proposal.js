@@ -2,7 +2,8 @@ import { call } from './api.js'
 import { el, button, notice } from './ui.js'
 import { diffLines } from './proposal-diff.js'
 
-export function createProposal({ runner, refresh, rerun, onBusy = () => {} }) {
+export function createProposal({ runner, refresh, rerun, mode = 'generate', onOverlay = () => {}, hasOverlay = () => false, onBusy = () => {} }) {
+  const adjusting = mode === 'adjust'
   const root = el('section', 'proposal card')
   root.hidden = true
   const title = el('h2', null, '待审阅方案')
@@ -27,13 +28,15 @@ export function createProposal({ runner, refresh, rerun, onBusy = () => {} }) {
   pageReview.append(script)
   const validation = el('p', 'form-notice')
   const feedback = notice()
-  const apply = button('应用用例修改', applySpec, 'primary')
+  const apply = button(adjusting ? '叠加调整（不改源文件）' : '应用用例修改', applySpec, 'primary')
   const applyPage = button('执行页面调整', applyPageScript)
-  const run = button('重跑此用例', runCase)
+  const run = button(adjusting ? '运行调整后的用例' : '重跑此用例', runCase)
   const actions = el('div', 'actions')
   actions.append(apply, applyPage, run)
   root.append(title, summary, path, validation, diff, full, pageReview,
-    el('p', 'muted', '先审阅再应用。继续运行会执行已解析的原有步骤；保存后的用例需要重跑才生效。'), actions, feedback.node)
+    el('p', 'muted', adjusting
+      ? '调整只在当前会话覆盖。继续运行仍执行已解析的步骤；结束当前运行后重跑，调整才会生效。返回原用例会清除当前规格的全部调整。'
+      : '先审阅再应用。继续运行会执行已解析的原有步骤；保存后的用例需要重跑才生效。'), actions, feedback.node)
   let proposal = null
   let project = ''
   let target = null
@@ -48,8 +51,8 @@ export function createProposal({ runner, refresh, rerun, onBusy = () => {} }) {
     const differentProject = context.project !== project
     apply.disabled = externalLocked || busy || !proposal || applied || differentProject || proposal.validation?.ok !== true || proposal.original === proposal.updated
     applyPage.disabled = externalLocked || busy || !proposal?.pageScript || pageApplied || differentProject
-    run.hidden = !target
-    run.disabled = externalLocked || busy || context.running || !applied || differentProject
+    run.hidden = !target || (adjusting ? !hasOverlay(proposal?.specPath) : !applied)
+    run.disabled = externalLocked || busy || context.running || differentProject
   }
 
   async function perform(action) {
@@ -67,6 +70,12 @@ export function createProposal({ runner, refresh, rerun, onBusy = () => {} }) {
   function applySpec() {
     return perform(async () => {
       await runner.pause()
+      if (adjusting) {
+        await onOverlay(proposal, target)
+        applied = true
+        feedback.set('用例调整已在内存中叠加；源规格文件未修改，可运行调整版或返回原用例。', 'ok')
+        return
+      }
       await call('ai_apply', { request: { project, proposalId: proposal.proposalId } })
       applied = true
       await refresh()
@@ -104,7 +113,7 @@ export function createProposal({ runner, refresh, rerun, onBusy = () => {} }) {
     summary.textContent = value.summary || '请审阅以下修改'
     validation.textContent = value.validation?.ok === true
       ? `运行器解析检查通过${value.validation.tests?.length ? `，包含 ${value.validation.tests.length} 条用例` : ''}。`
-      : `运行器解析检查未通过，无法保存用例：${value.validation?.error || '未获得解析检查结果'}`
+      : `运行器解析检查未通过，无法${adjusting ? '叠加调整' : '保存用例'}：${value.validation?.error || '未获得解析检查结果'}`
     validation.className = `form-notice ${value.validation?.ok === true ? 'ok' : 'bad'}`
     path.textContent = value.specPath || ''
     before.textContent = value.original

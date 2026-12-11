@@ -9,6 +9,7 @@ use commands::*;
 use assertions::*;
 use support::*;
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -109,6 +110,7 @@ impl LiveSession {
 pub struct RunOptions {
     pub project: PathBuf,
     pub specs: Vec<String>,
+    pub overrides: HashMap<String, String>,
     pub browser: PathBuf,
     pub headless: bool,
     pub base_url: Option<String>,
@@ -196,6 +198,17 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
         drop(server);
         return Ok(summary);
     }
+    if options.overrides.len() > 100 { return Err("单次运行规格覆盖不能超过 100 个".into()); }
+    let mut override_bytes = 0usize;
+    for (spec, source) in &options.overrides {
+        override_bytes = override_bytes.saturating_add(source.len());
+        if override_bytes > 4 * 1024 * 1024 { return Err("单次运行规格覆盖总量超过 4 MiB".into()); }
+        if !specs.contains(spec) { return Err(format!("覆盖规格未包含在本次运行中: {spec}")); }
+        if source.len() > 1024 * 1024 { return Err(format!("{spec} 覆盖内容超过 1 MiB")); }
+        resolve_spec(Path::new(&project.root), spec)?;
+        let tests = parse_spec(source).map_err(|error| format!("{spec}: {error}"))?;
+        if tests.is_empty() { return Err(format!("{spec} 覆盖内容没有可运行用例")); }
+    }
     let browser = options.browser.clone();
     let mut session = if let Some(mut existing) = options.hold.as_ref().and_then(|hold| hold.take_for(&browser)) {
         match existing.prepare_reuse() {
@@ -230,6 +243,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
             options.until.as_ref(),
             report,
             &mut next_id,
+            options.overrides.get(spec).map(String::as_str),
         ) {
             Ok(results) => {
                 let pinned = results.iter().any(|item| item.status == "pinned");

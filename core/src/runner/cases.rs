@@ -9,10 +9,17 @@ pub(super) fn run_spec(
     until: Option<&Until>,
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
+    source_override: Option<&str>,
 ) -> Result<Vec<TestResult>, StepError> {
     let path = resolve_spec(root, spec).map_err(StepError::Failed)?;
-    let source = fs::read_to_string(&path).map_err(|err| StepError::Failed(format!("{spec}: {err}")))?;
-    let tests = match parse_spec(&source) {
+    let disk_source;
+    let source = if let Some(source) = source_override {
+        source
+    } else {
+        disk_source = fs::read_to_string(&path).map_err(|err| StepError::Failed(format!("{spec}: {err}")))?;
+        &disk_source
+    };
+    let tests = match parse_spec(source) {
         Ok(tests) if tests.is_empty() => {
             return Ok(vec![TestResult {
                 spec: spec.to_string(),
@@ -93,7 +100,7 @@ pub(super) fn run_case(
                 StepError::Failed(_) => {}
             }
         }
-        if body && stop_at.as_ref().is_some_and(|limit| limit.finish_body || limit.left == 0) {
+        if failure.is_none() && body && stop_at.as_ref().is_some_and(|limit| limit.finish_body || limit.left == 0) {
             emit(report, event(id, "test", "pinned", spec, &title, "", "停在这一步"));
             return Ok(pinned_result(spec, title));
         }

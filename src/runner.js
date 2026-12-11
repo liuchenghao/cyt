@@ -2,6 +2,7 @@ import { call, desktop, subscribe } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
 import { el } from './ui.js'
 import { createRunnerView, renderSummary } from './runner-view.js'
+import { createOverrideStore } from './runner-overrides.js'
 
 export function createRunner({ side, root, onAdjust, onProject, onState }) {
 const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root)
@@ -16,6 +17,7 @@ pauseBtn.addEventListener('click', () => {
 })
 // 已实时计入通过/失败计数的用例 id，避免同一用例 running→passed 重复计。
 const countedIds = new Set()
+const specOverrides = createOverrideStore(() => state.project?.root || '')
 
 function setBanner(message, kind) {
   banner.textContent = message || ''
@@ -43,7 +45,7 @@ function syncRun() {
   specCount.textContent = boxes.length ? `${selected}/${boxes.length}` : '0'
   allBtn.textContent = boxes.length && selected === boxes.length ? '取消' : '全选'
   if (!state.running) runBtn.disabled = selected === 0 || browserSelect.options.length === 0
-  for (const button of log.querySelectorAll('.run')) button.disabled = state.running
+  for (const button of log.querySelectorAll('.run')) button.disabled = state.running || !button.parentElement.dataset.test
 }
 
 function selectedSpecs() {
@@ -57,7 +59,9 @@ function specParts(spec) {
 }
 
 function renderProject(info) {
-  if (!baseInput.value || state.project?.root !== info.root) baseInput.value = info.baseUrl || ''
+  const changed = state.project?.root !== info.root
+  if (changed) resetLog()
+  if (!baseInput.value || changed) baseInput.value = info.baseUrl || ''
   state.project = info
   projectInput.value = info.root
   projectInput.title = info.root
@@ -139,20 +143,22 @@ function paint(node, event, kind) {
   for (const name of ['passed', 'failed', 'running', 'pinned', 'info']) node.classList.remove(name)
   node.classList.add(event.status || 'info')
   const quiet = kind === 'cmd' && (event.status === 'passed' || event.status === 'pinned')
-  node.children[2].textContent = quiet ? '' : statusText(event.status)
+  node.querySelector('.tag').textContent = quiet ? '' : statusText(event.status)
   const text = rowText(event)
-  node.children[3].textContent = text
+  node.querySelector('.line').textContent = text
   if (kind !== 'cmd') return
+  node.dataset.command = event.command || ''
   const long = text.length > 88
-  node.children[1].classList.toggle('idle', !long)
+  const fold = node.querySelector('.fold')
+  fold.classList.toggle('idle', !long)
   if (!long) {
     node.classList.remove('clamp', 'open')
     return
   }
   if (!node.classList.contains('open')) {
     node.classList.add('clamp')
-    node.children[1].textContent = '▸'
-    node.children[1].setAttribute('aria-expanded', 'false')
+    fold.textContent = '▸'
+    fold.setAttribute('aria-expanded', 'false')
   }
 }
 
@@ -175,21 +181,26 @@ function rowFor(event, kind) {
       if (ev.target.closest('button')) return
       toggleFold(node, fold)
     })
-    const line = el('span', 'line')
-    const play = el('button', 'run', '运行')
-    play.type = 'button'
-    play.addEventListener('click', (ev) => {
+    const run = el('button', event.test ? 'run' : 'run idle', '运行')
+    run.type = 'button'
+    run.disabled = state.running || !event.test
+    run.setAttribute('aria-label', kind === 'case' ? `运行用例 ${event.test}` : `运行到步骤 ${event.command}`)
+    run.addEventListener('click', (ev) => {
       ev.stopPropagation()
-      runRow(node)
+      runTarget(event.spec, event.test, Number(node.dataset.index || 0))
     })
-    node.append(el('span', 'rail'), fold, el('span', 'tag'), line, play)
+    const line = el('span', 'line')
+    node.append(el('span', 'rail'), run, fold, el('span', 'tag'), line)
     if (kind === 'case' && event.test) {
       const adjust = el('button', 'ai-adjust', 'AI 调整')
       adjust.type = 'button'
       adjust.setAttribute('aria-label', `AI 调整用例 ${event.test}`)
       adjust.addEventListener('click', (ev) => {
         ev.stopPropagation()
-        onAdjust({ spec: event.spec, test: event.test })
+        const steps = [...(groups.get(groupKey(event))?.querySelectorAll('.cmd') || [])].map(row => ({
+          index: Number(row.dataset.index), command: row.dataset.command || '',
+        }))
+        onAdjust({ spec: event.spec, test: event.test, steps })
       })
       node.append(adjust)
     }
@@ -198,10 +209,7 @@ function rowFor(event, kind) {
     if (kind === 'case') {
       const steps = group.querySelector('.steps')
       group.insertBefore(node, steps)
-      if (!event.test) {
-        fold.classList.add('idle')
-        play.classList.add('idle')
-      }
+      if (!event.test) fold.classList.add('idle')
     } else {
       const steps = group.querySelector('.steps')
       steps.append(node)
@@ -213,17 +221,16 @@ function rowFor(event, kind) {
   if (!state.pinning) log.scrollTop = log.scrollHeight
 }
 
-async function runRow(node) {
+async function runTarget(spec, test, command = 0) {
   if (!state.project || state.running) return
-  const spec = node.dataset.spec
-  const test = node.dataset.test
   if (!spec || !test) return
-  const command = node.classList.contains('cmd') ? Number(node.dataset.index || '0') : 0
   for (const item of log.querySelectorAll('.picked, .later, .running')) {
     item.classList.remove('picked', 'later', 'running')
   }
-  node.classList.add('picked')
-  const group = node.closest('.group')
+  const group = groups.get(`${spec}\n${test}`)
+  const mainRows = [...(group?.querySelectorAll('.cmd') || [])]
+  const node = command > 0 ? mainRows[command - 1] : group?.querySelector('.case')
+  node?.classList.add('picked')
   setGroupOpen(group, true)
   state.running = true
   state.paused = false
@@ -232,14 +239,14 @@ async function runRow(node) {
   runBtn.disabled = true
   stopBtn.disabled = false
   syncRun()
-  setBanner('正在运行这一条，前置步骤会一起执行', 'ok')
+  setBanner(command > 0 ? `正在运行第 ${command} 步，前置步骤会一起执行` : '正在运行这一条，前置步骤会一起执行', 'ok')
   setStatus('运行中', 'running')
-  syncRun()
   try {
     const summary = await call('run_specs', {
       request: {
         project: state.project.root,
         specs: [spec],
+        overrides: specOverrides.selected([spec]),
         browser: browserSelect.value,
         headless: modeSelect.value === 'headless',
         baseUrl: baseInput.value.trim() || null,
@@ -249,11 +256,9 @@ async function runRow(node) {
         keepOpen: modeSelect.value !== 'headless',
       },
     })
-    if (group && node.classList.contains('cmd') && !summary.cancelled && !summary.failed) {
-      let after = false
-      for (const row of group.querySelectorAll('.cmd')) {
-        if (after) row.classList.add('later')
-        if (row === node) after = true
+    if (command > 0 && !summary.cancelled && !summary.failed) {
+      for (const row of mainRows) {
+        if (Number(row.dataset.index || '-1') > command) row.classList.add('later')
       }
     }
     if (summary.cancelled) {
@@ -263,7 +268,7 @@ async function runRow(node) {
       setBanner('没能跑到这一条', 'bad')
       setStatus('有失败', 'bad')
     } else {
-      setBanner('已停在这一条', 'ok')
+      setBanner(command > 0 ? `已停在第 ${command} 步` : '已停在这一条', 'ok')
       setStatus('已停下', 'running')
     }
   } catch (error) {
@@ -384,6 +389,7 @@ runBtn.addEventListener('click', async () => {
       request: {
         project: state.project.root,
         specs: selectedSpecs(),
+        overrides: specOverrides.selected(selectedSpecs()),
         browser: browserSelect.value,
         headless: modeSelect.value === 'headless',
         baseUrl: baseInput.value.trim() || null,
@@ -465,11 +471,12 @@ function rerun({ spec, test }) {
   if (state.running) throw new Error('请先结束当前运行，再重跑此用例。')
   const row = [...log.querySelectorAll('.case')].find((node) => node.dataset.spec === spec && node.dataset.test === test)
   if (!row) throw new Error('该用例尚无运行记录，请先运行对应规格。')
-  return runRow(row)
+  return runTarget(spec, test, 0)
 }
 
 return {
   getContext: () => ({ ...state, project: state.project?.root || '', browser: browserSelect.value }),
+  getOverride: specOverrides.get, setOverride: specOverrides.set, restoreOverride: specOverrides.restore,
   pause, resume, rerun,
   openProject: async path => {
     if (state.running) throw new Error('请先结束当前运行，再打开生成的项目。')

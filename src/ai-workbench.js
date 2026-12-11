@@ -14,21 +14,30 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
   spec.input.readOnly = adjusting
   const skillLabel = el('label', 'form-field')
   const skill = el('select')
-  skill.append(option('', adjusting ? '不附加 Skill' : '选择一个 Skill'))
+  skill.append(option('', '选择一个 Skill'))
   skillLabel.append(el('span', null, 'Skill'), skill)
   const refreshSkills = button('刷新 Skills', () => loadSkills(true))
   const skillDescription = el('p', 'muted')
-  const instruction = field(adjusting ? '本条用例与页面的调整要求' : '用例生成要求', {
+  const instruction = field(adjusting ? '调整要求' : '用例生成要求', {
     tag: 'textarea', rows: 5,
     placeholder: adjusting
-      ? '描述预期行为、需要调整的步骤，以及指定页面应该发生的变化。'
+      ? '描述希望如何调整；也可以只填写下方某个步骤的调整说明。'
       : '描述需要覆盖的流程、边界条件和断言；AI 将结合选中的 Skill 生成用例。',
   })
-  instruction.input.required = true
-  const pageContext = field('指定页面信息（URL、变化说明或 DOM，可选）', {
-    tag: 'textarea', rows: 3, placeholder: '填写目标页面地址和页面变化，或读取当前被测页面。',
+  instruction.input.required = !adjusting
+  const pageUrl = field('指定页面（URL 或路由）', { placeholder: 'http://localhost:8888/login' })
+  pageUrl.input.setAttribute('aria-label', '调整页面')
+  const pageDescription = field('页面说明 / 预期变化', { tag: 'textarea', rows: 2, placeholder: '说明这个页面的关键内容或希望验证的变化。' })
+  pageDescription.input.setAttribute('aria-label', '页面说明')
+  const caseDescription = field('用例说明', { tag: 'textarea', rows: 2 })
+  caseDescription.input.setAttribute('aria-label', '用例说明')
+  const stepEditor = el('div', 'adjust-step-list')
+  stepEditor.append(el('h3', null, '指定需要调整的步骤'))
+  const pageContext = field(adjusting ? '当前页面证据（可读取或补充）' : '指定页面信息（URL、变化说明或 DOM，可选）', {
+    tag: 'textarea', rows: 3, placeholder: '可填写页面 DOM / 结构信息，或读取当前被测页面。',
   })
   const capture = button('读取当前被测页面', capturePage)
+  const restore = button('返回原用例', restoreOriginal)
   const submit = button(adjusting ? '暂停并生成调整方案' : '按 Skill 生成用例', null, 'primary')
   submit.type = 'submit'
   const cancel = button('取消 AI', cancelAi)
@@ -38,6 +47,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     catch (error) { feedback.set(error, 'bad') }
   })
   const actions = el('div', 'actions')
+  if (adjusting) actions.append(restore)
   actions.append(submit, cancel, resume)
   const feedback = notice()
   const streamDetails = el('details', 'ai-stream card')
@@ -48,12 +58,19 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
   stream.setAttribute('aria-label', 'AI 实时输出')
   streamDetails.append(stream)
   const proposal = createProposal({
+    mode: adjusting ? 'adjust' : 'generate',
     runner, refresh: runner.refreshProject, rerun: onRerun,
+    onOverlay: value => runner.setOverride(value.specPath, value),
+    hasOverlay: specPath => Boolean(runner.getOverride(specPath)),
     onBusy: (value) => { applying = value; sync() },
   })
-  form.append(spec.wrapper, skillLabel, refreshSkills, skillDescription,
-    instruction.wrapper, pageContext.wrapper, capture,
-    el('p', 'muted', '读取或调整运行中的页面会先暂停测试。页面读取与脚本执行支持系统 WebView。'),
+  form.append(spec.wrapper)
+  if (adjusting) form.append(pageUrl.wrapper, pageDescription.wrapper, caseDescription.wrapper, stepEditor)
+  else form.append(skillLabel, refreshSkills, skillDescription)
+  form.append(instruction.wrapper, pageContext.wrapper, capture,
+    el('p', 'muted', adjusting
+      ? '页面读取与脚本执行支持系统 WebView，会先暂停测试。调整只在当前会话覆盖；返回原用例会清除当前规格的全部调整。'
+      : '读取或调整运行中的页面会先暂停测试。页面读取与脚本执行支持系统 WebView。'),
     actions, feedback.node)
   root.append(targetText, form, streamDetails, proposal.root)
   let target = null
@@ -72,14 +89,18 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     submit.disabled = locked || !context.project || (adjusting && !target)
     cancel.disabled = !busy || cancelled
     capture.disabled = locked || !context.project
-    refreshSkills.disabled = locked || !context.project
-    for (const input of [spec.input, skill, instruction.input, pageContext.input]) input.disabled = locked
+    refreshSkills.disabled = adjusting || locked || !context.project
+    for (const input of [spec.input, skill, instruction.input, pageContext.input,
+      pageUrl.input, pageDescription.input, caseDescription.input,
+      ...stepEditor.querySelectorAll('input,textarea')]) input.disabled = locked
+    restore.disabled = locked || !target || !runner.getOverride(target.spec)
     resume.hidden = !context.running || !context.paused
     resume.disabled = locked
     proposal.sync(locked)
   }
 
   async function loadSkills(force = false) {
+    if (adjusting) return
     const project = runner.getContext().project
     if (!project || (!force && project === skillsProject)) return
     refreshSkills.disabled = true
@@ -88,7 +109,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
       if (project !== runner.getContext().project) return
       skillEntries = Array.isArray(result) ? result : result.skills || []
       const previous = skill.value
-      skill.replaceChildren(option('', adjusting ? '不附加 Skill' : '选择一个 Skill'))
+      skill.replaceChildren(option('', '选择一个 Skill'))
       for (const entry of skillEntries) {
         const path = typeof entry === 'string' ? entry : entry.path || entry.filePath
         if (path) skill.append(option(path, typeof entry === 'string' ? entry : entry.name || path))
@@ -119,8 +140,13 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     try {
       await runner.pause()
       const context = await call('ai_page_context')
+      let page = context
+      if (typeof context === 'string') {
+        try { page = JSON.parse(context) } catch { /* Keep the captured text as evidence. */ }
+      }
+      if (adjusting && page?.url && !pageUrl.input.value.trim()) pageUrl.input.value = page.url
       pageContext.input.value = typeof context === 'string' ? context : JSON.stringify(context, null, 2)
-      feedback.set('已读取当前页面，可补充指定页面的变化要求。', 'ok')
+      feedback.set('已读取当前页面，可补充指定页面说明。', 'ok')
     } catch (error) { feedback.set(error, 'bad') }
     finally { capturing = false; sync() }
   }
@@ -155,12 +181,62 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     }
   }, (error) => feedback.set(error, 'bad'))
 
+  function restoreOriginal() {
+    if (!target || !runner.restoreOverride(target.spec)) return
+    proposal.clear()
+    feedback.set('已清除当前规格的全部内存调整；重新运行时将使用磁盘上的原用例。', 'ok')
+    sync()
+  }
+
+  function selectedSteps() {
+    return [...stepEditor.querySelectorAll('.adjust-step')].flatMap(row => {
+      const checkbox = row.querySelector('input[type=checkbox]')
+      if (!checkbox.checked) return []
+      return [{
+        index: Number(row.dataset.index),
+        command: row.dataset.command,
+        description: row.querySelector('textarea').value.trim(),
+      }]
+    })
+  }
+
+  function renderSteps(steps = []) {
+    stepEditor.replaceChildren(el('h3', null, '指定需要调整的步骤'))
+    if (!steps.length) {
+      stepEditor.append(el('p', 'muted', '运行该用例后会显示步骤；可选中步骤并填写单步调整说明。'))
+      return
+    }
+    for (const step of steps) {
+      const row = el('div', 'adjust-step')
+      row.dataset.index = String(step.index)
+      row.dataset.command = step.command || ''
+      const choose = el('input')
+      choose.type = 'checkbox'
+      choose.setAttribute('aria-label', `选择第 ${step.index} 步`)
+      const command = el('code', null, `${step.index}. ${step.command || '未记录步骤'}`)
+      const description = el('textarea')
+      description.rows = 2
+      description.placeholder = '本步骤的调整要求（选中此步骤后生效）'
+      description.addEventListener('input', () => { if (description.value.trim()) choose.checked = true })
+      row.append(choose, command, description)
+      stepEditor.append(row)
+    }
+  }
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
     if (busy || applying || capturing) return
     const context = runner.getContext()
     if (!context.project) return feedback.set('请先打开项目。', 'bad')
-    if (!instruction.input.value.trim()) return feedback.set('请填写生成或调整要求。', 'bad')
+    if (adjusting && !target) return feedback.set('请先从用例列表选择要调整的用例。', 'bad')
+    const steps = selectedSteps()
+    const hasStructuredAdjustment = adjusting && (
+      (pageUrl.input.value.trim() && pageUrl.input.value.trim() !== (target?.pageUrl || '')) ||
+      pageDescription.input.value.trim() ||
+      (caseDescription.input.value.trim() && caseDescription.input.value.trim() !== (target?.test || '')) ||
+      steps.some(step => step.description)
+    )
+    if (!instruction.input.value.trim() && !hasStructuredAdjustment) return feedback.set('请填写调整要求，或为指定页面/步骤填写调整说明。', 'bad')
     if (!spec.input.value.trim()) return feedback.set('请填写规格路径。', 'bad')
     if (!adjusting && !skill.value) return feedback.set('请先选择一个 Skill；可在设置中添加搜索路径。', 'bad')
     busy = true
@@ -175,16 +251,30 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
       if (adjusting) await runner.pause()
       if (cancelled) return
       if (context.project !== runner.getContext().project) throw new Error('项目已改变，请重新生成。')
+      const adjustment = adjusting ? {
+        pageContext: {
+          url: pageUrl.input.value.trim(),
+          description: pageDescription.input.value.trim(),
+          evidence: pageContext.input.value.trim(),
+        },
+        caseDescription: caseDescription.input.value.trim(),
+        steps,
+        sourceOverride: runner.getOverride(selectedTarget.spec)?.updated || null,
+      } : null
       const result = await call(adjusting ? 'ai_adjust' : 'ai_generate', {
         request: {
           id: activeId, project: context.project, spec: spec.input.value.trim(),
           test: selectedTarget?.test || '', instruction: instruction.input.value.trim(),
-          skillPath: skill.value || null, pageContext: pageContext.input.value.trim() || null,
+          skillPath: adjusting ? null : skill.value || null,
+          pageContext: adjusting ? adjustment.pageContext : pageContext.input.value.trim() || null,
+          ...(adjusting ? { caseDescription: adjustment.caseDescription, steps: adjustment.steps, sourceOverride: adjustment.sourceOverride } : {}),
         },
       })
       if (!cancelled) {
         proposal.show(result, { project: context.project, target: selectedTarget })
-        feedback.set('方案已生成。请审阅差异，再应用用例或页面修改。', 'ok')
+        feedback.set(adjusting
+          ? '调整方案已生成。审阅后叠加运行，不会写回源文件。'
+          : '方案已生成。请审阅差异，再应用用例或页面修改。', 'ok')
         onGenerated?.(result)
       }
     } catch (error) { feedback.set(cancelled ? 'AI 已取消，运行保持当前状态。' : error, 'bad') }
@@ -202,11 +292,15 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     spec.input.value = value.spec
     targetText.textContent = `${value.spec} · ${value.test}`
     instruction.input.value = ''
+    caseDescription.input.value = value.test || ''
+    pageUrl.input.value = ''
+    pageDescription.input.value = ''
+    renderSteps(value.steps || [])
     pageContext.input.value = ''
     stream.textContent = ''
     proposal.clear()
     feedback.set()
-    loadSkills()
+    if (!adjusting) loadSkills()
     sync()
     return true
   }
@@ -217,6 +311,10 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
       target = null
       targetText.textContent = ''
       proposal.clear()
+      pageUrl.input.value = ''
+      pageDescription.input.value = ''
+      caseDescription.input.value = ''
+      renderSteps([])
       pageContext.input.value = ''
     }
     sync()

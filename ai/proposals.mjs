@@ -20,14 +20,15 @@ export function parseProposal(text) {
 export class ProposalStore {
   constructor(home) { this.home = home; this.proposals = new Map() }
 
-  add(project, snapshot, result) {
+  add(project, snapshot, result, { overlay = false, sourceOverride = null } = {}) {
     const proposal = parseProposal(typeof result === 'string' ? result : JSON.stringify(result))
     const file = specFile(project, proposal.specPath)
+    const expectedOriginal = sourceOverride ?? snapshot.original
     if (file.relative !== snapshot.relative) throw new Error('AI 提案修改了未选中的规格路径')
-    if (proposal.original !== snapshot.original) throw new Error('AI 提案原文与规格快照不一致')
+    if (proposal.original !== expectedOriginal) throw new Error('AI 提案原文与当前用例快照不一致')
     const proposalId = randomUUID()
-    const data = { proposalId, summary: proposal.summary, specPath: file.relative, original: snapshot.original, updated: proposal.updated, pageScript: proposal.pageScript }
-    this.proposals.set(proposalId, { project, exists: snapshot.exists, data })
+    const data = { proposalId, summary: proposal.summary, specPath: file.relative, original: expectedOriginal, updated: proposal.updated, pageScript: proposal.pageScript }
+    this.proposals.set(proposalId, { project, exists: snapshot.exists, diskOriginal: snapshot.original, overlay, data })
     while (this.proposals.size > 100) this.proposals.delete(this.proposals.keys().next().value)
     return data
   }
@@ -35,11 +36,12 @@ export class ProposalStore {
   apply({ project, proposalId }) {
     const stored = this.proposals.get(proposalId)
     if (!stored) throw new Error('提案不存在或已应用，请重新生成')
+    if (stored.overlay) throw new Error('用例调整只作为内存覆盖运行，不会写入源文件')
     const root = projectRoot(project)
     if (root !== stored.project) throw new Error('提案不属于当前项目')
     const proposal = stored.data
     const snapshot = readSpec(root, proposal.specPath)
-    if (snapshot.exists !== stored.exists || snapshot.original !== proposal.original) throw new Error('规格已变化，拒绝覆盖。请重新生成提案')
+    if (snapshot.exists !== stored.exists || snapshot.original !== stored.diskOriginal) throw new Error('规格已变化，拒绝覆盖。请重新生成提案')
     let backupPath = null
     const fileChanged = !snapshot.exists || proposal.updated !== snapshot.original
     if (fileChanged) {

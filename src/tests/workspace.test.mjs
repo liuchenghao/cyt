@@ -40,30 +40,74 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
 
     await js(`__click('运行', document.querySelector('.workspace-nav')); __click('运行', document.querySelector('.bar'))`)
     await waitFor('Boolean(window.__finishRun)')
-    await js(`__runEvent('running')`)
+    await js(`__runEvent('running'); __commandEvent('running'); __commandEvent('passed');
+      __runEvent('running'); __commandEvent('running'); __commandEvent('passed')`)
     await waitFor('Boolean(document.querySelector(".case .ai-adjust"))')
     assert.equal(await js('document.querySelector(".case .ai-adjust").disabled'), false)
+    assert.equal(await js('document.querySelector(".side .step-runs") === null'), true, 'no separate run list in the sidebar')
+    assert.equal(await js('document.querySelectorAll(".log .run").length'), 2, 'case and command rows each have a run button')
+    assert.equal(await js('document.querySelector(".cmd .run").disabled'), true, 'new command buttons are disabled while running')
+    assert.equal(await js(`[...document.querySelectorAll('.case, .cmd')].every(row => {
+      const run = row.querySelector('.run').getBoundingClientRect();
+      const line = row.querySelector('.line').getBoundingClientRect();
+      return run.width > 0 && run.right <= line.left && run.top >= row.getBoundingClientRect().top;
+    })`), true, 'run buttons appear to the left of the text within each row')
     await js(`__click('AI 调整')`)
     assert.equal(await js('document.querySelector(".ai-drawer").hidden'), false)
-    await js(`document.querySelector('.ai-drawer textarea').value = '将选择器更新为页面的新布局'; __submit(document.querySelector('.ai-drawer'))`)
+    assert.equal(await js('document.querySelector(".ai-drawer .ai-form select") === null'), true, 'adjustment does not ask for a Skill')
+    await js(`{
+      const drawer = document.querySelector('.ai-drawer');
+      drawer.querySelector('[aria-label="用例说明"]').value = '根据新页面布局检查标题';
+      const step = drawer.querySelector('.adjust-step');
+      step.querySelector('input[type=checkbox]').checked = true;
+      step.querySelector('textarea').value = '更新标题选择器';
+      __submit(drawer);
+    }`)
     await waitFor('Boolean(window.__finishPause)')
     assert.equal(await js('__calls.some(call => call.command === "ai_adjust")'), false, 'AI adjustment waits for pause acknowledgement')
     await js('__finishPause()')
     await waitFor('__calls.some(call => call.command === "ai_adjust")')
     await waitFor('!document.querySelector(".ai-drawer .proposal").hidden')
     assert.equal(await js('__calls.find(call => call.command === "ai_adjust").args.request.test'), '首页 / case')
+    assert.equal(await js('__calls.find(call => call.command === "ai_adjust").args.request.skillPath'), null)
+    assert.equal(await js('__calls.find(call => call.command === "ai_adjust").args.request.caseDescription'), '根据新页面布局检查标题')
+    assert.deepEqual(await js('__calls.find(call => call.command === "ai_adjust").args.request.steps'), [{index: 1, command: 'get ".old"', description: '更新标题选择器'}])
     assert.equal(await js('__calls.some(call => call.command === "resume_run")'), false, 'AI never auto-resumes tests')
-    await js(`__click('应用用例修改', document.querySelector('.ai-drawer'))`)
-    await waitFor('__calls.filter(call => call.command === "ai_apply").length === 2')
+    await js(`__click('叠加调整（不改源文件）', document.querySelector('.ai-drawer'))`)
+    await waitFor('document.querySelector(".ai-drawer .proposal").textContent.includes("源规格文件未修改")')
+    assert.equal(await js('__calls.filter(call => call.command === "ai_apply").length'), 1, 'adjustment never calls source-file apply')
+    const firstOverride = await js('window.__proposal.updated')
+    await js(`__proposal = {...__proposal, proposalId: 'proposal-2', original: __proposal.updated,
+      updated: 'it("case", () => cy.get(".newer"))'}; __submit(document.querySelector('.ai-drawer'))`)
+    await waitFor('__calls.filter(call => call.command === "ai_adjust").length === 2')
+    await waitFor('document.querySelector(".ai-drawer .proposal-diff").textContent.includes(".newer")')
+    assert.equal(await js('__calls.filter(call => call.command === "ai_adjust")[1].args.request.sourceOverride'), firstOverride)
+    await js(`__click('叠加调整（不改源文件）', document.querySelector('.ai-drawer'))`)
+    await waitFor('document.querySelector(".ai-drawer .proposal").textContent.includes("源规格文件未修改")')
     await js(`__click('执行页面调整', document.querySelector('.ai-drawer'))`)
     await waitFor('__calls.some(call => call.command === "ai_page_apply")')
     assert.equal(await js('__calls.find(call => call.command === "ai_page_apply").args.script'), 'document.body.dataset.adjusted = "yes"')
     await js(`__click('继续运行', document.querySelector('.ai-drawer'))`)
     await waitFor('__calls.some(call => call.command === "resume_run")')
-    await js(`__click('关闭'); __runEvent('passed'); __runEvent('passed')`)
+    await js(`__click('关闭'); __commandEvent('passed', 'step-2', 'should "exist"'); __runEvent('passed'); __runEvent('passed')`)
     assert.equal(await js('document.querySelector(".metric b").textContent'), '1', 'duplicate events do not inflate counters')
     await js(`__finishRun({passed: 1, failed: 0, tests: [], cancelled: false})`)
     await waitFor('document.querySelector(".status").textContent === "已通过"')
+    await js(`__click('运行', document.querySelector('.cmd'))`)
+    await waitFor('__calls.filter(call => call.command === "run_specs").length === 2')
+    assert.equal(await js('__calls.filter(call => call.command === "run_specs")[1].args.request.untilCommand'), 1)
+    assert.equal(await js('__calls.filter(call => call.command === "run_specs")[1].args.request.overrides["cypress/e2e/home.cy.js"]'), await js('window.__proposal.updated'))
+    await js(`__runEvent('running'); __commandEvent('running', 'rerun-1', 'get ".newer"'); __commandEvent('passed', 'rerun-1', 'get ".newer"')`)
+    assert.equal(await js('document.querySelectorAll(".cmd").length'), 2, 'running one step keeps later steps available')
+    await js(`__finishRun({passed: 0, failed: 0, tests: [], cancelled: false})`)
+    await waitFor('document.querySelector(".status").textContent === "已停下"')
+    await js(`__click('AI 调整', document.querySelector('.case')); __click('返回原用例', document.querySelector('.ai-drawer'))`)
+    await js(`__click('运行', document.querySelector('.case'))`)
+    await waitFor('__calls.filter(call => call.command === "run_specs").length === 3')
+    assert.equal(await js('__calls.filter(call => call.command === "run_specs")[2].args.request.untilCommand'), 0, 'case row runs the complete case')
+    assert.deepEqual(await js('__calls.filter(call => call.command === "run_specs")[2].args.request.overrides'), {})
+    await js(`__finishRun({passed: 0, failed: 0, tests: [], cancelled: false})`)
+    await waitFor('document.querySelector(".status").textContent === "已停下"')
 
     // Invalid parser output remains reviewable but can never be applied from the UI.
     await js(`__click('Skill 生成'); __proposal.validation = {ok: false, error: '不支持的命令'};

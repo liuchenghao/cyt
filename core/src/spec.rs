@@ -180,7 +180,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn err(&self, message: &str) -> String {
-        format!("第 {} 行：{message} 附近 {:?}", self.line(), self.rest().chars().take(100).collect::<String>())
+        format!("第 {} 行：{message}", self.line())
     }
 
     fn peek(&self) -> Option<char> {
@@ -1394,7 +1394,6 @@ impl<'a> Cursor<'a> {
             if let Some(nested) = self.read_ident() {
                 self.skip_ws();
                 if self.peek() == Some('(') && env.functions.contains_key(&nested) {
-                    self.i = mark;
                     leading.extend(self.finish_invocation(&nested, env)?);
                     args.push(String::new());
                     continue;
@@ -2866,6 +2865,20 @@ mod tests {
         assert_eq!(tests[0].commands[1][0].method, "get");
         assert_eq!(tests[0].commands[1][2].method, "contains");
         assert_eq!(tests[0].commands[1].last().unwrap().method, "click");
+    }
+
+    #[test]
+    fn inlines_nested_helper_arguments() {
+        let source = r#"
+            function card() { return cy.get('.card') }
+            function clickCard(value, label) { cy.contains('button', label).click() }
+            it('nested helpers', () => { clickCard(card(), 'Open') })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let methods = tests[0].commands.iter().flatten().map(|call| call.method.as_str()).collect::<Vec<_>>();
+        assert!(methods.contains(&"get"));
+        assert!(methods.contains(&"contains"));
+        assert!(methods.contains(&"click"));
     }
 
     #[test]

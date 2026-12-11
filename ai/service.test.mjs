@@ -95,6 +95,40 @@ test('review-only generation streams client id, preserves snapshot and applies e
   await assert.rejects(controller.dispatch('ai_apply', { project: f.project, proposalId: proposal.proposalId }), /不存在/)
 })
 
+test('adjusted cases are memory overlays and cannot be applied to the source file', async t => {
+  const f = fixture(t)
+  const overlay = f.original.replace('旧标题', '已有覆盖')
+  const updated = overlay.replace('已有覆盖', '进一步调整')
+  const session = fakeSession(JSON.stringify(result(f, { original: overlay, updated })))
+  let sessionOptions
+  const controller = new AiController({ home: f.home, createSession: async options => { sessionOptions = options; return session } })
+  const proposal = await controller.dispatch('ai_adjust', {
+    id: 'overlay', project: f.project, spec: f.spec, test: '页面 / 标题', instruction: '',
+    skillPath: null, sourceOverride: overlay,
+    caseDescription: '展示新标题', steps: [{ index: 1, command: 'cy.title()', description: '验证新标题' }],
+  })
+  assert.equal(proposal.original, overlay)
+  assert.equal(sessionOptions.skillPath, undefined)
+  assert.equal(fs.readFileSync(path.join(f.project, f.spec), 'utf8'), f.original)
+  assert.throws(() => controller.proposals.apply({ project: f.project, proposalId: proposal.proposalId }), /不会写入源文件/)
+})
+
+test('structured page-only adjustments survive the desktop page-context wrapper', async t => {
+  const f = fixture(t)
+  let prompt
+  const session = fakeSession(JSON.stringify(result(f)))
+  const basePrompt = session.prompt
+  session.prompt = async text => { prompt = text; await basePrompt.call(session) }
+  const controller = new AiController({ home: f.home, createSession: async () => session })
+  const args = { id: 'structured-page', project: f.project, spec: f.spec, instruction: '', skillPath: null,
+    pageContext: { currentPage: { url: 'http://localhost/current' }, requestedPage: { description: '页面标题布局已更新' } } }
+  const proposal = await controller.dispatch('ai_adjust', args)
+  assert.ok(proposal.proposalId)
+  assert.match(prompt, /页面标题布局已更新/)
+  assert.match(prompt, /currentPage/)
+  await assert.rejects(controller.dispatch('ai_adjust', { ...args, pageContext: { currentPage: { url: 'http://localhost/current' }, requestedPage: {} } }), /请填写/)
+})
+
 test('apply refuses stale original, changed project and symlink targets', t => {
   const f = fixture(t)
   const proposals = new ProposalStore(f.home)

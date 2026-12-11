@@ -83,6 +83,8 @@ struct AppInfo {
 struct RunRequest {
     project: String,
     specs: Vec<String>,
+    #[serde(default)]
+    overrides: std::collections::HashMap<String, String>,
     browser: String,
     headless: bool,
     base_url: Option<String>,
@@ -189,6 +191,7 @@ fn execute_run(
         RunOptions {
             project: Path::new(&request.project).to_path_buf(),
             specs: request.specs,
+            overrides: request.overrides,
             browser: Path::new(&request.browser).to_path_buf(),
             headless: request.headless,
             viewport: None,
@@ -353,6 +356,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         RunOptions {
             project,
             specs: info.specs.clone(),
+            overrides: Default::default(),
             browser: PathBuf::from(browser.path),
             headless,
             viewport: info.viewport,

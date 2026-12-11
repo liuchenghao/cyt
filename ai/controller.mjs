@@ -133,9 +133,23 @@ export class AiController {
     const key = String(id)
     if (this.active.has(key)) throw new Error('相同 id 的 AI 请求正在运行')
     if (this.active.size >= 4) throw new Error('最多同时运行 4 个 AI 请求')
-    if (typeof args.instruction !== 'string' || !args.instruction.trim() || args.instruction.length > 50000) throw new Error('请填写 AI 调整或生成要求（最多 50000 字符）')
+    const requestedPage = args.pageContext?.requestedPage ?? args.pageContext
+    const structured = command === 'ai_adjust' && (
+      (typeof args.caseDescription === 'string' && args.caseDescription.trim()) ||
+      (Array.isArray(args.steps) && args.steps.some(step => typeof step?.description === 'string' && step.description.trim())) ||
+      (requestedPage && typeof requestedPage === 'object' && (
+        (typeof requestedPage.url === 'string' && requestedPage.url.trim()) ||
+        (typeof requestedPage.description === 'string' && requestedPage.description.trim())
+      ))
+    )
+    if (typeof args.instruction !== 'string' || args.instruction.length > 50000 || (!args.instruction.trim() && !structured)) {
+      throw new Error(command === 'ai_adjust' ? '请填写用例调整要求或具体的页面/步骤说明（最多 50000 字符）' : '请填写 AI 调整或生成要求（最多 50000 字符）')
+    }
     const project = projectRoot(args.project)
-    const snapshot = readSpec(project, args.spec || 'cypress/e2e/ai-generated.cy.js', command === 'ai_adjust')
+    const diskSnapshot = readSpec(project, args.spec || 'cypress/e2e/ai-generated.cy.js', command === 'ai_adjust')
+    const sourceOverride = command === 'ai_adjust' && typeof args.sourceOverride === 'string' ? args.sourceOverride : null
+    if (sourceOverride !== null && (!sourceOverride.trim() || Buffer.byteLength(sourceOverride) > 1024 * 1024)) throw new Error('当前用例覆盖内容为空或超过 1 MiB')
+    const snapshot = sourceOverride === null ? diskSnapshot : { ...diskSnapshot, original: sourceOverride }
     const settings = this.settings.read()
     const skills = discoverSkills(project, settings.skillPaths)
     const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
@@ -180,7 +194,7 @@ export class AiController {
       if (final?.stopReason === 'length') throw new Error('AI 输出达到长度限制，请缩小调整范围')
       let result
       try {
-        result = this.proposals.add(project, snapshot, job.session.getLastAssistantText())
+        result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride })
       } catch (error) {
         if (!/提案摘要和规格内容不能为空|提案不是有效 JSON|提案缺少字符串字段/.test(error.message)) throw error
         event({ type: 'repairing', text: '模型首次提案不完整，正在请求可审阅版本…' })
@@ -189,7 +203,7 @@ export class AiController {
         signal.throwIfAborted()
         final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
         if (final?.stopReason === 'error' || final?.stopReason === 'aborted') throw new Error(final.errorMessage || 'AI 请求失败')
-        result = this.proposals.add(project, snapshot, job.session.getLastAssistantText())
+        result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride })
       }
       event({ type: 'completed', proposalId: result.proposalId })
       return result
