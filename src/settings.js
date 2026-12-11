@@ -1,4 +1,5 @@
-import { call } from './api.js'
+import { call, desktop } from './api.js'
+import { open } from '@tauri-apps/plugin-dialog'
 import { el, button, field, notice } from './ui.js'
 
 export function createSettings({ onSaved }) {
@@ -20,11 +21,19 @@ export function createSettings({ onSaved }) {
   const skills = field('Skill 路径（每行一个文件或目录）', {
     tag: 'textarea', placeholder: '/path/to/skills\n/path/to/SKILL.md',
   })
+  const directory = field('生成项目默认保存目录', { placeholder: '每批用例将在此目录下新建独立项目' })
+  const pick = button('选择项目保存目录', async () => {
+    try {
+      if (!desktop) return feedback.set('浏览器模式请直接填写绝对目录路径。')
+      const selected = await open({ directory: true, multiple: false, defaultPath: directory.input.value || undefined })
+      if (typeof selected === 'string') { directory.input.value = selected; dirty = true }
+    } catch (error) { feedback.set(error, 'bad') }
+  })
   const save = button('保存设置', null, 'primary')
   save.type = 'submit'
   const feedback = notice()
   form.append(provider.wrapper, model.wrapper, baseUrl.wrapper, apiKey.wrapper, keyHint,
-    clearLabel, skills.wrapper, save, feedback.node)
+    clearLabel, skills.wrapper, directory.wrapper, pick, save, feedback.node)
   root.append(heading, form)
   let dirty = false
   let loaded = false
@@ -40,6 +49,7 @@ export function createSettings({ onSaved }) {
       ? 'API Key 已保存；留空保留现有密钥。密钥不会回传到界面。'
       : 'API Key 保存在本机设置中。也可使用 Pi 已配置的凭据。'
     skills.input.value = (settings.skillPaths || []).join('\n')
+    directory.input.value = settings.projectsDirectory || ''
     dirty = false
   }
 
@@ -65,6 +75,7 @@ export function createSettings({ onSaved }) {
       baseUrl: baseUrl.input.value.trim(),
       skillPaths: skills.input.value.split('\n').map((value) => value.trim()).filter(Boolean),
       clearApiKey: clearKey.checked,
+      projectsDirectory: directory.input.value.trim(),
     }
     if (apiKey.input.value.trim()) settings.apiKey = apiKey.input.value.trim()
     try {

@@ -21,15 +21,16 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
     assert.deepEqual(await js('__calls.find(call => call.command === "ai_settings_save").args.settings.skillPaths'), ['/skills'])
 
     await js(`__click('Skill 生成')`)
-    await waitFor('document.querySelector(".workspace-view:not([hidden]) .ai-form select").options.length === 2')
-    assert.equal(await js('document.querySelector(".workspace-view:not([hidden]) .ai-form select").value'), '/skills/SKILL.md', 'code-test-design is selected by default')
+    await waitFor('document.querySelector(".legacy-generator .ai-form select").options.length === 2')
+    assert.equal(await js('document.querySelector(".legacy-generator .ai-form select").value'), '/skills/SKILL.md', 'code-test-design is selected by default')
     await js(`{
-      const root = document.querySelector('.workspace-view:not([hidden])');
+      const root = document.querySelector('.legacy-generator');
+      root.open = true;
       root.querySelector('textarea').value = '根据 Skill 覆盖首页';
       __submit(root);
     }`)
-    await waitFor('!document.querySelector(".workspace-view:not([hidden]) .proposal").hidden')
-    const output = await js('document.querySelector(".workspace-view:not([hidden]) .stream-output").textContent')
+    await waitFor('!document.querySelector(".legacy-generator .proposal").hidden')
+    const output = await js('document.querySelector(".legacy-generator .stream-output").textContent')
     for (const text of ['custom / configured-model', '读取文件：src/views/survey.vue', '正在整理最终提案', '正在分析 Skill…']) assert.ok(output.includes(text), output)
     assert.equal(await js('__calls.find(call => call.command === "ai_generate").args.request.skillPath'), '/skills/SKILL.md')
     assert.ok((await js('document.querySelector(".proposal-diff").textContent')).includes('+ it("case", () => cy.get(".new"))'))
@@ -66,9 +67,9 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
 
     // Invalid parser output remains reviewable but can never be applied from the UI.
     await js(`__click('Skill 生成'); __proposal.validation = {ok: false, error: '不支持的命令'};
-      __submit(document.querySelector('.workspace-view:not([hidden])'))`)
-    await waitFor('document.querySelector(".workspace-view:not([hidden]) .proposal .bad")?.textContent.includes("不支持的命令")')
-    assert.equal(await js(`[...document.querySelectorAll('.workspace-view:not([hidden]) .proposal button')].find(node => node.textContent === '应用用例修改').disabled`), true)
+      __submit(document.querySelector('.legacy-generator'))`)
+    await waitFor('document.querySelector(".legacy-generator .proposal .bad")?.textContent.includes("不支持的命令")')
+    assert.equal(await js(`[...document.querySelectorAll('.legacy-generator .proposal button')].find(node => node.textContent === '应用用例修改').disabled`), true)
     assert.deepEqual(browser.exceptions, [])
   } finally { await browser.close() }
 })
@@ -81,19 +82,20 @@ test('AI cancellation discards the returned proposal', { timeout: 20000 }, async
     await js(`document.querySelector('input[aria-label="项目目录"]').value = '/project'; __click('打开')`)
     await waitFor('document.querySelectorAll(".spec input").length === 1')
     await js(`__click('Skill 生成')`)
-    await waitFor('document.querySelector(".workspace-view:not([hidden]) .ai-form select").options.length === 2')
+    await waitFor('document.querySelector(".legacy-generator .ai-form select").options.length === 2')
     await js(`{
-      const root = document.querySelector('.workspace-view:not([hidden])');
+      const root = document.querySelector('.legacy-generator');
+      root.open = true;
       root.querySelector('select').value = '/skills/SKILL.md';
       root.querySelector('textarea').value = '生成测试';
       __holdAi = true;
       __submit(root);
     }`)
     await waitFor('Boolean(window.__finishAi)')
-    await js(`__click('取消 AI')`)
+    await js(`__click('取消 AI', document.querySelector('.legacy-generator'))`)
     await waitFor('__calls.some(call => call.command === "ai_cancel")')
-    await waitFor('document.querySelector(".workspace-view:not([hidden]) .form-notice").textContent.includes("已取消")')
-    assert.equal(await js('document.querySelector(".workspace-view:not([hidden]) .proposal").hidden'), true)
+    await waitFor('document.querySelector(".legacy-generator .form-notice").textContent.includes("已取消")')
+    assert.equal(await js('document.querySelector(".legacy-generator .proposal").hidden'), true)
     assert.equal(await js('__calls.find(call => call.command === "ai_cancel").args.id === __calls.find(call => call.command === "ai_generate").args.request.id'), true)
     assert.deepEqual(browser.exceptions, [])
   } finally { await browser.close() }

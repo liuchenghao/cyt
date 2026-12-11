@@ -150,13 +150,17 @@
 
 - 导航包含运行、Skill 生成和设置；保留项目选择、逐条运行和实时计数。
 - 使用 `@earendil-works/pi-ai`、`pi-agent-core`、`pi-coding-agent` 的实际 SDK，通过本地 Node JSON Lines 服务通信。
-- 设置支持提供商、模型、OpenAI 兼容地址、API Key 和 Skill 路径。密钥保存在本机权限为 0600 的设置文件中，接口只返回是否已保存。
-- 生成前选择项目与 Skill；运行日志中每条用例提供 AI 调整入口，支持流式输出和取消。
+- 设置支持提供商、模型、OpenAI 兼容地址、API Key、Skill 路径和生成项目默认保存目录。密钥保存在本机权限为 0600 的设置文件中，接口只返回是否已保存。
+- 生成页默认提供“链接探测页面”和“本地链接 + 项目代码”。链接模式无需先打开项目或运行用例；代码模式读取左侧选择的项目。默认选择 `code-test-design` Skill。
+- 输入 HTTP(S) 链接后在独立系统 WebView 中等待页面加载，读取标题、DOM 和链接。探测窗口保留，可登录后重新探测，不影响运行中的被测页面。
+- 每次生成一批规格，逐文件展示源码和运行器语法检查结果。检查通过后按目录保存为独立 Cypress 项目，含配置、`cypress/e2e/` 下的规格及 `.cypress-tauri-project.json` 批次信息；不覆盖同名目录。
+- 默认保存目录为 `~/.cypress-tauri/projects`，可在设置中修改，也可为单批次另选目录。保存后可直接打开到运行页。
+- 原有“在当前项目内生成单个规格”入口保留；运行日志中每条用例提供 AI 调整入口，支持流式输出和取消。
 - 调整前在命令边界确认暂停；读取到的当前页面与用户指定的页面上下文一起传入，继续运行由用户明确操作。
 - 返回完整规格修改建议与可选页面脚本，展示差异及源码；规格通过运行器解析检查后才允许保存。
 - 保存检查原文件是否发生变化并备份；页面脚本单独审阅、单独执行。AI 会话工具只允许读取项目及所选 Skill。
-- 当前页面读取和脚本执行只支持系统 WebView，切换到外部浏览器时明确报错，避免操作先前保留的页面。
+- 当前运行会话的页面读取和脚本执行只支持系统 WebView；生成页链接探测使用独立 WebView，不依赖运行会话选择的浏览器。
 - 保存不会替换当前运行已解析的命令；结束当前运行后重跑该用例，才读取新规格。
 - 开发环境需 Node.js 22 和 `npm install`。当前桌面壳从源码目录启动 `ai/service.mjs`，独立分发时仍需打包 Node 服务及其依赖。
-- 验证命令：`node --test ai/service.test.mjs src/tests/*.test.mjs`、`npm run build`、`cargo test -p cypress-tauri --lib`、`cargo test -p cypress-core`。
+- 验证命令：`npm test`、`npm run build`、`cargo test -p cypress-tauri --lib`、`cargo test -p cypress-core`。桌面集成验证使用 `npm run test:desktop`，覆盖无运行会话时的链接探测、生成、保存、打开和执行，以及暂停调整流程。
 - 服务协议、认证、Skill 发现与备份位置见 [ai/README.md](ai/README.md)。

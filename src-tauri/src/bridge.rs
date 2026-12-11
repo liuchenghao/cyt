@@ -40,6 +40,7 @@ pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Val
         }
         "ai_page_context" => page_context(state),
         "ai_page_apply" => apply_page(state, args["script"].as_str().ok_or("缺少页面脚本")?),
+        "probe_page_url" => probe_page(state, args.get("url").and_then(Value::as_str).ok_or("缺少页面链接")?),
         name if name.starts_with("ai_") => {
             let payload = args.get("request").unwrap_or(args).clone();
             ai_dispatch(state, name, payload)

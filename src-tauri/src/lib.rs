@@ -1,3 +1,5 @@
+mod probe;
+use probe::*;
 mod webview;
 mod bridge;
 mod windows;
@@ -406,7 +408,8 @@ pub fn run() {
             run_specs,
             stop_run, pause_run, resume_run,
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
-            ai_apply, ai_cancel, ai_page_context, ai_page_apply
+            ai_apply, ai_cancel, ai_page_context, ai_page_apply,
+            probe_page_url, ai_project_generate, ai_project_save
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<Arc<AppState>>() {

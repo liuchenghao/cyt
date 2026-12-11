@@ -102,6 +102,12 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
             return Err("提案未通过运行器语法检查，请重新生成".into());
         }
     }
+    if command == "ai_project_save" {
+        let id = args["projectId"].as_str().ok_or("缺少项目提案 ID")?;
+        if !state.ai.validated.lock().map_err(|e| e.to_string())?.contains(id) {
+            return Err("项目规格未通过运行器语法检查，不能保存".into());
+        }
+    }
     if command == "ai_adjust" {
         ensure_editable(state)?;
         if let Ok(context) = page_context(state) {
@@ -109,6 +115,11 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         }
     }
     let mut result = state.ai.request(state, command, args)?;
+    if command == "ai_project_save" {
+        if let Some(id) = result["projectId"].as_str() {
+            state.ai.validated.lock().map_err(|e| e.to_string())?.remove(id);
+        }
+    }
     if matches!(command, "ai_generate" | "ai_adjust") {
         let source = result["updated"].as_str().ok_or("AI 没有返回规格内容")?;
         let validation = cypress_core::validate_spec(source);
@@ -120,6 +131,27 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
                 result["validation"] = json!({"ok":true,"tests":tests});
             }
             Err(error) => { result["validation"] = json!({"ok":false,"error":error}); }
+        }
+    }
+    if command == "ai_project_generate" {
+        let files = result["files"].as_array().ok_or("项目未包含文件")?;
+        let mut checks = Vec::new();
+        let mut ok = true;
+        for file in files {
+            let path = file["path"].as_str().unwrap_or("");
+            if path.contains(".cy.") {
+                match cypress_core::validate_spec(file["content"].as_str().unwrap_or("")) {
+                    Ok(tests) => checks.push(json!({"path":path,"ok":true,"tests":tests})),
+                    Err(error) => { ok = false; checks.push(json!({"path":path,"ok":false,"error":error})); }
+                }
+            }
+        }
+        ok = ok && !checks.is_empty();
+        result["validation"] = json!({"ok":ok,"files":checks});
+        if ok {
+            if let Some(id) = result["projectId"].as_str() {
+                state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.to_owned());
+            }
         }
     }
     Ok(result)
@@ -191,4 +223,13 @@ pub(super) async fn ai_apply(state: State<'_, Arc<AppState>>, request: Value) ->
 #[tauri::command]
 pub(super) async fn ai_cancel(state: State<'_, Arc<AppState>>, id: String) -> Reply {
     request(Arc::clone(state.inner()), "ai_cancel", json!({"id":id})).await
+}
+
+#[tauri::command]
+pub(super) async fn ai_project_generate(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
+    self::request(Arc::clone(state.inner()), "ai_project_generate", request).await
+}
+#[tauri::command]
+pub(super) async fn ai_project_save(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
+    self::request(Arc::clone(state.inner()), "ai_project_save", request).await
 }

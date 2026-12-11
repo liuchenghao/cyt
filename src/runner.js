@@ -57,10 +57,10 @@ function specParts(spec) {
 }
 
 function renderProject(info) {
+  if (!baseInput.value || state.project?.root !== info.root) baseInput.value = info.baseUrl || ''
   state.project = info
   projectInput.value = info.root
   projectInput.title = info.root
-  if (!baseInput.value) baseInput.value = info.baseUrl || ''
   specs.replaceChildren()
   for (const spec of info.specs) {
     const row = el('label', 'spec')
@@ -471,6 +471,10 @@ function rerun({ spec, test }) {
 return {
   getContext: () => ({ ...state, project: state.project?.root || '', browser: browserSelect.value }),
   pause, resume, rerun,
+  openProject: async path => {
+    if (state.running) throw new Error('请先结束当前运行，再打开生成的项目。')
+    await choose(path)
+  },
   refreshProject: async () => {
     if (!state.project) return
     const selected = new Set(selectedSpecs())

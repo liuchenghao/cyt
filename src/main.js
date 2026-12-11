@@ -2,6 +2,7 @@ import { el, button } from './ui.js'
 import { createRunner } from './runner.js'
 import { createSettings } from './settings.js'
 import { createAiWorkbench } from './ai-workbench.js'
+import { createProjectGenerator } from './project-generator.js'
 import './workspace.css'
 
 const app = document.querySelector('#app')
@@ -14,6 +15,7 @@ shell.append(side, workspace)
 app.replaceChildren(shell)
 
 let generator
+let legacyGenerator
 let adjuster
 let settings
 let projectRoot = ''
@@ -45,13 +47,16 @@ const runner = createRunner({
     if (projectRoot !== info.root) {
       projectRoot = info.root
       generator?.projectChanged()
+      legacyGenerator?.projectChanged()
       adjuster?.projectChanged()
     }
     projectLabel.textContent = info.root
     generator?.loadSkills()
+    legacyGenerator?.loadSkills()
   },
   onState() {
     generator?.sync()
+    legacyGenerator?.sync()
     adjuster?.sync()
   },
 })
@@ -59,11 +64,14 @@ const runner = createRunner({
 const generationRoot = el('section', 'workspace-view')
 generationRoot.hidden = true
 const generationHeader = el('header', 'view-heading')
-generationHeader.append(el('h1', null, '根据 Skill 生成用例'),
-  el('p', 'muted', '选择 Skill 并描述测试流程；生成后审阅差异，再保存到当前项目。'))
-const projectLabel = el('p', 'project-label', '请先在运行页打开一个项目。')
-generator = createAiWorkbench({ mode: 'generate', runner })
-generationRoot.append(generationHeader, projectLabel, generator.root)
+generationHeader.append(el('h1', null, '生成测试项目'),
+  el('p', 'muted', '通过页面链接或结合本地项目代码生成用例；每批用例审阅后保存为独立项目。'))
+const projectLabel = el('p', 'project-label', '链接模式无需先打开项目；结合代码时请在左侧打开本地项目。')
+generator = createProjectGenerator({ runner, onOpen: () => navigate('run') })
+legacyGenerator = createAiWorkbench({ mode: 'generate', runner })
+const legacy = el('details', 'legacy-generator')
+legacy.append(el('summary', null, '在当前项目内生成单个规格'), legacyGenerator.root)
+generationRoot.append(generationHeader, projectLabel, generator.root, legacy)
 adjuster = createAiWorkbench({
   mode: 'adjust', runner,
   onRerun: async (target) => { navigate('run'); await runner.rerun(target) },
@@ -71,6 +79,7 @@ adjuster = createAiWorkbench({
 drawer.append(adjuster.root)
 settings = createSettings({ onSaved() {
   generator.loadSkills(true)
+  legacyGenerator.loadSkills(true)
   adjuster.loadSkills(true)
 } })
 workspace.append(generationRoot, settings.root)

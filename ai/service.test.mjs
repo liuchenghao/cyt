@@ -288,4 +288,11 @@ test('actual three Pi SDKs use custom OpenAI SSE endpoint with only confined rea
   await assert.rejects(read.execute('bad', { path: '/etc/passwd' }), /超出/)
   const guard = await session.agent.beforeToolCall({ toolCall: { name: 'bash' } })
   assert.equal(guard.block, true)
+  const linkSession = await createPiSession({ project: f.project, skillPath: f.skillPath,
+    includeProject: false, projectMode: true, settings: controller.settings.read(), signal: new AbortController().signal })
+  t.after(() => linkSession.dispose())
+  const linkRead = linkSession.agent.state.tools.find(tool => tool.name === 'project_read')
+  await assert.rejects(linkRead.execute('source-denied', { path: path.join(f.project, f.spec) }), /超出/)
+  const skill = await linkRead.execute('skill-allowed', { path: f.skillPath })
+  assert.match(skill.content[0].text, /使用 cy.get/)
 })

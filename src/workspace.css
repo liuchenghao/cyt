@@ -45,6 +45,11 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .ai-adjust { color: var(--run); font-size: 12px; padding: 2px 8px; white-space: nowrap; }
 .case { grid-template-columns: 3px 22px 36px minmax(0, 1fr) auto auto; }
 
+.legacy-generator { margin-top: 24px; }
+.legacy-generator > summary { cursor: pointer; color: var(--muted); margin-bottom: 16px; }
+.project-proposal, .project-files { display: grid; gap: 14px; }
+.project-proposal > button { justify-self: start; }
+
 @media (max-width: 800px) {
   .workspace-view { padding: 16px; }
   .source-columns { grid-template-columns: 1fr; }

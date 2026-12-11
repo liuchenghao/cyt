@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 
 export const defaultSettings = Object.freeze({
   provider: '', model: '', baseUrl: '', skillPaths: [], apiKey: '',
+  projectsDirectory: path.join(os.homedir(), '.cypress-tauri', 'projects'),
 })
 
 export function aiHome() {
@@ -39,6 +40,10 @@ export class SettingsStore {
     if (next.baseUrl) {
       const url = new URL(next.baseUrl)
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('baseUrl 必须为无内嵌凭据的 HTTP(S) 地址')
+    }
+    if ('projectsDirectory' in patch) {
+      if (typeof patch.projectsDirectory !== 'string' || !patch.projectsDirectory.trim() || patch.projectsDirectory.length > 4096) throw new Error('请填写生成项目保存目录')
+      next.projectsDirectory = path.resolve(patch.projectsDirectory.trim())
     }
     if ('skillPaths' in patch) {
       if (!Array.isArray(patch.skillPaths) || patch.skillPaths.length > 100 || patch.skillPaths.some(p => typeof p !== 'string' || !p.trim())) {

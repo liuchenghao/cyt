@@ -1,7 +1,8 @@
 import { SettingsStore } from './settings.mjs'
 import { discoverSkills, projectRoot, readSpec } from './files.mjs'
 import { ProposalStore } from './proposals.mjs'
-import { createPiSession, proposalPrompt } from './pi-session.mjs'
+import { createPiSession, proposalPrompt, projectPrompt } from './pi-session.mjs'
+import { GeneratedProjectStore, pageUrl } from './projects.mjs'
 
 function abortable(promise, signal) {
   signal.throwIfAborted()
@@ -16,6 +17,7 @@ export class AiController {
   constructor({ home, createSession = createPiSession, emit = () => {}, timeoutMs = 180000 } = {}) {
     this.settings = new SettingsStore(home)
     this.proposals = new ProposalStore(this.settings.home)
+    this.projects = new GeneratedProjectStore()
     this.createSession = createSession
     this.emit = emit
     this.timeoutMs = timeoutMs
@@ -28,7 +30,9 @@ export class AiController {
     switch (name) {
       case 'ai_settings_get': return this.settings.public()
       case 'ai_settings_save': return this.settings.save(args.settings || args)
-      case 'ai_skills': return discoverSkills(args.project, this.settings.read().skillPaths)
+      case 'ai_skills': return discoverSkills(args.project || process.cwd(), this.settings.read().skillPaths)
+      case 'ai_project_save': return this.projects.save({ ...args, destination: args.destination || this.settings.read().projectsDirectory })
+      case 'ai_project_generate': return this.projectGenerate(args, args.id ?? transportId)
       case 'ai_apply': return this.proposals.apply(args)
       case 'ai_cancel': return this.cancel(args.requestId ?? args.id)
       case 'ai_generate': case 'ai_adjust': return this.propose(name, args, args.id ?? transportId)
@@ -45,6 +49,83 @@ export class AiController {
       if (job.session) void Promise.resolve(job.session.abort()).catch(() => {})
     }
     return { cancelled }
+  }
+
+  async projectGenerate(args, id) {
+    if (!['string', 'number'].includes(typeof id) || String(id).length > 200) throw new Error('AI 请求需要唯一 id')
+    if (typeof args.instruction !== 'string' || !args.instruction.trim() || args.instruction.length > 50000) throw new Error('请填写项目生成要求（最多 50000 字符）')
+    if (!['url', 'project'].includes(args.source)) throw new Error('请选择链接或项目代码生成模式')
+    const source = args.source
+    if (source === 'project' && !args.project) throw new Error('本地链接与项目代码模式需要项目目录')
+    const project = source === 'project' ? projectRoot(args.project) : process.cwd()
+    const url = pageUrl(args.url)
+    if (!args.pageContext || typeof args.pageContext !== 'object' || typeof args.pageContext.html !== 'string' || !args.pageContext.html.trim()) throw new Error('请先探测页面，再生成用例')
+    pageUrl(args.pageContext.url)
+    if (JSON.stringify(args.pageContext).length > 200000) throw new Error('页面探测内容过长')
+    const settings = this.settings.read()
+    const skills = discoverSkills(project, settings.skillPaths)
+    const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
+      : skills.find(item => item.name === 'code-test-design')
+    if (!skill) throw new Error('生成项目用例前请选择 Skill')
+    const job = { id, controller: new AbortController(), session: null }
+    const key = String(id)
+    if (this.active.has(key)) throw new Error('相同 id 的 AI 请求正在运行')
+    if (this.active.size >= 4) throw new Error('最多同时运行 4 个 AI 请求')
+    const signal = job.controller.signal
+    this.active.set(key, job)
+    const timer = setTimeout(() => job.controller.abort(new Error('AI 请求超时')), this.timeoutMs)
+    timer.unref?.()
+    let unsubscribe = () => {}
+    const event = data => this.emit({ event: 'ai-event', data: { ...data, id } })
+    try {
+      event({ type: 'started', spec: '', test: '项目生成' })
+      const creating = Promise.resolve().then(() => this.createSession({ project, settings, skillPath: skill.path, includeProject: source === 'project', projectMode: true, signal }))
+      void creating.then(session => { if (signal.aborted) session.dispose() }, () => {})
+      job.session = await abortable(creating, signal)
+      signal.throwIfAborted()
+      if (job.session.model) event({ type: 'model', provider: job.session.model.provider, model: job.session.model.id })
+      unsubscribe = job.session.subscribe(value => {
+        if (signal.aborted) return
+        if (value.type === 'message_update' && value.assistantMessageEvent?.type === 'text_delta') event({ type: 'text_delta', text: value.assistantMessageEvent.delta })
+        else if (value.type === 'tool_execution_start' || value.type === 'tool_execution_end') event({ type: value.type, toolName: value.toolName, path: value.args?.path, isError: value.isError || false })
+      })
+      await abortable(job.session.prompt(projectPrompt({ ...args, url }, skill)), signal)
+      signal.throwIfAborted()
+      const checkFinal = () => {
+        const message = [...(job.session.messages || [])].reverse().find(item => item.role === 'assistant')
+        if (['error', 'aborted'].includes(message?.stopReason)) throw new Error(message.errorMessage || 'AI 请求失败')
+        if (message?.stopReason === 'length') throw new Error('AI 输出达到长度限制，请缩小生成范围')
+        return message
+      }
+      if (checkFinal()?.stopReason === 'toolUse') {
+        event({ type: 'finalizing', text: '已结束读取，正在整理项目文件…' })
+        job.session.setActiveToolsByName([])
+        await abortable(job.session.prompt('读取结束。禁止调用工具，只返回完整 JSON 项目提案 {projectName,summary,files}；files 至少包含一个 cypress/e2e/*.cy.js 规格。依据已确认的页面和代码设计断言，未确认点写入 summary。'), signal)
+        signal.throwIfAborted()
+        checkFinal()
+      }
+      const metadata = { baseUrl: url, source, sourceProject: source === 'project' ? project : '', pageContext: args.pageContext }
+      let result
+      try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }
+      catch (error) {
+        event({ type: 'repairing', text: '项目提案不完整，正在请求可保存版本…' })
+        job.session.setActiveToolsByName?.([])
+        await abortable(job.session.prompt(`上次提案格式错误：${error.message}。只返回唯一 JSON 项目提案 {projectName,summary,files}。files 必须包含至少一个完整的 cypress/e2e/*.cy.js 文件；不要解释，不要 Markdown，不要调用工具。`), signal)
+        signal.throwIfAborted()
+        checkFinal()
+        result = this.projects.add(job.session.getLastAssistantText(), metadata)
+      }
+      event({ type: 'completed', projectId: result.projectId })
+      return result
+    } catch (error) {
+      const reason = signal.aborted ? signal.reason : error
+      let message = reason?.message || String(reason)
+      if (settings.apiKey) message = message.replaceAll(settings.apiKey, '[redacted]')
+      event({ type: signal.aborted ? 'cancelled' : 'error', text: message })
+      throw new Error(message)
+    } finally {
+      clearTimeout(timer); unsubscribe(); job.session?.dispose(); this.active.delete(key)
+    }
   }
 
   async propose(command, args, id) {

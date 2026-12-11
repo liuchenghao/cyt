@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
@@ -14,18 +14,25 @@ const original = "describe('smoke', () => { it('title', () => { cy.visit('/'); c
 const updated = original.replace('1500', '50')
 const proposal = { summary: '缩短示例等待', specPath: spec, original, updated, pageScript: "document.body.dataset.aiAdjusted = 'yes'" }
 const modelRequests = []
+let invalidProject = false
+const projectDraft = { projectName: '页面批次', summary: '依据探测标题设计', files: [{path: 'cypress/e2e/page.cy.js', content: updated}] }
 const server = http.createServer((request, response) => {
   if (request.method === 'GET') {
     response.writeHead(200, { 'content-type': 'text/html' })
-    return response.end('<!doctype html><html><body><h1>Kitchen</h1></body></html>')
+    return response.end('<!doctype html><html><body><h1>Kitchen</h1><input type="password" value="private-password"><input type="hidden" value="private-token"></body></html>')
   }
   let body = ''
   request.on('data', data => { body += data })
   request.on('end', () => {
-    modelRequests.push(JSON.parse(body))
+    const input = JSON.parse(body)
+    modelRequests.push(input)
+    const generatingProject = JSON.stringify(input.messages).includes('请生成一批可审阅的 Cypress E2E 测试项目')
+    const output = generatingProject ? invalidProject
+      ? { ...projectDraft, files: [{path:'cypress/e2e/bad.cy.js',content:'this is not Cypress'}] }
+      : projectDraft : proposal
     response.writeHead(200, { 'content-type': 'text/event-stream' })
     const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'smoke', object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
-    response.write(chunk({ role: 'assistant', content: JSON.stringify(proposal) }, null))
+    response.write(chunk({ role: 'assistant', content: JSON.stringify(output) }, null))
     response.end(chunk({}, 'stop') + 'data: [DONE]\n\n')
   })
 })
@@ -65,6 +72,31 @@ try {
   assert.equal('apiKey' in settings, false)
   const skills = await call('ai_skills', { project })
   assert.equal(skills.length, 2)
+  // Link generation must work before any runner session exists (the reported UI failure).
+  const probed = await call('probe_page_url', { url: endpoint })
+  assert.match(probed.html, /Kitchen/)
+  assert.equal(JSON.stringify(probed).includes('private-password'), false)
+  assert.equal(JSON.stringify(probed).includes('private-token'), false)
+  const projectRequest = {id:'desktop-project',source:'url',url:endpoint,instruction:'根据标题生成本批次用例',pageContext:probed}
+  const batch = await call('ai_project_generate', {request:projectRequest})
+  assert.equal(batch.validation.ok, true, JSON.stringify(batch.validation))
+  const savedBatch = await call('ai_project_save', {request:{projectId:batch.projectId,destination:path.join(temporary,'batches'),projectName:'batch-1'}})
+  const savedInfo = await call('open_project', {path:savedBatch.projectPath})
+  assert.deepEqual(savedInfo.specs, ['cypress/e2e/page.cy.js'])
+  assert.equal(savedInfo.baseUrl, endpoint + '/')
+  assert.equal(JSON.parse(await readFile(path.join(savedBatch.projectPath,'.cypress-tauri-project.json'),'utf8')).source, 'url')
+  const batchRun = await call('run_specs', {request:{project:savedBatch.projectPath,specs:savedInfo.specs,browser:'webview://tauri',headless:false,keepOpen:true}})
+  assert.equal(batchRun.passed, 1, JSON.stringify(batchRun))
+  assert.equal(batchRun.failed, 0, JSON.stringify(batchRun))
+  const codeBatch = await call('ai_project_generate', {request:{...projectRequest,id:'desktop-code',source:'project',project}})
+  assert.equal(codeBatch.validation.ok, true)
+  assert.equal(codeBatch.sourceProject, await realpath(project))
+  invalidProject = true
+  const invalid = await call('ai_project_generate', {request:{...projectRequest,id:'desktop-bad'}})
+  assert.equal(invalid.validation.ok, false)
+  await assert.rejects(call('ai_project_save', {request:{projectId:invalid.projectId,destination:temporary,projectName:'must-not-save'}}), /语法检查/)
+  invalidProject = false
+  console.log('PASS: direct link probe without a runner session → real Pi SDK → batch project → save/load/run: 1 passed, 0 failed; code mode and invalid-spec save gate verified')
   const running = call('run_specs', { request: { project, specs: [spec], browser: 'webview://tauri', headless: false, baseUrl: endpoint, keepOpen: true } })
   // Attach rejection immediately while waiting for the pause boundary.
   let runError
@@ -78,9 +110,10 @@ try {
   const result = await call('ai_adjust', { request })
   assert.equal(result.validation.ok, true, JSON.stringify(result.validation))
   assert.equal(result.updated, updated)
-  assert.equal(modelRequests[0].model, 'mock-model', 'desktop settings select the model used by the real Pi request')
-  assert.match(JSON.stringify(modelRequests[0].messages), /保留用户指定页面说明/)
-  assert.match(JSON.stringify(modelRequests[0].messages), /currentPage/)
+  const adjustRequest = modelRequests.find(input => JSON.stringify(input.messages).includes('保留用户指定页面说明'))
+  assert.equal(adjustRequest.model, 'mock-model', 'desktop settings select the model used by the real Pi request')
+  assert.match(JSON.stringify(adjustRequest.messages), /保留用户指定页面说明/)
+  assert.match(JSON.stringify(adjustRequest.messages), /currentPage/)
   const applied = await call('ai_apply', { request: { project, proposalId: result.proposalId } })
   assert.equal(await readFile(applied.backupPath, 'utf8'), original)
   assert.equal(await readFile(path.join(project, spec), 'utf8'), updated)

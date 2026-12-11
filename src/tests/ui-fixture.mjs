@@ -1,7 +1,7 @@
 export const fixture = `
 (() => {
   window.__calls = [];
-  window.__settings = { provider: 'openai', model: 'test-model', baseUrl: '', hasApiKey: true, skillPaths: ['/skills'] };
+  window.__settings = { provider: 'openai', model: 'test-model', baseUrl: '', hasApiKey: true, skillPaths: ['/skills'], projectsDirectory: '/generated' };
   window.__proposal = { proposalId: 'proposal-1', summary: '更新断言', specPath: 'cypress/e2e/home.cy.js',
     original: 'it("case", () => cy.get(".old"))', updated: 'it("case", () => cy.get(".new"))',
     pageScript: 'document.body.dataset.adjusted = "yes"', validation: { ok: true, tests: ['首页 / case'] } };
@@ -33,6 +33,17 @@ export const fixture = `
     else if (command === 'ai_skills') data = [{name: 'code-test-design', path: '/skills/SKILL.md', description: '生成测试'}];
     else if (command === 'run_specs') data = await new Promise(resolve => {window.__finishRun = resolve});
     else if (command === 'pause_run') data = await new Promise(resolve => {window.__finishPause = () => resolve({paused: true})});
+    else if (command === 'probe_page_url') {
+      if (window.__probeError) return new Response(JSON.stringify({ok:false,error:'页面探测超时'}), {status:400});
+      data = {url: args.url, title: 'Kitchen', html: '<h1>Kitchen</h1>'};
+    }
+    else if (command === 'ai_project_generate') {
+      data = {projectId: 'batch-1', projectName: '首页', summary: '首页测试', files: [{path: 'cypress/e2e/home.cy.js', content: 'describe("home",()=>{it("title",()=>{cy.visit("/");cy.get("h1").should("have.text","Kitchen")})})'}], validation: {ok:true, files:[{path:'cypress/e2e/home.cy.js',ok:true,tests:['home / title']}]}};
+      if (window.__invalidProject) data.validation = {ok:false,files:[{path:'cypress/e2e/home.cy.js',ok:false,error:'不支持的命令'}]};
+      window.__emit({event:'ai-event',payload:{id:args.request.id,type:'model',provider:'custom',model:'configured-model'}});
+      if (window.__holdAi) data = await new Promise(resolve => {window.__finishAi = () => resolve(data)});
+    }
+    else if (command === 'ai_project_save') data = {projectPath:'/generated/batch-1',projectId:args.request.projectId};
     else if (command === 'ai_generate' || command === 'ai_adjust') {
       window.__emit({ event: 'ai-event', payload: {id: args.request.id, type: 'model', provider: 'custom', model: 'configured-model'} });
       window.__emit({ event: 'ai-event', payload: {id: args.request.id, type: 'tool_execution_start', toolName: 'project_read', path: 'src/views/survey.vue'} });

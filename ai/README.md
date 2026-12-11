@@ -47,6 +47,8 @@ All commands also accept the same name without `ai_`.
 | `ai_generate` | `{project,instruction,skillPath,spec?,test?,pageContext?,id?}` | Proposal |
 | `ai_adjust` | `{project,spec,instruction,test?,skillPath?,pageContext?,id?}` | Proposal |
 | `ai_apply` | `{project,proposalId}` | `{proposalId,specPath,backupPath,fileChanged,pageScript}` |
+| `ai_project_generate` | `{id,source:"url"\|"project",url,instruction,pageContext,project?,skillPath?}` | Batch project draft |
+| `ai_project_save` | `{projectId,projectName,destination?}` | `{projectId,projectPath,files}` |
 | `ai_cancel` | `{id}` or `{requestId}`; `{}` cancels all | `{cancelled: [clientIds...]}` |
 
 `ai_generate` requires a selected discovered Skill. Its default output path is
@@ -66,12 +68,40 @@ backs up an existing source, and atomically replaces the spec. New specs have
 the proposal. Review or validate `updated` using the runner parser before applying;
 parser validation and rerunning the selected case belong to the caller.
 
+## Batch projects and link probing
+
+The generation page can work without an opened Cypress project or a prior test run.
+Rust command `probe_page_url({url})` opens a separate reusable system WebView, waits for a
+loaded and stable DOM, removes scripts/password/hidden inputs and form values, and returns
+`{url,title,html,links}`. The window stays available for login and reprobes, independently of
+any paused runner window. A redirect is shown as the captured URL. This is page observation;
+it does not crawl every linked route or infer hidden authenticated behavior.
+
+`ai_project_generate` requires this page evidence. URL mode permits reading only the selected
+Skill directory; project mode also permits reading the supplied source directory. Both use
+the same saved model, streaming, cancellation and default `code-test-design` Skill. Drafts
+have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,files}`. Each file is
+`{path,content}` under `cypress/e2e/` with a `.cy.js/.jsx/.ts/.tsx` suffix; the host generates
+`cypress.config.js` so the requested URL and spec discovery pattern stay consistent. Rust
+adds `{validation:{ok,files:[{path,ok,tests?,error?}]}}` after parsing every spec and rejects
+saving if any spec is invalid.
+
+`ai_project_save` consumes a reviewed, validated draft and creates a new directory under
+`destination` (or the settings default). Existing directories are never overwritten. Every
+batch has its own configuration, grouped specification files, and `.cypress-tauri-project.json`
+with creation time and source metadata. Project drafts are limited to 50 input files and
+2 MiB of specification content. Unsaved drafts expire on service restart. The UI offers
+opening a saved batch in the runner and preserves the original single-file generation flow
+under a collapsed section.
+
 ## Settings and authentication
 
 Settings live in `$CYPRESS_TAURI_AI_HOME/settings.json`, defaulting to
 `~/.cypress-tauri/ai/settings.json`; backups live below the same directory. Settings
 writes use mode 0600 and atomic rename. The API never returns the stored `apiKey`.
-Fields are `provider`, `model`, `baseUrl`, `apiKey`, and `skillPaths` (absolute path array).
+Fields are `provider`, `model`, `baseUrl`, `apiKey`, `skillPaths` (absolute path array), and
+`projectsDirectory` (default `~/.cypress-tauri/projects`). The settings page supports a directory
+picker; each batch can override the destination at review time.
 An omitted or blank API key preserves the saved key; set `clearApiKey: true` to remove it.
 The Rust host launches `node` from PATH; set `CYPRESS_TAURI_NODE` to an absolute Node
 executable before starting the desktop app if needed.
@@ -114,7 +144,9 @@ For the full desktop bridge + WebView smoke check, build the debug binary, start
 on port 14720, close other Cypress Tauri instances so port 14721 is free, then run
 `npm run test:desktop` from a macOS desktop session. This check launches its own app,
 uses a temporary project/settings directory and local model endpoint, verifies
-pause/context/adjust/parser/apply/backup/page script/resume/rerun/generation, then
+pause/context/adjust/parser/apply/backup/page script/resume/rerun/generation, plus independent
+link probing before any test session, batch generation in both modes, invalid-batch blocking,
+project saving/loading and a passing run of the saved specs, then
 closes only the process it launched and removes its temporary files.
 
 The current host runs the service from this source checkout and requires Node plus

@@ -18,9 +18,8 @@ export async function call(command, args) {
   } catch {
     throw new Error('命令通道没有就绪。请等 Cypress Tauri 窗口启动后再刷新。')
   }
-  if (!response.ok) throw new Error(`命令通道响应失败 (${response.status})`)
   const body = await response.json()
-  if (!body.ok) throw new Error(body.error || '调用失败')
+  if (!response.ok || !body.ok) throw new Error(body.error || `命令通道响应失败 (${response.status})`)
   return body.data
 }
 

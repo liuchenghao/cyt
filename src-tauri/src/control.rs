@@ -62,7 +62,11 @@ pub(super) fn page_context(state: &AppState) -> Result<Value, String> {
 }
 
 fn require_webview(state: &AppState) -> Result<(), String> {
-    if state.active_browser.lock().map_err(|e| e.to_string())?.as_str() != "webview://tauri" {
+    let active = state.active_browser.lock().map_err(|e| e.to_string())?;
+    if active.is_empty() {
+        return Err("尚无运行中的被测页面。生成用例可在生成页输入链接并探测；调整页面请先使用系统 WebView 运行用例。".into());
+    }
+    if active.as_str() != "webview://tauri" {
         return Err("当前页面读取和调整仅支持系统 WebView；请使用系统 WebView 运行用例".into());
     }
     Ok(())

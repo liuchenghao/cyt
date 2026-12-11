@@ -180,7 +180,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn err(&self, message: &str) -> String {
-        format!("第 {} 行：{message}", self.line())
+        format!("第 {} 行：{message} 附近 {:?}", self.line(), self.rest().chars().take(100).collect::<String>())
     }
 
     fn peek(&self) -> Option<char> {
