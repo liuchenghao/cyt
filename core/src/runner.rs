@@ -4,6 +4,8 @@ mod assertions;
 mod support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod certificates_tests;
 use cases::*;
 use commands::*;
 use assertions::*;
@@ -67,6 +69,7 @@ pub struct Until {
 
 struct HeldSession {
     browser: PathBuf,
+    ignore_certificate_errors: bool,
     session: ChromeSession,
 }
 
@@ -86,10 +89,10 @@ impl LiveSession {
         slot.take();
     }
 
-    fn take_for(&self, browser: &Path) -> Option<ChromeSession> {
+    fn take_for(&self, browser: &Path, ignore: bool) -> Option<ChromeSession> {
         let mut slot = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         match slot.take() {
-            Some(held) if held.browser == browser => Some(held.session),
+            Some(held) if held.browser == browser && held.ignore_certificate_errors == ignore => Some(held.session),
             Some(held) => {
                 drop(held);
                 None
@@ -98,10 +101,11 @@ impl LiveSession {
         }
     }
 
-    fn store(&self, browser: &Path, session: ChromeSession) {
+    fn store(&self, browser: &Path, ignore: bool, session: ChromeSession) {
         let mut slot = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         *slot = Some(HeldSession {
             browser: browser.to_path_buf(),
+            ignore_certificate_errors: ignore,
             session,
         });
     }
@@ -113,6 +117,7 @@ pub struct RunOptions {
     pub overrides: HashMap<String, String>,
     pub browser: PathBuf,
     pub headless: bool,
+    pub ignore_certificate_errors: bool,
     pub base_url: Option<String>,
     /// cypress.config.js 里配置的 viewport（宽, 高）。启动浏览器时用它设窗口尺寸，
     /// 替代写死的尺寸，使物理窗口与 CSS 视口一致。
@@ -147,6 +152,7 @@ pub fn probe_browser(browser: &Path) -> Result<String, String> {
         browser,
         true,
         None,
+        false,
         Arc::new(AtomicBool::new(false)),
         Arc::new(Mutex::new(None)),
     )?;
@@ -209,7 +215,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
         if tests.is_empty() { return Err(format!("{spec} 覆盖内容没有可运行用例")); }
     }
     let browser = options.browser.clone();
-    let mut session = if let Some(mut existing) = options.hold.as_ref().and_then(|hold| hold.take_for(&browser)) {
+    let mut session = if let Some(mut existing) = options.hold.as_ref().and_then(|hold| hold.take_for(&browser, options.ignore_certificate_errors)) {
         match existing.prepare_reuse() {
             Ok(()) => existing,
             Err(_) => open_session(&mut options)?,
@@ -283,7 +289,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
     }
     if !summary.cancelled {
         if let Some(hold) = options.hold.take() {
-            hold.store(&browser, session);
+            hold.store(&browser, options.ignore_certificate_errors, session);
         }
     }
     drop(server);
@@ -303,6 +309,7 @@ fn open_session(options: &mut RunOptions) -> Result<ChromeSession, String> {
         &options.browser,
         options.headless,
         options.viewport,
+        options.ignore_certificate_errors,
         Arc::clone(&options.stop),
         Arc::clone(&options.pid),
     )

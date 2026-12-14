@@ -1,5 +1,7 @@
 mod probe;
 use probe::*;
+mod certificates;
+use certificates::*;
 mod webview;
 mod bridge;
 mod windows;
@@ -87,6 +89,8 @@ struct RunRequest {
     overrides: std::collections::HashMap<String, String>,
     browser: String,
     headless: bool,
+    #[serde(default)]
+    ignore_certificate_errors: bool,
     base_url: Option<String>,
     #[serde(default)]
     until_spec: Option<String>,
@@ -163,7 +167,7 @@ fn execute_run(
             .cloned()
             .or_else(|| state.app.lock().ok().and_then(|slot| slot.clone()))
             .ok_or("系统 WebView 需要桌面窗口")?;
-        let (window, reused) = open_aut_window(&handle, request.headless)?;
+        let (window, reused) = open_aut_window(&handle, request.headless, request.ignore_certificate_errors)?;
         if !reused {
             state.live.clear();
         }
@@ -180,7 +184,10 @@ fn execute_run(
     }
     let mut closer = CloseOnDrop(if keep { None } else { aut.clone() });
     let page = aut.map(|window| {
-        Box::new(move |expression: &str| eval_in_window(&window, expression))
+        Box::new(move |expression: &str| {
+            if let Some(error) = navigation_error(&window)? { return Err(error); }
+            eval_in_window(&window, expression)
+        })
             as Box<dyn FnMut(&str) -> Result<Value, String> + Send>
     });
     let until = match (request.until_spec, request.until_test, request.until_command) {
@@ -194,6 +201,7 @@ fn execute_run(
             overrides: request.overrides,
             browser: Path::new(&request.browser).to_path_buf(),
             headless: request.headless,
+            ignore_certificate_errors: request.ignore_certificate_errors,
             viewport: None,
             base_url: request.base_url,
             stop: Arc::clone(&state.stop),
@@ -235,8 +243,8 @@ fn release_page(state: &AppState) {
     }
 }
 
-fn open_aut_window(app: &AppHandle, headless: bool) -> Result<(WebviewWindow, bool), String> {
-    if let Some(existing) = app.get_webview_window("aut") {
+fn open_aut_window(app: &AppHandle, headless: bool, ignore: bool) -> Result<(WebviewWindow, bool), String> {
+    if let Some(existing) = reusable_window(app, "aut", ignore)? {
         reveal(app, &existing, headless)?;
         return Ok((existing, true));
     }
@@ -254,6 +262,7 @@ fn open_aut_window(app: &AppHandle, headless: bool) -> Result<(WebviewWindow, bo
             .title("被测页面")
             .inner_size(1100.0, 800.0)
             .visible(false)
+            .incognito(ignore)
             .on_navigation(|_| true)
             .build()
             .map_err(|err| err.to_string());
@@ -270,6 +279,10 @@ fn open_aut_window(app: &AppHandle, headless: bool) -> Result<(WebviewWindow, bo
     let window = receiver
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| "创建 WebView 超时".to_string())??;
+    if let Err(error) = install_certificate_policy(&window, ignore) {
+        let _ = window.destroy();
+        return Err(error);
+    }
     Ok((window, false))
 }
 
@@ -359,6 +372,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             overrides: Default::default(),
             browser: PathBuf::from(browser.path),
             headless,
+            ignore_certificate_errors: false,
             viewport: info.viewport,
             base_url: None,
             stop: Arc::new(AtomicBool::new(false)),

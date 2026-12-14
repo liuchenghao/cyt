@@ -205,6 +205,7 @@ impl ChromeSession {
         browser: &Path,
         headless: bool,
         viewport: Option<(u32, u32)>,
+        ignore_certificate_errors: bool,
         stop: Arc<AtomicBool>,
         pid_slot: Arc<Mutex<Option<u32>>>,
     ) -> Result<Self, String> {
@@ -252,6 +253,7 @@ impl ChromeSession {
                 .arg("--password-store=basic")
                 .arg("--use-mock-keychain")
                 .arg(format!("--window-size={win_w},{win_h}"));
+            if ignore_certificate_errors { command.arg("--ignore-certificate-errors"); }
             if headless {
                 command.arg("--headless=new").arg("--disable-gpu");
             }
@@ -298,7 +300,7 @@ impl ChromeSession {
                     script: None,
                 };
                 if firefox {
-                    if let Err(err) = session.start_bidi() {
+                    if let Err(err) = session.start_bidi(ignore_certificate_errors) {
                         return Err(err);
                     }
                 }
@@ -1060,10 +1062,10 @@ fn cookie_text(value: &Value) -> Option<String> {
 }
 
 impl ChromeSession {
-    fn start_bidi(&mut self) -> Result<(), String> {
+    fn start_bidi(&mut self, ignore_certificate_errors: bool) -> Result<(), String> {
         let response = self.call(
             "session.new",
-            json!({ "capabilities": { "alwaysMatch": { "acceptInsecureCerts": true } } }),
+            json!({ "capabilities": { "alwaysMatch": { "acceptInsecureCerts": ignore_certificate_errors } } }),
         )?;
         if let Some(url) = response
             .pointer("/result/capabilities/webSocketUrl")

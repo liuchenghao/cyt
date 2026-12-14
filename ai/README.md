@@ -84,11 +84,23 @@ parser validation and rerunning the selected case belong to the caller.
 ## Batch projects and link probing
 
 The generation page can work without an opened Cypress project or a prior test run.
-Rust command `probe_page_url({url})` opens a separate reusable system WebView, waits for a
+Rust command `probe_page_url({url, ignoreCertificateErrors?: boolean})` opens a separate reusable system WebView, waits for a
 loaded and stable DOM, removes scripts/password/hidden inputs and form values, and returns
 `{url,title,html,links}`. The window stays available for login and reprobes, independently of
 any paused runner window. A redirect is shown as the captured URL. This is page observation;
 it does not crawl every linked route or infer hidden authenticated behavior.
+
+The runner and link probe each offer an independent **ignore HTTPS certificate errors** switch,
+initially off and never persisted. Omitted API options also default to verification. On macOS,
+a per-window WKNavigationDelegate handles server-trust challenges and forwards other callbacks
+to Wry; Chromium uses an isolated process flag and Firefox uses `acceptInsecureCerts` in BiDi.
+Switching policy replaces the window/session; bypass-mode WebViews use a nonpersistent data store,
+so accepted connections cannot carry into strict mode. Switching may require logging in again.
+The main UI, AI service connections and system trust store are unchanged. Other-platform WebView
+bypass is rejected explicitly (Chrome/Firefox can still be used). Enabling bypass weakens connection
+security and is intended only for trusted test environments, not certificate-security assertions.
+`npm run test:certificates` exercises a temporary self-signed HTTPS server through the running desktop
+app: default/off rejects, on succeeds, and off rejects again for probing and all installed browsers.
 
 `ai_project_generate` requires this page evidence. URL mode permits reading only the selected
 Skill directory; project mode also permits reading the supplied source directory. Both use

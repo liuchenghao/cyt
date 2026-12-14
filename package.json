@@ -8,6 +8,7 @@
     "build": "vite build",
     "test": "node --test ai/*.test.mjs src/tests/*.test.mjs",
     "test:desktop": "node src/tests/desktop-smoke.mjs",
+    "test:certificates": "node src/tests/certificates-desktop.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

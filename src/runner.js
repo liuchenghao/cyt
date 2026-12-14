@@ -1,11 +1,11 @@
 import { call, desktop, subscribe } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
 import { el } from './ui.js'
-import { createRunnerView, renderSummary, statusText, describeRun, renderTargetSummary } from './runner-view.js'
+import { createRunnerView, renderSummary, statusText, describeRun, renderTargetSummary, casesFromGroups } from './runner-view.js'
 import { createOverrideStore } from './runner-overrides.js'
 
 export function createRunner({ side, root, onAdjust, onProject, onState, onCases = () => {} }) {
-const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root)
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root)
 const nodes = new Map()
 const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0 }
 const groups = new Map()
@@ -38,6 +38,7 @@ function syncRun() {
   projectInput.readOnly = desktop || state.running
   openBtn.disabled = state.running
   exampleBtn.disabled = state.running
+  certificate.input.disabled = state.running
   pauseBtn.disabled = !state.running
   pauseBtn.textContent = state.paused ? '继续运行' : '暂停'
   const boxes = [...specs.querySelectorAll('input')]
@@ -253,6 +254,7 @@ async function runTarget(spec, test, command = 0) {
       request: {
         project: state.project.root,
         specs: [spec],
+        ignoreCertificateErrors: certificate.input.checked,
         overrides: specOverrides.selected([spec]),
         browser: browserSelect.value,
         headless: modeSelect.value === 'headless',
@@ -386,6 +388,7 @@ runBtn.addEventListener('click', async () => {
       request: {
         project: state.project.root,
         specs: selectedSpecs(),
+        ignoreCertificateErrors: certificate.input.checked,
         overrides: specOverrides.selected(selectedSpecs()),
         browser: browserSelect.value,
         headless: modeSelect.value === 'headless',
@@ -490,15 +493,7 @@ return {
     for (const input of specs.querySelectorAll('input')) input.checked = !previous.has(input.value) || selected.has(input.value)
     syncRun()
   },
-  getCases: () => [...groups.entries()].flatMap(([key, group]) => {
-    const separator = key.indexOf('\n')
-    const spec = key.slice(0, separator)
-    const test = key.slice(separator + 1)
-    if (!test) return []
-    return [{ spec, test, steps: [...group.querySelectorAll('.cmd')].map(row => ({
-      index: Number(row.dataset.index), command: row.dataset.command || '',
-    })) }]
-  }),
+  getCases: () => casesFromGroups(groups),
 }
 
 }

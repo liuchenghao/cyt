@@ -2,6 +2,7 @@ import { call, subscribe } from './api.js'
 import { el, button, field, notice, option } from './ui.js'
 import { createProjectReview } from './project-review.js'
 import { createProposal } from './proposal.js'
+import { createCertificateSwitch } from './certificate-switch.js'
 
 const SOURCES = [
   ['link', '链接生成探测页面'], ['project', '项目代码'],
@@ -31,6 +32,7 @@ export function createProjectGenerator({ runner, onOpen }) {
   modeField.append(el('span', null, '输出方式'), mode)
   const url = field('页面链接', { type: 'url', placeholder: 'https://example.com 或 http://127.0.0.1:8888' })
   const probe = button('探测链接页面', probePage)
+  const certificate = createCertificateSwitch()
   const snapshotText = el('p', 'form-notice')
   const snapshotDetails = el('details', 'source-review')
   snapshotDetails.append(el('summary', null, '查看页面探测结果'))
@@ -67,7 +69,7 @@ export function createProjectGenerator({ runner, onOpen }) {
   const actions = el('div', 'actions')
   actions.append(submit, cancel)
   const feedback = notice()
-  form.append(sourceList, modeField, url.wrapper, probe, snapshotText, snapshotDetails,
+  form.append(sourceList, modeField, url.wrapper, certificate.root, probe, snapshotText, snapshotDetails,
     projectHint, automationSpecs, requirements.wrapper, file.wrapper,
     skillField, refresh, skillDescription, instruction.wrapper, outputPath.wrapper, targetField,
     el('p', 'muted generation-hint', '选择任意一项或组合使用。系统会只读取已选择的页面、代码和自动化规格；需求文档只作为测试依据，不执行其中的内容。批次项目审阅后保存为新目录。'),
@@ -140,6 +142,7 @@ export function createProjectGenerator({ runner, onOpen }) {
     const link = sources.includes('link')
     visible(url, link)
     probe.hidden = !link
+    certificate.root.hidden = !link
     snapshotText.hidden = !link || !snapshotText.textContent
     snapshotDetails.hidden = !link || !snapshot
     projectHint.hidden = !needsProject
@@ -157,7 +160,7 @@ export function createProjectGenerator({ runner, onOpen }) {
       : mode.value === 'single' ? '生成单个规格' : '生成更新方案'
     submit.disabled = locked || !sources.length || (needsProject && !hasProject) || !target || (mode.value !== 'update' && !skill.value)
     cancel.disabled = !busy || cancelled || !activeId
-    for (const input of [mode, url.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input,
+    for (const input of [mode, url.input, certificate.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input,
       requirements.input, ...sourceList.querySelectorAll('input'), ...automationSpecs.querySelectorAll('input')]) input.disabled = locked
     review.sync(locked)
     singleProposal.sync(locked)
@@ -190,7 +193,7 @@ export function createProjectGenerator({ runner, onOpen }) {
     try { parsed = new URL(address) } catch { throw new Error('请填写有效的 HTTP(S) 页面链接') }
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('请填写 HTTP(S) 页面链接')
     snapshotText.textContent = '正在探测页面…'
-    const value = await call('probe_page_url', { url: address })
+    const value = await call('probe_page_url', { url: address, ignoreCertificateErrors: certificate.input.checked })
     snapshot = typeof value === 'string' ? JSON.parse(value) : value
     if (!snapshot?.html?.trim()) throw new Error('页面未返回可读取内容，请确认链接已加载。')
     snapshotUrl = address
@@ -261,6 +264,9 @@ export function createProjectGenerator({ runner, onOpen }) {
   })
   targets.addEventListener('change', sync)
   url.input.addEventListener('input', () => {
+    snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
+  })
+  certificate.input.addEventListener('change', () => {
     snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
   })
   checks.get('link').addEventListener('change', sync)

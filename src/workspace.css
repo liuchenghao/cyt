@@ -20,6 +20,9 @@ textarea { width: 100%; min-height: 72px; resize: vertical; border: 1px solid va
 textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); outline-offset: 2px; }
 .check-label { display: flex; gap: 8px; align-items: center; font-size: 13px; }
 .check-label input { width: auto; accent-color: var(--run); }
+.certificate-policy { min-width: 0; }
+.certificate-warning { color: #e8ae59; margin: 4px 0 0; }
+.bar .certificate-policy { max-width: 280px; }
 .form-notice { font-size: 13px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .form-notice.bad { color: var(--bad); }
 .form-notice.ok { color: var(--good); }

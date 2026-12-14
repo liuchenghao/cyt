@@ -1,5 +1,6 @@
 import { el } from './ui.js'
 import { desktop } from './api.js'
+import { createCertificateSwitch } from './certificate-switch.js'
 
 export function createRunnerView(side, main) {
 const brand = el('div', 'brand')
@@ -45,7 +46,8 @@ const runBtn = el('button', 'primary', '运行')
 const stopBtn = el('button', null, '停止')
 runBtn.disabled = true
 stopBtn.disabled = true
-bar.append(browserSelect, modeSelect, verifyBtn, runBtn, stopBtn)
+const certificate = createCertificateSwitch()
+bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, runBtn, stopBtn)
 
 const metrics = el('div', 'metrics')
 const passed = el('div', 'metric')
@@ -71,7 +73,19 @@ const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也�
 main.append(bar, metrics, panel, note)
 
 
-return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+}
+
+export function casesFromGroups(groups) {
+  return [...groups.entries()].flatMap(([key, group]) => {
+    const separator = key.indexOf('\n')
+    const spec = key.slice(0, separator)
+    const test = key.slice(separator + 1)
+    if (!test) return []
+    return [{ spec, test, steps: [...group.querySelectorAll('.cmd')].map(row => ({
+      index: Number(row.dataset.index), command: row.dataset.command || '',
+    })) }]
+  })
 }
 
 export function statusText(status) {
