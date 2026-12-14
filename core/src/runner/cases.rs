@@ -46,7 +46,7 @@ pub(super) fn run_spec(
         let result = run_case(session, spec, &test, base_url, stop, until, report, next_id)?;
         let pinned = result.status == "pinned";
         results.push(result);
-        if pinned {
+        if pinned || until.is_some() {
             break;
         }
     }
@@ -70,10 +70,7 @@ pub(super) fn run_case(
     let id = bump(next_id);
     emit(report, event(id, "test", "running", spec, &title, "", ""));
     let mut failure: Option<String> = None;
-    let mut stop_at = until.map(|limit| StopAt {
-        left: if limit.command == 0 { u32::MAX } else { limit.command },
-        finish_body: limit.command == 0,
-    });
+    let mut stop_at = until.filter(|limit| limit.command > 0).map(|limit| StopAt { left: limit.command });
     for (chains, required, body) in [
         (&test.before, true, false),
         (&test.before_each, true, false),
@@ -100,7 +97,7 @@ pub(super) fn run_case(
                 StepError::Failed(_) => {}
             }
         }
-        if failure.is_none() && body && stop_at.as_ref().is_some_and(|limit| limit.finish_body || limit.left == 0) {
+        if failure.is_none() && body && stop_at.as_ref().is_some_and(|limit| limit.left == 0) {
             emit(report, event(id, "test", "pinned", spec, &title, "", "停在这一步"));
             return Ok(pinned_result(spec, title));
         }

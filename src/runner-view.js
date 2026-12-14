@@ -61,7 +61,7 @@ metrics.append(passed, failed, statusCard)
 
 const panel = el('section', 'panel')
 const panelHead = el('div', 'panel-head')
-panelHead.append(el('h2', null, '日志'), el('span', 'hint', '点一行展开或收起，点运行才执行，前置步骤会一起跑'))
+panelHead.append(el('h2', null, '日志'), el('span', 'hint', '点用例定位右侧 AI 调整，小三角展开或收起，点运行才执行'))
 const log = el('div', 'log')
 const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
@@ -72,6 +72,39 @@ main.append(bar, metrics, panel, note)
 
 
 return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+}
+
+export function statusText(status) {
+  if (status === 'passed') return '通过'
+  if (status === 'failed') return '失败'
+  if (status === 'running') return '运行'
+  if (status === 'pinned') return '停下'
+  if (status === 'cancelled') return '已停止'
+  return '信息'
+}
+
+export function describeRun(summary, command = 0) {
+  if (summary.cancelled) return { label: '已停止', message: '运行已停止，用例未完成。', kind: '' }
+  const failure = summary.tests?.find(test => test.status === 'failed')
+  if (summary.failed || failure) return {
+    label: '有失败', message: `运行失败：${failure?.error || '请查看运行日志中的失败步骤。'}`, kind: 'bad',
+  }
+  if (summary.tests?.some(test => test.status === 'pinned')) return {
+    label: '已停下', message: command > 0 ? `已停在第 ${command} 步，用例尚未执行完成。` : '用例已停下，尚未执行完成。', kind: '',
+  }
+  if (summary.passed) return { label: '已通过', message: `运行通过：${summary.passed} 条用例通过。`, kind: 'ok' }
+  return { label: '无结果', message: '没有已完成的用例，请查看运行日志。', kind: '' }
+}
+
+export function renderTargetSummary(log, summary, target, paint) {
+  const row = [...log.querySelectorAll('.case')].find(node => node.dataset.spec === target.spec && node.dataset.test === target.test)
+  const result = summary.tests?.find(test => test.spec === target.spec && test.name === target.test) || summary.tests?.[0]
+  if (row) paint(row, {
+    phase: 'test', spec: target.spec, test: target.test, command: '',
+    status: summary.cancelled ? 'cancelled' : result?.status || (summary.failed ? 'failed' : 'info'),
+    detail: summary.cancelled ? '已停止' : result?.error || '',
+  }, 'case')
+  return { passed: log.querySelectorAll('.case.passed').length, failed: log.querySelectorAll('.case.failed').length }
 }
 
 export function renderSummary(log, summary, rowFor) {

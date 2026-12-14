@@ -99,21 +99,126 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
     assert.equal(await js('__calls.filter(call => call.command === "run_specs")[1].args.request.overrides["cypress/e2e/home.cy.js"]'), await js('window.__proposal.updated'))
     await js(`__runEvent('running'); __commandEvent('running', 'rerun-1', 'get ".newer"'); __commandEvent('passed', 'rerun-1', 'get ".newer"')`)
     assert.equal(await js('document.querySelectorAll(".cmd").length'), 2, 'running one step keeps later steps available')
-    await js(`__finishRun({passed: 0, failed: 0, tests: [], cancelled: false})`)
+    await js(`__finishRun({passed: 0, failed: 0, tests: [{spec: 'cypress/e2e/home.cy.js', name: '首页 / case', status: 'pinned', error: null}], cancelled: false})`)
     await waitFor('document.querySelector(".status").textContent === "已停下"')
+    assert.equal(await js('document.querySelector(".cmd .tag").textContent'), '通过', 'completed steps keep a visible status')
+    assert.ok((await js('document.querySelector(".banner").textContent')).includes('停在第 1 步'))
     await js(`__click('AI 调整', document.querySelector('.case')); __click('返回原用例', document.querySelector('.ai-drawer'))`)
     await js(`__click('运行', document.querySelector('.case'))`)
     await waitFor('__calls.filter(call => call.command === "run_specs").length === 3')
     assert.equal(await js('__calls.filter(call => call.command === "run_specs")[2].args.request.untilCommand'), 0, 'case row runs the complete case')
     assert.deepEqual(await js('__calls.filter(call => call.command === "run_specs")[2].args.request.overrides'), {})
-    await js(`__finishRun({passed: 0, failed: 0, tests: [], cancelled: false})`)
-    await waitFor('document.querySelector(".status").textContent === "已停下"')
+    await js(`__finishRun({passed: 1, failed: 0, tests: [{spec: 'cypress/e2e/home.cy.js', name: '首页 / case', status: 'passed', error: null}], cancelled: false})`)
+    await waitFor('document.querySelector(".status").textContent === "已通过"')
 
     // Invalid parser output remains reviewable but can never be applied from the UI.
     await js(`__click('Skill 生成'); __proposal.validation = {ok: false, error: '不支持的命令'};
       __submit(document.querySelector('.legacy-generator'))`)
     await waitFor('document.querySelector(".legacy-generator .proposal .bad")?.textContent.includes("不支持的命令")')
     assert.equal(await js(`[...document.querySelectorAll('.legacy-generator .proposal button')].find(node => node.textContent === '应用用例修改').disabled`), true)
+    assert.deepEqual(browser.exceptions, [])
+  } finally { await browser.close() }
+})
+
+test('adjusted reruns show their result and highlight both complete sources', { timeout: 30000 }, async () => {
+  const browser = await openBrowser(fixture)
+  const { evaluate: js, waitFor } = browser
+  try {
+    await waitFor('document.querySelector(".bar select").options.length === 1')
+    await js(`document.querySelector('input[aria-label="项目目录"]').value = '/project'; __click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length === 1')
+    await js(`__runEvent('failed'); __commandEvent('failed');
+      __proposal = {...__proposal,
+        original: 'it("case", () => {\\n  cy.get(".old").should("be.visible")\\n})',
+        updated: 'it("case", () => {\\n  cy.get(".old").should("not.exist")\\n})'};
+      document.querySelector('.case-target').click();
+      document.querySelector('.ai-drawer [aria-label="用例说明"]').value = '检查元素不存在';
+      __submit(document.querySelector('.ai-drawer'))`)
+    await waitFor('!document.querySelector(".ai-drawer .proposal").hidden')
+    assert.equal(await js('document.querySelectorAll(".ai-drawer .source-columns .source-code")[0].textContent'), await js('__proposal.original'))
+    assert.equal(await js('document.querySelectorAll(".ai-drawer .source-columns .source-code")[1].textContent'), await js('__proposal.updated'))
+    assert.deepEqual(await js(`[...document.querySelectorAll('.ai-drawer .source-columns .removed')].map(node => node.textContent.trim())`), ['cy.get(".old").should("be.visible")'])
+    assert.deepEqual(await js(`[...document.querySelectorAll('.ai-drawer .source-columns .added')].map(node => node.textContent.trim())`), ['cy.get(".old").should("not.exist")'])
+    await js(`__click('叠加调整（不改源文件）', document.querySelector('.ai-drawer'))`)
+    await waitFor('document.querySelector(".ai-drawer .proposal").textContent.includes("源规格文件未修改")')
+    const outcomes = [
+      { summary: {passed: 1, failed: 0, cancelled: false, tests: [{spec: 'cypress/e2e/home.cy.js', name: '首页 / case', status: 'passed', error: null}]}, status: '已通过', message: '运行通过', tag: '通过' },
+      { summary: {passed: 0, failed: 1, cancelled: false, tests: [{spec: 'cypress/e2e/home.cy.js', name: '首页 / case', status: 'failed', error: '找不到元素'}]}, status: '有失败', message: '找不到元素', tag: '失败' },
+      { summary: {passed: 0, failed: 0, cancelled: true, tests: []}, status: '已停止', message: '已停止', tag: '已停止' },
+    ]
+    for (const outcome of outcomes) {
+      const count = await js('__calls.filter(call => call.command === "run_specs").length')
+      await js(`__click('运行调整后的用例', document.querySelector('.ai-drawer'))`)
+      await waitFor(`__calls.filter(call => call.command === "run_specs").length === ${count + 1}`)
+      assert.equal(await js('document.querySelector(".ai-drawer .proposal .form-notice:last-child").textContent'), '正在运行调整后的用例…')
+      await js(`__runEvent('running'); __commandEvent('running'); __commandEvent('passed');
+        __finishRun(${JSON.stringify(outcome.summary)})`)
+      await waitFor(`document.querySelector('.status').textContent === ${JSON.stringify(outcome.status)}`)
+      await waitFor(`document.querySelector('.ai-drawer .proposal .form-notice:last-child').textContent.includes(${JSON.stringify(outcome.message)})`)
+      assert.equal(await js('document.querySelector(".case .tag").textContent'), outcome.tag)
+      assert.equal(await js('document.querySelector(".metric b").textContent'), String(outcome.summary.passed))
+      assert.equal(await js('document.querySelectorAll(".metric b")[1].textContent'), String(outcome.summary.failed))
+      if (outcome.summary.failed) assert.equal(await js('document.querySelector(".ai-drawer .proposal .form-notice:last-child").classList.contains("bad")'), true)
+    }
+    assert.deepEqual(browser.exceptions, [])
+  } finally { await browser.close() }
+})
+
+test('clicking a case locates its AI adjustment without running it', { timeout: 20000 }, async () => {
+  const browser = await openBrowser(fixture)
+  const { evaluate: js, waitFor } = browser
+  try {
+    await waitFor('document.querySelector(".bar select").options.length === 1')
+    await js(`document.querySelector('input[aria-label="项目目录"]').value = '/project'; __click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length === 1')
+    await js(`
+      __runEvent('passed'); __commandEvent('passed');
+      __emit({id: 'case-2', phase: 'test', status: 'failed', spec: 'cypress/e2e/missing.cy.js', test: '缺失 / 不存在的控件'});
+      __emit({id: 'missing-step', phase: 'command', status: 'failed', spec: 'cypress/e2e/missing.cy.js',
+        test: '缺失 / 不存在的控件', command: 'get "#not-a-real-control"'});
+      document.querySelector('.case-target').click();
+    `)
+    assert.equal(await js('document.querySelector(".ai-drawer").hidden'), false)
+    assert.equal(await js('document.querySelector(".ai-drawer .target-label").textContent'), 'cypress/e2e/home.cy.js · 首页 / case')
+    assert.equal(await js('document.querySelector(".group").classList.contains("shut")'), false)
+    assert.equal(await js('document.querySelector(".case-target").getAttribute("aria-pressed")'), 'true')
+    await js(`
+      const drawer = document.querySelector('.ai-drawer');
+      drawer.scrollTop = drawer.scrollHeight;
+    `)
+    assert.ok(await js('document.querySelector(".ai-drawer").scrollTop > 0'), 'the old panel position is below the target heading')
+    await js(`document.querySelectorAll('.case')[1].click()`)
+    assert.equal(await js('document.querySelector(".ai-drawer").scrollTop'), 0)
+    assert.equal(await js('document.querySelector(".ai-drawer .target-label").textContent'), 'cypress/e2e/missing.cy.js · 缺失 / 不存在的控件')
+    assert.equal(await js('document.querySelector(".ai-drawer input[readonly]").value'), 'cypress/e2e/missing.cy.js')
+    assert.equal(await js('document.querySelector(".ai-drawer [aria-label=用例说明]").value'), '缺失 / 不存在的控件')
+    assert.deepEqual(await js(`[...document.querySelectorAll('.ai-drawer .adjust-step code')].map(node => node.textContent)`), ['1. get "#not-a-real-control"'])
+    assert.deepEqual(await js(`[...document.querySelectorAll('.case-target')].map(node => node.getAttribute('aria-pressed'))`), ['false', 'true'])
+    assert.equal(await js('__calls.some(call => ["run_specs", "pause_run", "ai_adjust"].includes(call.command))'), false, 'selection only locates the editor')
+
+    await js(`document.querySelectorAll('.case .fold')[1].click()`)
+    assert.equal(await js('document.querySelectorAll(".group")[1].classList.contains("shut")'), true, 'the triangle still controls folding')
+    assert.equal(await js('document.querySelector(".ai-drawer [aria-label=用例说明]").value'), '缺失 / 不存在的控件')
+    await js(`document.querySelector('.ai-drawer [aria-label=用例说明]').value = '更新缺失控件的定位';
+      const step = document.querySelector('.ai-drawer .adjust-step');
+      step.querySelector('textarea').value = '替换失效选择器';
+      step.querySelector('input').checked = true;
+      __emit({id: 'missing-step-2', phase: 'command', status: 'passed', spec: 'cypress/e2e/missing.cy.js',
+        test: '缺失 / 不存在的控件', command: 'should "exist"'});
+      document.querySelectorAll('.case-target')[1].click()`)
+    assert.equal(await js('document.querySelector(".ai-drawer [aria-label=用例说明]").value'), '更新缺失控件的定位', 'selecting the same case keeps its draft')
+    assert.equal(await js('document.querySelectorAll(".ai-drawer .adjust-step").length'), 2, 'reselecting includes newly recorded steps')
+    assert.equal(await js('document.querySelector(".ai-drawer .adjust-step textarea").value'), '替换失效选择器')
+    assert.equal(await js('document.querySelector(".ai-drawer .adjust-step input").checked'), true)
+
+    await js(`__holdAi = true; __submit(document.querySelector('.ai-drawer'))`)
+    await waitFor('Boolean(window.__finishAi)')
+    await js(`document.querySelector('.case-target').click()`)
+    assert.equal(await js('document.querySelector(".ai-drawer .target-label").textContent'), 'cypress/e2e/missing.cy.js · 缺失 / 不存在的控件', 'an active AI request keeps its target')
+    assert.deepEqual(await js(`[...document.querySelectorAll('.case-target')].map(node => node.getAttribute('aria-pressed'))`), ['false', 'true'])
+    assert.ok((await js('document.querySelector(".ai-drawer .form-notice").textContent')).includes('请先完成或取消当前 AI 操作'))
+    await js(`__click('取消 AI', document.querySelector('.ai-drawer'))`)
+    await waitFor('document.querySelector(".ai-drawer .form-notice").textContent.includes("已取消")')
     assert.deepEqual(browser.exceptions, [])
   } finally { await browser.close() }
 })

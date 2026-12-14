@@ -38,10 +38,12 @@ app.append(drawer)
 const runner = createRunner({
   side, root: runRoot,
   onAdjust(target) {
-    if (!adjuster.setTarget(target)) { drawer.hidden = false; return }
+    if (!adjuster.setTarget(target)) { drawer.hidden = false; return false }
     lastFocus = document.activeElement
     drawer.hidden = false
-    adjuster.root.querySelector('textarea')?.focus()
+    adjuster.root.querySelector('[aria-label="用例说明"]')?.focus({ preventScroll: true })
+    drawer.scrollTop = 0
+    return true
   },
   onProject(info) {
     if (projectRoot !== info.root) {
@@ -74,7 +76,7 @@ legacy.append(el('summary', null, '在当前项目内生成单个规格'), legac
 generationRoot.append(generationHeader, projectLabel, generator.root, legacy)
 adjuster = createAiWorkbench({
   mode: 'adjust', runner,
-  onRerun: async (target) => { navigate('run'); await runner.rerun(target) },
+  onRerun: async (target) => { navigate('run'); return runner.rerun(target) },
 })
 drawer.append(adjuster.root)
 settings = createSettings({ onSaved() {

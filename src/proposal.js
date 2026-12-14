@@ -1,6 +1,7 @@
 import { call } from './api.js'
 import { el, button, notice } from './ui.js'
 import { diffLines } from './proposal-diff.js'
+import { describeRun } from './runner-view.js'
 
 export function createProposal({ runner, refresh, rerun, mode = 'generate', onOverlay = () => {}, hasOverlay = () => false, onBusy = () => {} }) {
   const adjusting = mode === 'adjust'
@@ -21,7 +22,7 @@ export function createProposal({ runner, refresh, rerun, mode = 'generate', onOv
   oldSource.append(el('h3', null, '修改前'), before)
   newSource.append(el('h3', null, '修改后'), after)
   sources.append(oldSource, newSource)
-  full.append(sources)
+  full.append(el('p', 'muted diff-legend', '红色：修改前被替换或删除的内容；绿色：修改后新增或替换的内容。'), sources)
   const pageReview = el('details', 'source-review')
   pageReview.append(el('summary', null, '查看指定页面的调整脚本'))
   const script = el('pre', 'source-code')
@@ -95,9 +96,17 @@ export function createProposal({ runner, refresh, rerun, mode = 'generate', onOv
   function runCase() {
     return perform(async () => {
       if (runner.getContext().running) throw new Error('请先结束当前运行，再重跑此用例。')
-      await rerun(target)
-      feedback.set('重跑已结束，请在运行日志中查看结果。', 'ok')
+      feedback.set(adjusting ? '正在运行调整后的用例…' : '正在重跑此用例…')
+      const result = await rerun(target)
+      const outcome = describeRun(result)
+      feedback.set(outcome.message, outcome.kind)
     })
+  }
+
+  function highlightSource(node, lines) {
+    node.replaceChildren()
+    lines.forEach((line, index) => node.append(el('span', `diff-line ${line.kind}`,
+      line.text + (index < lines.length - 1 ? '\n' : ''))))
   }
 
   function show(value, context) {
@@ -116,8 +125,9 @@ export function createProposal({ runner, refresh, rerun, mode = 'generate', onOv
       : `运行器解析检查未通过，无法${adjusting ? '叠加调整' : '保存用例'}：${value.validation?.error || '未获得解析检查结果'}`
     validation.className = `form-notice ${value.validation?.ok === true ? 'ok' : 'bad'}`
     path.textContent = value.specPath || ''
-    before.textContent = value.original
-    after.textContent = value.updated
+    const sourceLines = diffLines(value.original, value.updated, { full: true })
+    highlightSource(before, sourceLines.filter(line => line.kind !== 'added'))
+    highlightSource(after, sourceLines.filter(line => line.kind !== 'removed'))
     script.textContent = value.pageScript || ''
     pageReview.hidden = !value.pageScript
     applyPage.hidden = !value.pageScript

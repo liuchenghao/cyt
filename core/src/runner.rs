@@ -132,7 +132,6 @@ enum StepError {
 
 struct StopAt {
     left: u32,
-    finish_body: bool,
 }
 
 pub fn probe_browser(browser: &Path) -> Result<String, String> {

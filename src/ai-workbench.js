@@ -200,13 +200,17 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     })
   }
 
-  function renderSteps(steps = []) {
+  function renderSteps(steps = [], preserve = false) {
+    const previous = new Map(preserve ? [...stepEditor.querySelectorAll('.adjust-step')]
+      .map(row => [`${row.dataset.index}\n${row.dataset.command}`, row]) : [])
     stepEditor.replaceChildren(el('h3', null, '指定需要调整的步骤'))
     if (!steps.length) {
       stepEditor.append(el('p', 'muted', '运行该用例后会显示步骤；可选中步骤并填写单步调整说明。'))
       return
     }
     for (const step of steps) {
+      const existing = previous.get(`${step.index}\n${step.command || ''}`)
+      if (existing) { stepEditor.append(existing); continue }
       const row = el('div', 'adjust-step')
       row.dataset.index = String(step.index)
       row.dataset.command = step.command || ''
@@ -288,6 +292,12 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
 
   function setTarget(value) {
     if (busy || applying || capturing) { feedback.set('请先完成或取消当前 AI 操作。', 'bad'); return false }
+    if (target?.spec === value.spec && target?.test === value.test) {
+      target = value
+      renderSteps(value.steps || [], true)
+      sync()
+      return true
+    }
     target = value
     spec.input.value = value.spec
     targetText.textContent = `${value.spec} · ${value.test}`

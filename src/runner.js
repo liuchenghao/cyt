@@ -1,7 +1,7 @@
 import { call, desktop, subscribe } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
 import { el } from './ui.js'
-import { createRunnerView, renderSummary } from './runner-view.js'
+import { createRunnerView, renderSummary, statusText, describeRun, renderTargetSummary } from './runner-view.js'
 import { createOverrideStore } from './runner-overrides.js'
 
 export function createRunner({ side, root, onAdjust, onProject, onState }) {
@@ -140,10 +140,9 @@ function rowText(event) {
 }
 
 function paint(node, event, kind) {
-  for (const name of ['passed', 'failed', 'running', 'pinned', 'info']) node.classList.remove(name)
+  for (const name of ['passed', 'failed', 'running', 'pinned', 'cancelled', 'info']) node.classList.remove(name)
   node.classList.add(event.status || 'info')
-  const quiet = kind === 'cmd' && (event.status === 'passed' || event.status === 'pinned')
-  node.querySelector('.tag').textContent = quiet ? '' : statusText(event.status)
+  node.querySelector('.tag').textContent = statusText(event.status)
   const text = rowText(event)
   node.querySelector('.line').textContent = text
   if (kind !== 'cmd') return
@@ -179,7 +178,8 @@ function rowFor(event, kind) {
     })
     node.addEventListener('click', (ev) => {
       if (ev.target.closest('button')) return
-      toggleFold(node, fold)
+      if (kind === 'case' && event.test) node.querySelector('.ai-adjust').click()
+      else toggleFold(node, fold)
     })
     const run = el('button', event.test ? 'run' : 'run idle', '运行')
     run.type = 'button'
@@ -187,12 +187,16 @@ function rowFor(event, kind) {
     run.setAttribute('aria-label', kind === 'case' ? `运行用例 ${event.test}` : `运行到步骤 ${event.command}`)
     run.addEventListener('click', (ev) => {
       ev.stopPropagation()
-      runTarget(event.spec, event.test, Number(node.dataset.index || 0))
+      runTarget(event.spec, event.test, Number(node.dataset.index || 0)).catch(error => setError(String(error)))
     })
-    const line = el('span', 'line')
+    const line = el(kind === 'case' && event.test ? 'button' : 'span', 'line')
     node.append(el('span', 'rail'), run, fold, el('span', 'tag'), line)
     if (kind === 'case' && event.test) {
       const adjust = el('button', 'ai-adjust', 'AI 调整')
+      line.type = 'button'
+      line.classList.add('case-target')
+      line.setAttribute('aria-pressed', 'false')
+      line.addEventListener('click', () => adjust.click())
       adjust.type = 'button'
       adjust.setAttribute('aria-label', `AI 调整用例 ${event.test}`)
       adjust.addEventListener('click', (ev) => {
@@ -200,7 +204,10 @@ function rowFor(event, kind) {
         const steps = [...(groups.get(groupKey(event))?.querySelectorAll('.cmd') || [])].map(row => ({
           index: Number(row.dataset.index), command: row.dataset.command || '',
         }))
-        onAdjust({ spec: event.spec, test: event.test, steps })
+        if (onAdjust({ spec: event.spec, test: event.test, steps }) === false) return
+        log.querySelector('.case-target[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false')
+        line.setAttribute('aria-pressed', 'true')
+        setGroupOpen(node.parentElement, true)
       })
       node.append(adjust)
     }
@@ -261,19 +268,17 @@ async function runTarget(spec, test, command = 0) {
         if (Number(row.dataset.index || '-1') > command) row.classList.add('later')
       }
     }
-    if (summary.cancelled) {
-      setBanner('已停止', 'bad')
-      setStatus('已停止', '')
-    } else if (summary.failed) {
-      setBanner('没能跑到这一条', 'bad')
-      setStatus('有失败', 'bad')
-    } else {
-      setBanner(command > 0 ? `已停在第 ${command} 步` : '已停在这一条', 'ok')
-      setStatus('已停下', 'running')
-    }
+    const counts = renderTargetSummary(log, summary, { spec, test }, paint)
+    passedCount.textContent = String(counts.passed)
+    failedCount.textContent = String(counts.failed)
+    const outcome = describeRun(summary, command)
+    setBanner(outcome.message, outcome.kind)
+    setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
+    return summary
   } catch (error) {
     setError(String(error))
     setStatus('已中断', 'bad')
+    throw error
   } finally {
     state.running = false
     state.paused = false
@@ -303,14 +308,6 @@ function applyPin(event) {
   }
   const row = rows[Math.max(state.pinCursor - 1, 0)]
   if (row) paint(row, event, 'cmd')
-}
-
-function statusText(status) {
-  if (status === 'passed') return '通过'
-  if (status === 'failed') return '失败'
-  if (status === 'running') return '运行'
-  if (status === 'pinned') return '停下'
-  return '信息'
 }
 
 async function loadInfo() {
@@ -399,7 +396,9 @@ runBtn.addEventListener('click', async () => {
     passedCount.textContent = String(summary.passed)
     failedCount.textContent = String(summary.failed)
     renderSummary(log, summary, rowFor)
-    setStatus(summary.failed ? '有失败' : '已通过', summary.failed ? 'bad' : 'good')
+    const outcome = describeRun(summary)
+    setBanner(outcome.message, outcome.kind)
+    setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
   } catch (error) {
     setError(String(error))
     setStatus('已中断', 'bad')

@@ -137,7 +137,8 @@ try {
     keepOpen: true, untilSpec: spec, untilTest: 'smoke / title', untilCommand: 0 }
   const rerun = await call('run_specs', { request: { ...rerunRequest, overrides: { [spec]: incremental } } })
   assert.equal(rerun.failed, 0, JSON.stringify(rerun))
-  assert.equal(rerun.tests[0].status, 'pinned')
+  assert.equal(rerun.passed, 1, JSON.stringify(rerun))
+  assert.equal(rerun.tests[0].status, 'passed')
   assert.equal(await readFile(path.join(project, spec), 'utf8'), original)
   // A failing in-memory version proves that the desktop run request reaches the executor.
   const failing = incremental.replace("'Kitchen'", "'Overlay missing'")
@@ -146,7 +147,8 @@ try {
   assert.equal(failure.tests[0].status, 'failed')
   const restored = await call('run_specs', { request: { ...rerunRequest, overrides: {} } })
   assert.equal(restored.failed, 0, JSON.stringify(restored))
-  assert.equal(restored.tests[0].status, 'pinned')
+  assert.equal(restored.passed, 1, JSON.stringify(restored))
+  assert.equal(restored.tests[0].status, 'passed')
   assert.equal(await readFile(path.join(project, spec), 'utf8'), original)
   proposal.original = original
   proposal.updated = updated

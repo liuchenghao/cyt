@@ -40,6 +40,26 @@ fn pinned_run_does_not_hide_failure_in_last_step() {
 }
 
 #[test]
+fn whole_case_reruns_report_the_result_and_execute_cleanup() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut session = super::ChromeSession::from_script(
+        Box::new(|_| panic!("本测试不需要页面操作")),
+        Arc::clone(&stop), Arc::new(Mutex::new(None)),
+    );
+    for (cleanup, expected) in [("cy.wait(0)", "passed"), ("cy.viewport(0, 800)", "failed")] {
+        let source = format!("afterEach(() => {{ {cleanup} }}); it('whole case', () => {{ cy.wait(0) }})");
+        let test = super::parse_spec(&source).unwrap().remove(0);
+        let limit = super::Until { spec: "spec.cy.js".into(), test: test.title(), command: 0 };
+        let events = Mutex::new(Vec::new());
+        let result = super::run_case(&mut session, "spec.cy.js", &test, "http://localhost", &stop,
+            Some(&limit), &|event| events.lock().unwrap().push(event), &mut 1).ok().unwrap();
+        assert_eq!(result.status, expected, "整条用例执行后必须显示真实结果，包含清理步骤");
+        assert_eq!(events.lock().unwrap().last().unwrap().status, expected);
+        if expected == "failed" { assert!(result.error.unwrap().contains("viewport")); }
+    }
+}
+
+#[test]
 fn request_exchange_checks_url_and_body_keys() {
     assert!(super::judge_exchange("include", "phoneNumber=abc", "http://127.0.0.1/xhhp-api/phoneCode?phoneNumber=abc", "").is_ok());
     assert!(super::judge_exchange("have.property", "key", "", r#"{"key":"a","reqBody":"b"}"#).is_ok());
