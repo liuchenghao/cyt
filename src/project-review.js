@@ -2,7 +2,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { call, desktop } from './api.js'
 import { el, button, field, notice } from './ui.js'
 
-export function createProjectReview({ runner, onOpen, onBusy }) {
+export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepair = () => true }) {
   const root = el('section', 'project-proposal card')
   root.hidden = true
   const summary = el('p', 'proposal-summary')
@@ -18,6 +18,11 @@ export function createProjectReview({ runner, onOpen, onBusy }) {
     } catch (error) { feedback.set(error, 'bad') }
   })
   const save = button('保存为独立项目', saveProject, 'primary')
+  const repair = button('AI 修复规格语法', async () => {
+    try { await onRepair?.(proposal) }
+    catch (error) { feedback.set(error, 'bad') }
+  })
+  repair.hidden = true
   const openProject = button('打开项目运行', async () => {
     try { await runner.openProject(savedPath); onOpen() }
     catch (error) { feedback.set(error, 'bad') }
@@ -25,7 +30,7 @@ export function createProjectReview({ runner, onOpen, onBusy }) {
   openProject.hidden = true
   const feedback = notice()
   const actions = el('div', 'actions')
-  actions.append(save, openProject)
+  actions.append(save, repair, openProject)
   root.append(el('h3', null, '审阅本批次项目'), summary, validation, files,
     name.wrapper, destination.wrapper, pick, actions, feedback.node)
   let proposal = null
@@ -37,6 +42,7 @@ export function createProjectReview({ runner, onOpen, onBusy }) {
   function sync(value = locked) {
     locked = value
     save.disabled = locked || saving || !proposal?.validation?.ok || Boolean(savedPath)
+    repair.disabled = locked || saving || !canRepair()
     openProject.disabled = locked || saving || runner.getContext().running
     for (const input of [name.input, destination.input, pick]) input.disabled = locked || saving || Boolean(savedPath)
   }
@@ -56,6 +62,7 @@ export function createProjectReview({ runner, onOpen, onBusy }) {
     root.hidden = false
     summary.textContent = value.summary
     name.input.value = `${(value.projectName || '测试项目').replace(/[^\p{L}\p{N}._ -]/gu, '-').slice(0, 60)}-${value.projectId.slice(0, 8)}`
+    repair.hidden = value.validation?.ok !== false
     const checks = value.validation?.files || []
     validation.className = `form-notice ${value.validation?.ok ? 'ok' : 'bad'}`
     validation.textContent = value.validation?.ok
@@ -90,5 +97,5 @@ export function createProjectReview({ runner, onOpen, onBusy }) {
     finally { saving = false; onBusy(false); sync() }
   }
 
-  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; sync() } }
+  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; repair.hidden = true; sync() } }
 }

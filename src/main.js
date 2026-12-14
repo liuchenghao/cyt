@@ -15,7 +15,6 @@ shell.append(side, workspace)
 app.replaceChildren(shell)
 
 let generator
-let legacyGenerator
 let adjuster
 let settings
 let projectRoot = ''
@@ -49,31 +48,24 @@ const runner = createRunner({
     if (projectRoot !== info.root) {
       projectRoot = info.root
       generator?.projectChanged()
-      legacyGenerator?.projectChanged()
       adjuster?.projectChanged()
     }
-    projectLabel.textContent = info.root
     generator?.loadSkills()
-    legacyGenerator?.loadSkills()
   },
   onState() {
     generator?.sync()
-    legacyGenerator?.sync()
     adjuster?.sync()
   },
+  onCases() { generator?.refreshCases() },
 })
 
 const generationRoot = el('section', 'workspace-view')
 generationRoot.hidden = true
 const generationHeader = el('header', 'view-heading')
-generationHeader.append(el('h1', null, '生成测试项目'),
-  el('p', 'muted', '通过页面链接或结合本地项目代码生成用例；每批用例审阅后保存为独立项目。'))
-const projectLabel = el('p', 'project-label', '链接模式无需先打开项目；结合代码时请在左侧打开本地项目。')
+generationHeader.append(el('h1', null, '生成 / 更新测试用例'),
+  el('p', 'muted', '页面链接、项目代码、现有自动化规格和需求文档可自由组合。可生成批次项目、当前项目单规格或更新已运行用例。'))
 generator = createProjectGenerator({ runner, onOpen: () => navigate('run') })
-legacyGenerator = createAiWorkbench({ mode: 'generate', runner })
-const legacy = el('details', 'legacy-generator')
-legacy.append(el('summary', null, '在当前项目内生成单个规格'), legacyGenerator.root)
-generationRoot.append(generationHeader, projectLabel, generator.root, legacy)
+generationRoot.append(generationHeader, generator.root)
 adjuster = createAiWorkbench({
   mode: 'adjust', runner,
   onRerun: async (target) => { navigate('run'); return runner.rerun(target) },
@@ -81,7 +73,6 @@ adjuster = createAiWorkbench({
 drawer.append(adjuster.root)
 settings = createSettings({ onSaved() {
   generator.loadSkills(true)
-  legacyGenerator.loadSkills(true)
   adjuster.loadSkills(true)
 } })
 workspace.append(generationRoot, settings.root)
@@ -90,7 +81,7 @@ const nav = el('nav', 'workspace-nav')
 nav.setAttribute('aria-label', '工作区导航')
 const views = { run: runRoot, generate: generationRoot, settings: settings.root }
 const navButtons = new Map()
-for (const [id, label] of [['run', '运行'], ['generate', 'Skill 生成'], ['settings', '设置']]) {
+for (const [id, label] of [['run', '运行'], ['generate', '生成 / 更新'], ['settings', '设置']]) {
   const node = button(label, () => navigate(id))
   navButtons.set(id, node)
   nav.append(node)

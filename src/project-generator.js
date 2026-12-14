@@ -1,17 +1,35 @@
 import { call, subscribe } from './api.js'
 import { el, button, field, notice, option } from './ui.js'
 import { createProjectReview } from './project-review.js'
+import { createProposal } from './proposal.js'
+
+const SOURCES = [
+  ['link', '链接生成探测页面'], ['project', '项目代码'],
+  ['tests', '现有自动化测试用例'], ['requirements', '需求文档 / 文字'],
+]
+const LABELS = { link: '页面链接', project: '项目代码', tests: '自动化测试用例', requirements: '需求文档' }
 
 export function createProjectGenerator({ runner, onOpen }) {
   const root = el('div', 'ai-workbench project-generator')
   const form = el('form', 'ai-form card')
-  const sourceLabel = el('label', 'form-field')
-  const source = el('select', 'generation-source')
-  source.append(option('url', '链接探测页面'), option('project', '本地链接 + 项目代码'))
-  sourceLabel.append(el('span', null, '生成方式'), source)
-  const url = field('目标页面链接', { type: 'url', placeholder: 'https://example.com 或 http://127.0.0.1:8888' })
-  url.input.required = true
-  const projectHint = el('p', 'muted')
+  const sourceList = el('fieldset', 'generation-sources')
+  sourceList.append(el('legend', null, '生成 / 更新依据（可多选）'))
+  const checks = new Map()
+  for (const [id, label] of SOURCES) {
+    const input = el('input')
+    input.type = 'checkbox'
+    input.value = id
+    input.addEventListener('change', sync)
+    const wrapper = el('label', 'check-label generation-source')
+    wrapper.append(input, el('span', null, label))
+    sourceList.append(wrapper)
+    checks.set(id, input)
+  }
+  const mode = el('select')
+  mode.append(option('batch', '生成批次项目'), option('single', '在当前项目内生成单个规格'), option('update', '更新已运行的用例'))
+  const modeField = el('label', 'form-field')
+  modeField.append(el('span', null, '输出方式'), mode)
+  const url = field('页面链接', { type: 'url', placeholder: 'https://example.com 或 http://127.0.0.1:8888' })
   const probe = button('探测链接页面', probePage)
   const snapshotText = el('p', 'form-notice')
   const snapshotDetails = el('details', 'source-review')
@@ -19,13 +37,25 @@ export function createProjectGenerator({ runner, onOpen }) {
   const snapshotOutput = el('pre', 'source-code')
   snapshotDetails.append(snapshotOutput)
   snapshotDetails.hidden = true
-  const skillLabel = el('label', 'form-field')
+  const projectHint = el('p', 'muted')
+  const automationSpecs = el('div', 'generation-test-sources')
+  const requirements = field('需求文档文字', { tag: 'textarea', rows: 6, placeholder: '粘贴需求文档文字；也可上传 .txt、.md 或 .json 文档。' })
+  requirements.input.setAttribute('aria-label', '需求文档文字')
+  const file = field('上传需求文档', { type: 'file' })
+  file.input.accept = '.txt,.text,.md,.markdown,.json,text/plain,text/markdown,application/json'
+  const skillField = el('label', 'form-field')
   const skill = el('select', 'generation-skill')
-  skillLabel.append(el('span', null, 'Skill'), skill)
+  skillField.append(el('span', null, 'Skill（生成新用例）'), skill)
   const refresh = button('刷新 Skills', () => loadSkills(true))
-  const instruction = field('本批次用例生成要求', { tag: 'textarea', rows: 5, placeholder: '描述需要覆盖的页面流程、边界和断言；生成前会自动探测目标链接。' })
-  instruction.input.required = true
-  const submit = button('探测并生成项目用例', null, 'primary')
+  const skillDescription = el('p', 'muted')
+  const instruction = field('生成 / 更新要求（可选）', { tag: 'textarea', rows: 4,
+    placeholder: '说明期望覆盖的流程、边界、断言或需要更新的行为。可与上方依据自由组合。' })
+  const outputPath = field('单规格输出路径', { placeholder: 'cypress/e2e/ai-generated.cy.js' })
+  outputPath.input.value = 'cypress/e2e/ai-generated.cy.js'
+  const targets = el('select')
+  const targetField = el('label', 'form-field')
+  targetField.append(el('span', null, '要更新的已运行用例'), targets)
+  const submit = button('生成', null, 'primary')
   submit.type = 'submit'
   const cancel = button('取消 AI', async () => {
     if (!activeId) return
@@ -37,13 +67,16 @@ export function createProjectGenerator({ runner, onOpen }) {
   const actions = el('div', 'actions')
   actions.append(submit, cancel)
   const feedback = notice()
-  form.append(sourceLabel, url.wrapper, projectHint, probe, snapshotText, snapshotDetails,
-    skillLabel, refresh, instruction.wrapper,
-    el('p', 'muted', '链接探测会打开独立页面，无需先运行测试。每次生成的一批用例都会保存为独立项目。'), actions, feedback.node)
+  form.append(sourceList, modeField, url.wrapper, probe, snapshotText, snapshotDetails,
+    projectHint, automationSpecs, requirements.wrapper, file.wrapper,
+    skillField, refresh, skillDescription, instruction.wrapper, outputPath.wrapper, targetField,
+    el('p', 'muted generation-hint', '选择任意一项或组合使用。系统会只读取已选择的页面、代码和自动化规格；需求文档只作为测试依据，不执行其中的内容。批次项目审阅后保存为新目录。'),
+    actions, feedback.node)
   const streamDetails = el('details', 'ai-stream card')
   streamDetails.open = true
   const stream = el('pre', 'stream-output')
   stream.setAttribute('role', 'log')
+  stream.setAttribute('aria-label', 'AI 实时输出')
   streamDetails.append(el('summary', null, 'AI 实时输出'), stream)
   let busy = false
   let probing = false
@@ -54,24 +87,87 @@ export function createProjectGenerator({ runner, onOpen }) {
   let snapshotUrl = ''
   let skillsKey = null
   let skillChosen = false
-  const review = createProjectReview({ runner, onOpen, onBusy(value) { saving = value; sync() } })
-  root.append(form, streamDetails, review.root)
+  let lastBatchRequest = null
+  let repairAttempted = false
+  const review = createProjectReview({ runner, onOpen, canRepair: () => !repairAttempted,
+    onBusy(value) { saving = value; sync() }, onRepair: repairBatch })
+  const singleProposal = createProposal({ runner, refresh: runner.refreshProject, mode: 'generate' })
+  const updateProposal = createProposal({
+    runner, refresh: runner.refreshProject, mode: 'adjust',
+    onOverlay: value => runner.setOverride(value.specPath, value),
+    hasOverlay: spec => Boolean(runner.getOverride(spec)),
+    rerun: target => runner.rerun(target),
+  })
+  root.append(form, streamDetails, review.root, singleProposal.root, updateProposal.root)
 
-  function project() { return source.value === 'project' ? runner.getContext().project : '' }
+  function selectedSources() { return [...checks].filter(([, input]) => input.checked).map(([id]) => id) }
+  function project() { return runner.getContext().project || '' }
+  function selectedProjectSpecs() { return [...automationSpecs.querySelectorAll('input:checked')].map(input => input.value) }
+  function selectedTarget() { return runner.getCases().find(item => `${item.spec}\n${item.test}` === targets.value) }
+  function visible(field, show) { field.wrapper.hidden = !show }
+
+  function renderAutomationSources() {
+    const info = runner.getContext()
+    const previous = new Set(selectedProjectSpecs())
+    automationSpecs.replaceChildren()
+    if (!info.specs?.length) {
+      automationSpecs.append(el('p', 'muted', '请先在左侧打开项目。'))
+      return
+    }
+    for (const spec of info.specs) {
+      const input = el('input')
+      input.type = 'checkbox'
+      input.value = spec
+      input.checked = previous.has(spec)
+      const label = el('label', 'check-label')
+      label.append(input, el('code', null, spec))
+      automationSpecs.append(label)
+    }
+  }
+
+  function renderTargets() {
+    const previous = targets.value
+    targets.replaceChildren(option('', '选择一条已运行用例'))
+    for (const item of runner.getCases()) targets.append(option(`${item.spec}\n${item.test}`, `${item.test} · ${item.spec}`))
+    if ([...targets.options].some(item => item.value === previous)) targets.value = previous
+  }
+
   function sync() {
     const locked = busy || probing || saving
-    projectHint.textContent = source.value === 'project'
-      ? project() ? `读取项目：${project()}` : '请在左侧打开本地项目，再结合页面链接生成。'
-      : '直接探测链接生成，可独立于左侧运行项目使用。'
-    submit.disabled = locked || (source.value === 'project' && !project()) || !skill.value
+    const sources = selectedSources()
+    const needsProject = sources.some(source => ['project', 'tests'].includes(source)) || mode.value !== 'batch'
+    const hasProject = Boolean(project())
+    const link = sources.includes('link')
+    visible(url, link)
+    probe.hidden = !link
+    snapshotText.hidden = !link || !snapshotText.textContent
+    snapshotDetails.hidden = !link || !snapshot
+    projectHint.hidden = !needsProject
+    projectHint.textContent = hasProject ? `当前项目：${project()}` : '此来源或输出方式需要先在左侧打开本地项目。'
+    automationSpecs.hidden = !sources.includes('tests')
+    visible(requirements, sources.includes('requirements'))
+    visible(file, sources.includes('requirements'))
+    skillField.hidden = mode.value === 'update'
+    refresh.hidden = mode.value === 'update'
+    skillDescription.hidden = mode.value === 'update'
+    visible(outputPath, mode.value === 'single')
+    targetField.hidden = mode.value !== 'update'
+    const target = mode.value !== 'update' || Boolean(selectedTarget())
+    submit.textContent = mode.value === 'batch' ? '探测并生成项目用例'
+      : mode.value === 'single' ? '生成单个规格' : '生成更新方案'
+    submit.disabled = locked || !sources.length || (needsProject && !hasProject) || !target || (mode.value !== 'update' && !skill.value)
     cancel.disabled = !busy || cancelled || !activeId
-    for (const input of [source, url.input, skill, instruction.input, refresh, probe]) input.disabled = locked
+    for (const input of [mode, url.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input,
+      requirements.input, ...sourceList.querySelectorAll('input'), ...automationSpecs.querySelectorAll('input')]) input.disabled = locked
     review.sync(locked)
+    singleProposal.sync(locked)
+    updateProposal.sync(locked)
   }
 
   async function loadSkills(force = false) {
     const selectedProject = project()
-    if (!force && skillsKey === selectedProject) return
+    const key = selectedProject || ''
+    if (!force && skillsKey === key) return
     try {
       const skills = await call('ai_skills', { project: selectedProject })
       if (selectedProject !== project()) return
@@ -81,23 +177,19 @@ export function createProjectGenerator({ runner, onOpen }) {
       const exists = [...skill.options].some(item => item.value === previous)
       const defaultSkill = skills.find(item => item.name === 'code-test-design')
       skill.value = skillChosen && exists ? previous : defaultSkill?.path || defaultSkill?.filePath || ''
-      skillsKey = selectedProject
+      skillDescription.textContent = defaultSkill?.description || ''
+      skillsKey = key
       await review.loadDirectory(force)
     } catch (error) { feedback.set(error, 'bad') }
     finally { sync() }
   }
 
-  skill.addEventListener('change', () => { skillChosen = true; sync() })
-  source.addEventListener('change', () => { skillsKey = null; review.clear(); loadSkills(); sync() })
-  url.input.addEventListener('input', () => {
-    snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; review.clear()
-  })
-
   async function readPage() {
     const address = url.input.value.trim()
-    const parsed = new URL(address)
+    let parsed
+    try { parsed = new URL(address) } catch { throw new Error('请填写有效的 HTTP(S) 页面链接') }
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('请填写 HTTP(S) 页面链接')
-    snapshotText.textContent = '正在加载链接并探测页面…'
+    snapshotText.textContent = '正在探测页面…'
     const value = await call('probe_page_url', { url: address })
     snapshot = typeof value === 'string' ? JSON.parse(value) : value
     if (!snapshot?.html?.trim()) throw new Error('页面未返回可读取内容，请确认链接已加载。')
@@ -111,41 +203,131 @@ export function createProjectGenerator({ runner, onOpen }) {
   async function probePage() {
     if (busy || probing || saving) return
     probing = true; sync()
-    try { await readPage(); feedback.set('页面已探测，可填写要求并生成本批次用例。', 'ok') }
+    try { await readPage(); feedback.set('页面已探测，可用于生成或更新用例。', 'ok') }
     catch (error) { snapshot = null; snapshotUrl = ''; feedback.set(error, 'bad') }
     finally { probing = false; sync() }
+  }
+
+  function addStreamText(text) {
+    if (!text) return
+    stream.textContent = (stream.textContent + text).slice(-200000)
+    stream.scrollTop = stream.scrollHeight
+  }
+
+  async function repairBatch(value) {
+    if (busy || saving || repairAttempted || !lastBatchRequest) return
+    const repairIssues = (value.validation?.files || []).filter(file => !file.ok)
+      .map(file => ({ path: file.path, error: file.error || '规格未通过运行器语法检查' }))
+    if (!repairIssues.length) return
+    busy = true
+    cancelled = false
+    repairAttempted = true
+    activeId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    stream.textContent = ''
+    sync()
+    try {
+      feedback.set('正在根据运行器校验错误修复规格…')
+      const result = await call('ai_project_generate', { request: { ...lastBatchRequest, id: activeId, repairIssues } })
+      if (!cancelled) {
+        review.show(result)
+        feedback.set(result.validation?.ok ? '规格语法修复通过，请复核内容后保存。' : '修复后的规格仍未通过语法检查；请调整生成要求后重新生成。', result.validation?.ok ? 'ok' : 'bad')
+      }
+    } catch (error) { feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
+    finally { if (cancelled) feedback.set('AI 已取消。'); busy = false; activeId = ''; sync() }
   }
 
   subscribe('ai-event', event => {
     if (event.id !== activeId || cancelled) return
     const text = event.type === 'model' ? `实际模型：${event.provider} / ${event.model}\n`
       : event.type === 'tool_execution_start' ? `读取：${event.path || event.toolName}\n` : event.text || ''
-    if (text) { stream.textContent = (stream.textContent + text).slice(-200000); stream.scrollTop = stream.scrollHeight }
+    addStreamText(text)
     if (['finalizing', 'repairing'].includes(event.type)) feedback.set(text)
   }, error => feedback.set(error, 'bad'))
+
+  file.input.addEventListener('change', async () => {
+    const selected = file.input.files?.[0]
+    if (!selected) return
+    if (selected.size > 1024 * 1024) { feedback.set('需求文档不能超过 1 MiB。', 'bad'); file.input.value = ''; return }
+    try {
+      requirements.input.value = await selected.text()
+      if (requirements.input.value.length > 500000) throw new Error('需求文档文字不能超过 500000 字符')
+      feedback.set(`已读取需求文档：${selected.name}`, 'ok')
+    } catch (error) { feedback.set(error, 'bad') }
+  })
+  skill.addEventListener('change', () => { skillChosen = true; sync() })
+  mode.addEventListener('change', () => {
+    if (mode.value === 'update') checks.get('tests').checked = true
+    renderAutomationSources(); renderTargets(); sync()
+  })
+  targets.addEventListener('change', sync)
+  url.input.addEventListener('input', () => {
+    snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
+  })
+  checks.get('link').addEventListener('change', sync)
+  checks.get('project').addEventListener('change', sync)
+  checks.get('tests').addEventListener('change', () => { renderAutomationSources(); renderTargets(); sync() })
+  checks.get('requirements').addEventListener('change', sync)
 
   form.addEventListener('submit', async event => {
     event.preventDefault()
     if (busy || probing || saving) return
-    if (!instruction.input.value.trim() || !skill.value) return feedback.set('请填写生成要求并选择 Skill。', 'bad')
-    if (source.value === 'project' && !project()) return feedback.set('请先打开本地项目。', 'bad')
+    const sources = selectedSources()
+    if (!sources.length) return feedback.set('请至少选择一个生成依据。', 'bad')
     const selectedProject = project()
-    busy = true; cancelled = false; review.clear(); stream.textContent = ''; sync()
+    const needsProject = sources.some(value => ['project', 'tests'].includes(value)) || mode.value !== 'batch'
+    if (needsProject && !selectedProject) return feedback.set('请先在左侧打开本地项目。', 'bad')
+    const requirementsText = sources.includes('requirements') ? requirements.input.value.trim() : ''
+    if (sources.includes('requirements') && !requirementsText) return feedback.set('请填写或上传需求文档。', 'bad')
+    const automationSelection = sources.includes('tests') ? selectedProjectSpecs() : []
+    if (sources.includes('tests') && !automationSelection.length) return feedback.set('请至少选择一个自动化测试规格。', 'bad')
+    if (mode.value === 'update' && (!sources.includes('tests') || !selectedTarget())) return feedback.set('更新用例需要选择现有自动化测试依据和一条已运行用例。', 'bad')
+    if (mode.value !== 'update' && !skill.value) return feedback.set('请先选择一个 Skill；可在设置中添加搜索路径。', 'bad')
+    const requestMode = mode.value
+    const target = requestMode === 'update' ? selectedTarget() : null
+    busy = true; cancelled = false; repairAttempted = false; lastBatchRequest = null
+    review.clear(); singleProposal.clear(); updateProposal.clear(); stream.textContent = ''; sync()
     try {
-      if (!snapshot || snapshotUrl !== url.input.value.trim()) await readPage()
-      if (source.value === 'project' && selectedProject !== project()) throw new Error('项目已改变，请重新生成。')
+      let pageContext = null
+      if (sources.includes('link')) {
+        if (!url.input.value.trim()) throw new Error('请填写页面链接。')
+        pageContext = snapshot && snapshotUrl === url.input.value.trim() ? snapshot : await readPage()
+      }
+      if (selectedProject !== project()) throw new Error('项目已改变，请重新生成。')
       activeId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
       sync()
-      feedback.set('正在依据页面证据和 Skill 生成项目用例…')
-      const result = await call('ai_project_generate', { request: {
-        id: activeId, source: source.value, url: url.input.value.trim(), project: selectedProject,
-        instruction: instruction.input.value.trim(), skillPath: skill.value, pageContext: snapshot,
-      } })
-      if (!cancelled) { review.show(result); feedback.set('项目用例已生成，请审阅文件后保存。', 'ok') }
+      const userInstruction = instruction.input.value.trim() || requirementsText || (requestMode === 'update' ? '根据所选依据更新这条用例。' : '根据所选依据生成 Cypress 测试用例。')
+      const common = { id: activeId, sources, project: selectedProject,
+        url: sources.includes('link') ? url.input.value.trim() : '', pageContext,
+        requirementsText, automationSpecs: automationSelection, instruction: userInstruction }
+      if (requestMode === 'batch') {
+        feedback.set('正在依据所选来源生成项目用例…')
+        lastBatchRequest = { ...common, skillPath: skill.value }
+        const result = await call('ai_project_generate', { request: lastBatchRequest })
+        if (!cancelled) {
+          review.show(result)
+          feedback.set(result.validation?.ok ? '项目用例已生成，请审阅文件后保存。' : '项目规格未通过语法检查；点击“AI 修复规格语法”修复一次后再保存。', result.validation?.ok ? 'ok' : 'bad')
+        }
+      } else if (requestMode === 'single') {
+        feedback.set('正在生成单规格提案…')
+        const result = await call('ai_generate', { request: { ...common, spec: outputPath.input.value.trim(), skillPath: skill.value } })
+        if (!cancelled) { singleProposal.show(result, { project: selectedProject, target: null }); feedback.set('单规格方案已生成，请审阅差异后应用。', 'ok') }
+      } else {
+        feedback.set('正在更新所选用例…')
+        const result = await call('ai_adjust', { request: { ...common, spec: target.spec, test: target.test, skillPath: null,
+          caseDescription: requirementsText || userInstruction, steps: target.steps.map(step => ({ ...step, description: '' })),
+          sourceOverride: runner.getOverride(target.spec)?.updated || null } })
+        if (!cancelled) { updateProposal.show(result, { project: selectedProject, target }); feedback.set('用例更新方案已生成；审阅后将在当前会话覆盖运行。', 'ok') }
+      }
     } catch (error) { feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
     finally { if (cancelled) feedback.set('AI 已取消。'); busy = false; activeId = ''; sync() }
   })
 
+  renderAutomationSources()
+  renderTargets()
   sync()
-  return { root, sync, loadSkills, projectChanged() { skillsKey = null; sync(); if (source.value === 'project') void loadSkills() } }
+  return {
+    root, sync, loadSkills,
+    refreshCases() { renderTargets(); sync() },
+    projectChanged() { skillsKey = null; renderAutomationSources(); renderTargets(); sync(); void loadSkills() },
+  }
 }

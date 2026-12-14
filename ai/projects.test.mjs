@@ -85,6 +85,42 @@ test('code generation reads selected source and repairs one incomplete final res
   assert.equal(prompts, 2)
 })
 
+test('selected automation specs and requirement text combine without reading unselected project code', async t => {
+  const root = directory(t)
+  const project = path.join(root, 'source')
+  const specPath = path.join(project, 'cypress/e2e/existing.cy.js')
+  fs.mkdirSync(path.dirname(specPath), { recursive: true })
+  fs.writeFileSync(specPath, "it('existing case', () => cy.get('h1').should('exist'))")
+  const live = session()
+  let options
+  let prompt
+  live.prompt = async value => { prompt = value; live.messages.push({ role: 'assistant', stopReason: 'stop' }) }
+  const controller = new AiController({ home: path.join(root, 'settings'), createSession: async value => { options = value; return live } })
+  await controller.dispatch('ai_project_generate', { id: 'requirements-only', sources: ['tests', 'requirements'],
+    project, instruction: '', requirementsText: '首页需要展示已发布问卷。', automationSpecs: ['cypress/e2e/existing.cy.js'] })
+  assert.equal(options.includeProject, false)
+  assert.match(prompt, /首页需要展示已发布问卷/)
+  assert.match(prompt, /existing case/)
+  assert.match(prompt, /existingAutomationTests/)
+  assert.doesNotMatch(prompt, /页面探测的 Kitchen/)
+  await assert.rejects(controller.dispatch('ai_project_generate', { id: 'missing-requirement', sources: ['requirements'], instruction: '', requirementsText: '' }), /需求文档/)
+  await assert.rejects(controller.dispatch('ai_project_generate', { id: 'unsafe-spec', sources: ['tests'], project, instruction: '', automationSpecs: ['..\\outside.cy.js'] }), /规格|路径/)
+})
+
+test('parser diagnostics are passed to a bounded repair prompt', async t => {
+  const root = directory(t)
+  const live = session()
+  let prompt
+  live.prompt = async value => { prompt = value; live.messages.push({ role: 'assistant', stopReason: 'stop' }) }
+  const controller = new AiController({ home: path.join(root, 'settings'), createSession: async () => live })
+  await controller.dispatch('ai_project_generate', { ...args, id: 'parser-repair', repairIssues: [
+    { path: 'cypress/e2e/questionnaire.cy.js', error: '第 21 行：不支持的命令 within' },
+  ] })
+  assert.match(prompt, /不支持的命令 within/)
+  assert.match(prompt, /修复所列问题/)
+  await assert.rejects(controller.dispatch('ai_project_generate', { ...args, id: 'oversized-repair', repairIssues: [{ path: 'x'.repeat(501), error: 'bad' }] }), /问题格式无效/)
+})
+
 test('cancelling during project repair discards output and disposes the session', async t => {
   const root = directory(t)
   const live = session('bad JSON')

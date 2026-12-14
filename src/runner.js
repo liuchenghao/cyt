@@ -4,7 +4,7 @@ import { el } from './ui.js'
 import { createRunnerView, renderSummary, statusText, describeRun, renderTargetSummary } from './runner-view.js'
 import { createOverrideStore } from './runner-overrides.js'
 
-export function createRunner({ side, root, onAdjust, onProject, onState }) {
+export function createRunner({ side, root, onAdjust, onProject, onState, onCases = () => {} }) {
 const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root)
 const nodes = new Map()
 const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0 }
@@ -424,8 +424,9 @@ function applyEvent(event) {
   if (event.phase === 'test') {
     rowFor(event, 'case')
     countTest(event)
+    onCases()
   }
-  if (event.phase === 'command') rowFor(event, 'cmd')
+  if (event.phase === 'command') { rowFor(event, 'cmd'); onCases() }
 }
 
 // Terminal events count once; the completed summary stays authoritative.
@@ -474,7 +475,7 @@ function rerun({ spec, test }) {
 }
 
 return {
-  getContext: () => ({ ...state, project: state.project?.root || '', browser: browserSelect.value }),
+  getContext: () => ({ ...state, project: state.project?.root || '', specs: state.project?.specs || [], browser: browserSelect.value }),
   getOverride: specOverrides.get, setOverride: specOverrides.set, restoreOverride: specOverrides.restore,
   pause, resume, rerun,
   openProject: async path => {
@@ -489,6 +490,15 @@ return {
     for (const input of specs.querySelectorAll('input')) input.checked = !previous.has(input.value) || selected.has(input.value)
     syncRun()
   },
+  getCases: () => [...groups.entries()].flatMap(([key, group]) => {
+    const separator = key.indexOf('\n')
+    const spec = key.slice(0, separator)
+    const test = key.slice(separator + 1)
+    if (!test) return []
+    return [{ spec, test, steps: [...group.querySelectorAll('.cmd')].map(row => ({
+      index: Number(row.dataset.index), command: row.dataset.command || '',
+    })) }]
+  }),
 }
 
 }

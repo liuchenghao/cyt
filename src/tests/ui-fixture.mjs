@@ -41,7 +41,7 @@ export const fixture = `
     }
     else if (command === 'ai_project_generate') {
       data = {projectId: 'batch-1', projectName: '首页', summary: '首页测试', files: [{path: 'cypress/e2e/home.cy.js', content: 'describe("home",()=>{it("title",()=>{cy.visit("/");cy.get("h1").should("have.text","Kitchen")})})'}], validation: {ok:true, files:[{path:'cypress/e2e/home.cy.js',ok:true,tests:['home / title']}]}};
-      if (window.__invalidProject) data.validation = {ok:false,files:[{path:'cypress/e2e/home.cy.js',ok:false,error:'不支持的命令'}]};
+      if (window.__invalidProject && !args.request.repairIssues) data.validation = {ok:false,files:[{path:'cypress/e2e/home.cy.js',ok:false,error:'第 21 行：不支持的命令 within'}]};
       window.__emit({event:'ai-event',payload:{id:args.request.id,type:'model',provider:'custom',model:'configured-model'}});
       if (window.__holdAi) data = await new Promise(resolve => {window.__finishAi = () => resolve(data)});
     }

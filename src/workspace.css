@@ -52,6 +52,14 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .ai-drawer { position: fixed; z-index: 10; right: 0; top: 0; bottom: 0; width: min(660px, 90vw); background: var(--side); border-left: 1px solid var(--line); box-shadow: -16px 0 40px rgba(0, 0, 0, 0.3); padding: 18px; overflow: auto; }
 .drawer-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
 .drawer-heading h2 { font-size: 16px; }
+.generation-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.generation-sources legend { padding: 0 5px; color: var(--muted); font-size: 13px; }
+.generation-source input, .generation-test-sources input { width: auto; accent-color: var(--run); }
+.generation-source, .generation-test-sources .check-label { margin: 0; }
+.generation-test-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-height: 180px; overflow: auto; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.generation-test-sources code { overflow-wrap: anywhere; font-size: 11px; }
+.generation-hint { margin: 0; }
+.generation-source-review { margin-top: 10px; }
 .case-target { min-width: 0; border: 0; border-radius: 4px; padding: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
 .case-target:hover:not(:disabled), .case-target[aria-pressed="true"] { color: var(--run); background: rgba(174, 184, 240, 0.1); }
 .ai-adjust { color: var(--run); font-size: 12px; padding: 2px 8px; white-space: nowrap; }

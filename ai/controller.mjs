@@ -4,6 +4,62 @@ import { ProposalStore } from './proposals.mjs'
 import { createPiSession, proposalPrompt, projectPrompt } from './pi-session.mjs'
 import { GeneratedProjectStore, pageUrl } from './projects.mjs'
 
+function sourceList(args) {
+  const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
+  if (args.sources !== undefined && !Array.isArray(args.sources)) throw new Error('生成依据必须是数组')
+  const values = Array.isArray(args.sources) ? args.sources : legacy
+  if (values.some(value => !['link', 'project', 'tests', 'requirements'].includes(value))) throw new Error('生成依据包含未知来源')
+  return [...new Set(values)]
+}
+
+function textRequirement(args) {
+  const value = args.requirementsText ?? ''
+  if (typeof value !== 'string' || value.length > 500000) throw new Error('需求文档文字不能超过 500000 字符')
+  return value.trim()
+}
+
+function readAutomationTests(project, values) {
+  if (!Array.isArray(values)) return []
+  if (values.length > 50) throw new Error('自动化测试用例不能超过 50 个规格文件')
+  let total = 0
+  return values.map(relative => {
+    const file = readSpec(project, relative, true)
+    total += Buffer.byteLength(file.original)
+    if (total > 2 * 1024 * 1024) throw new Error('自动化测试用例内容不能超过 2 MiB')
+    return { path: file.relative, content: file.original }
+  })
+}
+
+function validateGenerationSources(args, project = null) {
+  const sources = sourceList(args)
+  const requirements = textRequirement(args)
+  if (!sources.length) throw new Error('请至少选择一个生成依据')
+  if (sources.includes('link')) {
+    if (typeof args.url !== 'string' || !args.url.trim()) throw new Error('请选择页面链接')
+    pageUrl(args.url)
+    if (!args.pageContext || typeof args.pageContext !== 'object' || typeof args.pageContext.html !== 'string' || !args.pageContext.html.trim()) throw new Error('请先探测页面，再生成用例')
+    pageUrl(args.pageContext.url)
+  }
+  if (sources.includes('requirements') && !requirements) throw new Error('请填写或上传需求文档')
+  if (sources.includes('project') && !project) throw new Error('项目代码依据需要先打开本地项目')
+  const tests = sources.includes('tests') ? readAutomationTests(project, args.automationSpecs) : []
+  if (sources.includes('tests') && !tests.length) throw new Error('请选择至少一个自动化测试用例')
+  return { sources, requirements, tests }
+}
+
+function validateRepairIssues(args) {
+  const values = args.repairIssues ?? []
+  if (!Array.isArray(values) || values.length > 50) throw new Error('语法修复问题列表无效')
+  const issues = values.map(issue => {
+    if (!issue || typeof issue.path !== 'string' || typeof issue.error !== 'string' || issue.path.length > 500 || issue.error.length > 3000) {
+      throw new Error('语法修复问题格式无效')
+    }
+    return { path: issue.path, error: issue.error }
+  })
+  if (Buffer.byteLength(JSON.stringify(issues)) > 64 * 1024) throw new Error('语法修复问题列表过长')
+  return issues
+}
+
 function abortable(promise, signal) {
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
@@ -53,15 +109,16 @@ export class AiController {
 
   async projectGenerate(args, id) {
     if (!['string', 'number'].includes(typeof id) || String(id).length > 200) throw new Error('AI 请求需要唯一 id')
-    if (typeof args.instruction !== 'string' || !args.instruction.trim() || args.instruction.length > 50000) throw new Error('请填写项目生成要求（最多 50000 字符）')
-    if (!['url', 'project'].includes(args.source)) throw new Error('请选择链接或项目代码生成模式')
-    const source = args.source
-    if (source === 'project' && !args.project) throw new Error('本地链接与项目代码模式需要项目目录')
-    const project = source === 'project' ? projectRoot(args.project) : process.cwd()
-    const url = pageUrl(args.url)
-    if (!args.pageContext || typeof args.pageContext !== 'object' || typeof args.pageContext.html !== 'string' || !args.pageContext.html.trim()) throw new Error('请先探测页面，再生成用例')
-    pageUrl(args.pageContext.url)
-    if (JSON.stringify(args.pageContext).length > 200000) throw new Error('页面探测内容过长')
+    if (typeof args.instruction !== 'string' || args.instruction.length > 50000) throw new Error('生成要求不能超过 50000 字符')
+    const preliminary = sourceList(args)
+    if (!preliminary.length) throw new Error('请至少选择一个生成依据')
+    const needsProject = preliminary.includes('project') || preliminary.includes('tests')
+    if (needsProject && !args.project) throw new Error('项目代码或自动化测试依据需要项目目录')
+    const project = needsProject ? projectRoot(args.project) : process.cwd()
+    const evidence = validateGenerationSources(args, project)
+    const repairIssues = validateRepairIssues(args)
+    if (JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
+    const url = evidence.sources.includes('link') ? pageUrl(args.url) : ''
     const settings = this.settings.read()
     const skills = discoverSkills(project, settings.skillPaths)
     const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
@@ -79,7 +136,7 @@ export class AiController {
     const event = data => this.emit({ event: 'ai-event', data: { ...data, id } })
     try {
       event({ type: 'started', spec: '', test: '项目生成' })
-      const creating = Promise.resolve().then(() => this.createSession({ project, settings, skillPath: skill.path, includeProject: source === 'project', projectMode: true, signal }))
+      const creating = Promise.resolve().then(() => this.createSession({ project, settings, skillPath: skill.path, includeProject: evidence.sources.includes('project'), projectMode: true, signal }))
       void creating.then(session => { if (signal.aborted) session.dispose() }, () => {})
       job.session = await abortable(creating, signal)
       signal.throwIfAborted()
@@ -89,7 +146,7 @@ export class AiController {
         if (value.type === 'message_update' && value.assistantMessageEvent?.type === 'text_delta') event({ type: 'text_delta', text: value.assistantMessageEvent.delta })
         else if (value.type === 'tool_execution_start' || value.type === 'tool_execution_end') event({ type: value.type, toolName: value.toolName, path: value.args?.path, isError: value.isError || false })
       })
-      await abortable(job.session.prompt(projectPrompt({ ...args, url }, skill)), signal)
+      await abortable(job.session.prompt(projectPrompt({ ...args, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill)), signal)
       signal.throwIfAborted()
       const checkFinal = () => {
         const message = [...(job.session.messages || [])].reverse().find(item => item.role === 'assistant')
@@ -104,7 +161,7 @@ export class AiController {
         signal.throwIfAborted()
         checkFinal()
       }
-      const metadata = { baseUrl: url, source, sourceProject: source === 'project' ? project : '', pageContext: args.pageContext }
+      const metadata = { baseUrl: url, source: evidence.sources.join('+'), sourceProject: evidence.sources.includes('project') ? project : '', pageContext: args.pageContext }
       let result
       try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }
       catch (error) {
@@ -146,6 +203,11 @@ export class AiController {
       throw new Error(command === 'ai_adjust' ? '请填写用例调整要求或具体的页面/步骤说明（最多 50000 字符）' : '请填写 AI 调整或生成要求（最多 50000 字符）')
     }
     const project = projectRoot(args.project)
+    if (args.sources) {
+      const evidence = validateGenerationSources(args, project)
+      if (JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
+      args = { ...args, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests }
+    }
     const diskSnapshot = readSpec(project, args.spec || 'cypress/e2e/ai-generated.cy.js', command === 'ai_adjust')
     const sourceOverride = command === 'ai_adjust' && typeof args.sourceOverride === 'string' ? args.sourceOverride : null
     if (sourceOverride !== null && (!sourceOverride.trim() || Buffer.byteLength(sourceOverride) > 1024 * 1024)) throw new Error('当前用例覆盖内容为空或超过 1 MiB')
@@ -165,7 +227,8 @@ export class AiController {
     const event = data => this.emit({ event: 'ai-event', data: { ...data, id } })
     try {
       event({ type: 'started', spec: snapshot.relative, test: args.test || '' })
-      const creating = Promise.resolve().then(() => this.createSession({ project, settings, skillPath: skill?.path, signal }))
+      const creating = Promise.resolve().then(() => this.createSession({ project, settings, skillPath: skill?.path,
+        includeProject: args.sources ? args.sources.includes('project') : true, signal }))
       // A factory finishing after cancellation must not leak an agent session.
       void creating.then(session => { if (signal.aborted) session.dispose() }, () => {})
       job.session = await abortable(creating, signal)
