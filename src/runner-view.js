@@ -108,6 +108,7 @@ export function paintRow(node, event, kind) {
     ? `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
     : `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
   node.querySelector('.line').textContent = text
+  node.querySelector('.line').title = text
   if (kind !== 'cmd') return
   node.dataset.command = event.command || ''
   const long = text.length > 88
