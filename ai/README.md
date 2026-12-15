@@ -156,6 +156,20 @@ with creation time and source metadata. Project drafts are limited to 50 input f
 opening a saved batch in the runner and preserves the original single-file generation flow
 under a collapsed section.
 
+## Runner rounds and reset
+
+The toolbar includes a reset button and a round count (default 1, integers 1–100). Full selected-spec
+runs execute sequential rounds using one frozen request snapshot, keep each round's logs, and
+aggregate actual pass/fail totals. Failed rounds do not silently end the batch. Stop prevents any
+subsequent round; row-level case/step reruns remain single executions. `run_specs` accepts an optional
+`runId` (1–128 characters), echoed on streamed events. The UI rejects stale round events and namespaces
+row IDs so repeated backend command IDs cannot overwrite earlier rounds. Older callers may omit it.
+Reset restores the round count to 1 and clears log/counters/selection, but preserves the opened
+project, selected specs, certificate option, generated drafts and memory overrides. It does not stop
+a browser or write files. Active runs/page navigation disable reset; an active AI adjustment rejects
+it without discarding the task. `npm run test:rounds` uses a temporary local project and the running
+desktop app to verify actual repeated execution, correlated events and stop-at-boundary behavior.
+
 ## Settings and authentication
 
 Settings live in `$CYPRESS_TAURI_AI_HOME/settings.json`, defaulting to

@@ -54,6 +54,11 @@ const runner = createRunner({
     }
     return true
   },
+  onReset() {
+    if (adjuster?.isBusy()) { runner.notice('请先完成或取消当前 AI 操作，再重置运行记录。', 'bad'); return false }
+    drawer.hidden = true; pageSelection = ''; lastFocus = null
+    return true
+  },
   onProject(info) {
     if (projectRoot !== info.root) {
       projectRoot = info.root

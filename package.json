@@ -12,6 +12,7 @@
     "test:probe": "node src/tests/probe-desktop.mjs",
     "test:navigation": "node src/tests/href-navigation-desktop.mjs",
     "test:project-edit": "node src/tests/project-edit-desktop.mjs",
+    "test:rounds": "node src/tests/runner-rounds-desktop.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

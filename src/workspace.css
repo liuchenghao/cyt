@@ -26,6 +26,10 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .runner-header > .certificate-warning { margin: 0; padding: 6px 10px; border: 1px solid rgba(232, 174, 89, 0.25); border-radius: 6px; background: rgba(232, 174, 89, 0.05); }
 .bar .certificate-policy { display: flex; align-items: center; flex: 0 0 auto; white-space: nowrap; }
 .bar > button, .bar > select, .bar .certificate-policy { min-height: 32px; }
+.run-rounds { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.bar .run-rounds input { width: 58px; min-width: 0; height: 32px; padding: 4px 6px; text-align: center; }
+.round-heading { margin: 16px 0 6px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.round-heading:first-child { margin-top: 0; border-top: 0; }
 .form-notice { font-size: 13px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .form-notice.bad { color: var(--bad); }
 .form-notice.ok { color: var(--good); }

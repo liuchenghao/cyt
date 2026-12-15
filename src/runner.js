@@ -1,13 +1,15 @@
 import { call, desktop, subscribe } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
 import { el } from './ui.js'
-import { createRunnerView, renderSummary, statusText, describeRun, renderTargetSummary, casesFromGroups } from './runner-view.js'
+import { createRunnerView, renderSummary, describeRun, renderTargetSummary, casesFromGroups, paintRow as paint, toggleRow as toggleFold } from './runner-view.js'
+import { readRounds, runRounds, runRequestId } from './runner-rounds.js'
 import { createOverrideStore } from './runner-overrides.js'
 
-export function createRunner({ side, root, certificatePolicy, onAdjust, onProject, onState, onCases = () => {} }) {
-const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
+export function createRunner({ side, root, certificatePolicy, onAdjust, onReset, onProject, onState, onCases = () => {} }) {
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
 const nodes = new Map()
-const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0, pageBusy: false }
+const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0, pageBusy: false, round: 0, activeRunId: '', stopRequested: false, pauseRequested: false }
+let pinGroup = null
 const groups = new Map()
 const pauseBtn = el('button', null, '暂停')
 pauseBtn.disabled = true
@@ -39,7 +41,13 @@ function syncRun() {
   openBtn.disabled = state.running || state.pageBusy
   exampleBtn.disabled = state.running || state.pageBusy
   certificate.setBusy(state.running || state.pageBusy)
-  pauseBtn.disabled = !state.running || state.pageBusy
+  pauseBtn.disabled = !state.running || state.pageBusy || state.stopRequested || (state.pauseRequested && !state.paused)
+  roundsInput.disabled = state.running || state.pageBusy
+  resetBtn.disabled = state.running || state.pageBusy
+  browserSelect.disabled = state.running || state.pageBusy
+  modeSelect.disabled = state.running || state.pageBusy
+  baseInput.disabled = state.running || state.pageBusy
+  stopBtn.disabled = !state.running || state.stopRequested
   pauseBtn.textContent = state.paused ? '继续运行' : '暂停'
   const boxes = [...specs.querySelectorAll('input')]
   const selected = boxes.filter((input) => input.checked).length
@@ -101,8 +109,9 @@ function groupKey(event) {
 function ensureGroup(event) {
   const key = groupKey(event)
   let group = groups.get(key)
-  if (!group) {
+  if (!group || group.dataset.round !== String(event.round || 0)) {
     group = el('div', 'group shut')
+    group.dataset.round = String(event.round || 0)
     group.append(el('div', 'steps'))
     groups.set(key, group)
     log.append(group)
@@ -119,49 +128,6 @@ function setGroupOpen(group, open) {
   fold.setAttribute('aria-expanded', open ? 'true' : 'false')
 }
 
-function toggleFold(node, fold) {
-  if (node.classList.contains('case')) {
-    const group = node.parentElement
-    const shut = group.classList.toggle('shut')
-    fold.textContent = shut ? '▸' : '▾'
-    fold.setAttribute('aria-expanded', shut ? 'false' : 'true')
-    return
-  }
-  const open = node.classList.toggle('open')
-  node.classList.toggle('clamp', !open)
-  fold.textContent = open ? '▾' : '▸'
-  fold.setAttribute('aria-expanded', open ? 'true' : 'false')
-}
-
-function rowText(event) {
-  if (event.phase === 'command') {
-    return `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
-  }
-  return `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
-}
-
-function paint(node, event, kind) {
-  for (const name of ['passed', 'failed', 'running', 'pinned', 'cancelled', 'info']) node.classList.remove(name)
-  node.classList.add(event.status || 'info')
-  node.querySelector('.tag').textContent = statusText(event.status)
-  const text = rowText(event)
-  node.querySelector('.line').textContent = text
-  if (kind !== 'cmd') return
-  node.dataset.command = event.command || ''
-  const long = text.length > 88
-  const fold = node.querySelector('.fold')
-  fold.classList.toggle('idle', !long)
-  if (!long) {
-    node.classList.remove('clamp', 'open')
-    return
-  }
-  if (!node.classList.contains('open')) {
-    node.classList.add('clamp')
-    fold.textContent = '▸'
-    fold.setAttribute('aria-expanded', 'false')
-  }
-}
-
 function rowFor(event, kind) {
   empty.remove()
   let node = nodes.get(event.id)
@@ -169,6 +135,7 @@ function rowFor(event, kind) {
     node = el('div', kind)
     node.dataset.spec = event.spec || ''
     node.dataset.test = event.test || ''
+    node.dataset.round = String(event.round || 0)
     const fold = el('button', 'fold', '▸')
     fold.type = 'button'
     fold.setAttribute('aria-label', kind === 'case' ? '展开或收起用例' : '展开或收起命令')
@@ -188,14 +155,14 @@ function rowFor(event, kind) {
     run.setAttribute('aria-label', kind === 'case' ? `运行用例 ${event.test}` : `运行到步骤 ${event.command}`)
     run.addEventListener('click', (ev) => {
       ev.stopPropagation()
-      runTarget(event.spec, event.test, Number(node.dataset.index || 0)).catch(error => setError(String(error)))
+      runTarget(event.spec, event.test, Number(node.dataset.index || 0), node.closest('.group')).catch(error => setError(String(error)))
     })
     const line = el(kind === 'case' && event.test ? 'button' : 'span', 'line')
     node.append(el('span', 'rail'), run, fold, el('span', 'tag'), line)
     if (kind === 'case' && event.test) {
       const adjust = el('button', 'ai-adjust', 'AI 调整')
       const select = (open = false) => {
-        const steps = [...(groups.get(groupKey(event))?.querySelectorAll('.cmd') || [])].map(row => ({
+        const steps = [...(node.parentElement.querySelectorAll('.cmd') || [])].map(row => ({
           index: Number(row.dataset.index), command: row.dataset.command || '',
         }))
         if (onAdjust({ spec: event.spec, test: event.test, steps }, open) === false) return
@@ -229,19 +196,24 @@ function rowFor(event, kind) {
   if (!state.pinning) log.scrollTop = log.scrollHeight
 }
 
-async function runTarget(spec, test, command = 0) {
+async function runTarget(spec, test, command = 0, selectedGroup) {
   if (!state.project || state.running || state.pageBusy) return
   if (!spec || !test) return
   for (const item of log.querySelectorAll('.picked, .later, .running')) {
     item.classList.remove('picked', 'later', 'running')
   }
-  const group = groups.get(`${spec}\n${test}`)
+  const group = selectedGroup || groups.get(`${spec}\n${test}`)
   const mainRows = [...(group?.querySelectorAll('.cmd') || [])]
   const node = command > 0 ? mainRows[command - 1] : group?.querySelector('.case')
   node?.classList.add('picked')
   setGroupOpen(group, true)
   state.running = true
   state.paused = false
+  state.round = 0
+  state.pauseRequested = false
+  state.activeRunId = runRequestId()
+  state.stopRequested = false
+  pinGroup = group
   state.pinning = true
   state.pinCursor = 0
   runBtn.disabled = true
@@ -254,6 +226,7 @@ async function runTarget(spec, test, command = 0) {
       request: {
         project: state.project.root,
         specs: [spec],
+        runId: state.activeRunId,
         ignoreCertificateErrors: certificate.input.checked,
         overrides: specOverrides.selected([spec]),
         browser: browserSelect.value,
@@ -270,7 +243,7 @@ async function runTarget(spec, test, command = 0) {
         if (Number(row.dataset.index || '-1') > command) row.classList.add('later')
       }
     }
-    const counts = renderTargetSummary(log, summary, { spec, test }, paint)
+    const counts = renderTargetSummary(log, summary, { spec, test, row: group?.querySelector('.case') }, paint)
     passedCount.textContent = String(counts.passed)
     failedCount.textContent = String(counts.failed)
     const outcome = describeRun(summary, command)
@@ -285,6 +258,9 @@ async function runTarget(spec, test, command = 0) {
     state.running = false
     state.paused = false
     state.pinning = false
+    state.pauseRequested = false
+    pinGroup = null
+    state.activeRunId = ''
     stopBtn.disabled = true
     syncRun()
   }
@@ -292,7 +268,7 @@ async function runTarget(spec, test, command = 0) {
 
 function applyPin(event) {
   if (event.phase === 'test') {
-    const group = groups.get(groupKey(event))
+    const group = pinGroup || groups.get(groupKey(event))
     const row = group?.querySelector('.case')
     if (!row) return
     paint(row, event, 'case')
@@ -300,7 +276,7 @@ function applyPin(event) {
     return
   }
   if (event.phase !== 'command') return
-  const group = groups.get(groupKey(event))
+  const group = pinGroup || groups.get(groupKey(event))
   const rows = group ? [...group.querySelectorAll('.cmd')] : []
   if (event.status === 'running') {
     const row = rows[state.pinCursor]
@@ -375,50 +351,62 @@ verifyBtn.addEventListener('click', async () => {
 
 runBtn.addEventListener('click', async () => {
   if (!state.project || state.running || state.pageBusy) return
+  let rounds
+  try { rounds = readRounds(roundsInput.value) } catch (error) { setError(String(error)); return }
+  const selected = selectedSpecs()
+  const request = { project: state.project.root, specs: selected, overrides: specOverrides.selected(selected),
+    ignoreCertificateErrors: certificate.input.checked, browser: browserSelect.value,
+    headless: modeSelect.value === 'headless', baseUrl: baseInput.value.trim() || null, keepOpen: modeSelect.value !== 'headless' }
   state.running = true
   state.paused = false
-  runBtn.disabled = true
-  stopBtn.disabled = false
+  state.stopRequested = false
+  state.pauseRequested = false
   resetLog()
   setError('')
   setStatus('运行中', 'running')
   syncRun()
   try {
-    const summary = await call('run_specs', {
-      request: {
-        project: state.project.root,
-        specs: selectedSpecs(),
-        ignoreCertificateErrors: certificate.input.checked,
-        overrides: specOverrides.selected(selectedSpecs()),
-        browser: browserSelect.value,
-        headless: modeSelect.value === 'headless',
-        baseUrl: baseInput.value.trim() || null,
-        keepOpen: modeSelect.value !== 'headless',
+    const result = await runRounds({ rounds, request, shouldStop: () => state.stopRequested,
+      run: request => call('run_specs', { request }),
+      async onStart({ round, count, runId }) {
+        while (state.pauseRequested && !state.stopRequested) await new Promise(resolve => setTimeout(resolve, 20))
+        if (state.stopRequested) return
+        state.round = round; state.activeRunId = runId
+        if (count > 1) { empty.remove(); log.append(el('h3', 'round-heading', `第 ${round} / ${count} 轮`)) }
+        setBanner(count > 1 ? `正在运行第 ${round} / ${count} 轮` : '', 'ok')
+      },
+      onComplete({ round, result, summary }) {
+        passedCount.textContent = String(summary.passed); failedCount.textContent = String(summary.failed)
+        renderSummary(log, result, rowFor, round)
+        state.activeRunId = ''
       },
     })
-    passedCount.textContent = String(summary.passed)
-    failedCount.textContent = String(summary.failed)
-    renderSummary(log, summary, rowFor)
-    const outcome = describeRun(summary)
-    setBanner(outcome.message, outcome.kind)
+    if (!result.interrupted) { passedCount.textContent = String(result.summary.passed); failedCount.textContent = String(result.summary.failed) }
+    const outcome = describeRun(result.summary)
+    const progress = rounds > 1 ? `已完成 ${result.completed} / ${rounds} 轮。` : ''
+    setBanner(progress + outcome.message, outcome.kind)
     setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
-  } catch (error) {
-    setError(String(error))
-    setStatus('已中断', 'bad')
-  } finally {
-    state.running = false
-    state.paused = false
-    stopBtn.disabled = true
-    syncRun()
-  }
+  } catch (error) { setError(String(error)); setStatus('已中断', 'bad') }
+  finally { state.running = false; state.paused = false; state.pauseRequested = false; state.activeRunId = ''; syncRun() }
 })
 
 stopBtn.addEventListener('click', () => {
+  state.stopRequested = true
+  syncRun()
   call('stop_run').catch((error) => setError(String(error)))
 })
 
+resetBtn.addEventListener('click', () => {
+  if (state.running || state.pageBusy || onReset?.() === false) return
+  resetLog()
+  state.round = 0; state.activeRunId = ''; state.stopRequested = false; state.paused = false; state.pauseRequested = false
+  roundsInput.value = '1'
+  setError(''); setStatus('空闲'); syncRun(); onCases()
+})
+
 function applyEvent(event) {
-  if (!event) return
+  if (!event || event.runId && event.runId !== state.activeRunId) return
+  event = { ...event, id: state.round ? `${state.round}:${event.id}` : event.id, round: state.round }
   if (event.phase === 'base' && event.detail) baseInput.value = event.detail
   if (state.pinning) {
     applyPin(event)
@@ -452,8 +440,10 @@ loadInfo().catch((error) => setError(String(error)))
 
 async function pause() {
   if (!state.running || state.paused) return
-  await call('pause_run')
-  if (state.running) {
+  state.pauseRequested = true
+  syncRun()
+  try { await call('pause_run') } catch (error) { state.pauseRequested = false; syncRun(); throw error }
+  if (state.running && !state.stopRequested) {
     state.paused = true
     setStatus('已暂停', 'running')
     setBanner('运行已暂停，可调整用例；点击继续运行恢复。', 'ok')
@@ -465,6 +455,7 @@ async function resume() {
   if (!state.running || !state.paused) return
   await call('resume_run')
   state.paused = false
+  state.pauseRequested = false
   setStatus('运行中', 'running')
   setBanner('已继续运行', 'ok')
   syncRun()

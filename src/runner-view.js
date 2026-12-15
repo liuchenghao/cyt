@@ -44,10 +44,18 @@ modeSelect.append(headed, headless)
 const verifyBtn = el('button', null, '检查浏览器')
 const runBtn = el('button', 'primary', '运行')
 const stopBtn = el('button', null, '停止')
+const resetBtn = el('button', null, '重置')
+const roundsInput = el('input')
+roundsInput.type = 'number'
+roundsInput.min = '1'; roundsInput.max = '100'; roundsInput.step = '1'; roundsInput.value = '1'
+roundsInput.setAttribute('aria-label', '测试轮次')
+roundsInput.title = '整批运行轮次：1 到 100，单用例或步骤定位仍运行一次'
+const roundsField = el('label', 'run-rounds')
+roundsField.append(el('span', null, '测试轮次'), roundsInput)
 runBtn.disabled = true
 stopBtn.disabled = true
 const certificate = createCertificateSwitch(certificatePolicy)
-bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, runBtn, stopBtn)
+bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, roundsField, runBtn, stopBtn, resetBtn)
 const header = el('div', 'runner-header')
 header.append(bar, certificate.warning)
 
@@ -75,7 +83,42 @@ const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也�
 main.append(header, metrics, panel, note)
 
 
-return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+}
+
+export function toggleRow(node, fold) {
+  if (node.classList.contains('case')) {
+    const group = node.parentElement
+    const shut = group.classList.toggle('shut')
+    fold.textContent = shut ? '▸' : '▾'
+    fold.setAttribute('aria-expanded', shut ? 'false' : 'true')
+    return
+  }
+  const open = node.classList.toggle('open')
+  node.classList.toggle('clamp', !open)
+  fold.textContent = open ? '▾' : '▸'
+  fold.setAttribute('aria-expanded', open ? 'true' : 'false')
+}
+
+export function paintRow(node, event, kind) {
+  for (const name of ['passed', 'failed', 'running', 'pinned', 'cancelled', 'info']) node.classList.remove(name)
+  node.classList.add(event.status || 'info')
+  node.querySelector('.tag').textContent = statusText(event.status)
+  const text = event.phase === 'command'
+    ? `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
+    : `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
+  node.querySelector('.line').textContent = text
+  if (kind !== 'cmd') return
+  node.dataset.command = event.command || ''
+  const long = text.length > 88
+  const fold = node.querySelector('.fold')
+  fold.classList.toggle('idle', !long)
+  if (!long) { node.classList.remove('clamp', 'open'); return }
+  if (!node.classList.contains('open')) {
+    node.classList.add('clamp')
+    fold.textContent = '▸'
+    fold.setAttribute('aria-expanded', 'false')
+  }
 }
 
 export function casesFromGroups(groups) {
@@ -113,7 +156,7 @@ export function describeRun(summary, command = 0) {
 }
 
 export function renderTargetSummary(log, summary, target, paint) {
-  const row = [...log.querySelectorAll('.case')].find(node => node.dataset.spec === target.spec && node.dataset.test === target.test)
+  const row = target.row || [...log.querySelectorAll('.case')].reverse().find(node => node.dataset.spec === target.spec && node.dataset.test === target.test)
   const result = summary.tests?.find(test => test.spec === target.spec && test.name === target.test) || summary.tests?.[0]
   if (row) paint(row, {
     phase: 'test', spec: target.spec, test: target.test, command: '',
@@ -123,12 +166,12 @@ export function renderTargetSummary(log, summary, target, paint) {
   return { passed: log.querySelectorAll('.case.passed').length, failed: log.querySelectorAll('.case.failed').length }
 }
 
-export function renderSummary(log, summary, rowFor) {
-  if (log.querySelector('.case')) return
+export function renderSummary(log, summary, rowFor, round = 0) {
+  if (round ? log.querySelector(`.case[data-round="${round}"]`) : log.querySelector('.case')) return
   const tests = summary.tests || []
   if (!tests.length) {
     rowFor({
-      id: 'summary-empty',
+      id: `summary-${round}-empty`, round,
       status: summary.failed ? 'failed' : 'passed',
       phase: 'test',
       spec: '',
@@ -139,7 +182,7 @@ export function renderSummary(log, summary, rowFor) {
   }
   tests.forEach((test, index) => {
     rowFor({
-      id: `summary-${index}`,
+      id: `summary-${round}-${index}`, round,
       status: test.status || 'failed',
       phase: 'test',
       spec: test.spec || '',

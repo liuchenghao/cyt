@@ -10,7 +10,10 @@ export const fixture = `
     constructor() { streams.push(this); }
     addEventListener() {}
   };
-  window.__emit = (event) => streams.forEach(source => source.onmessage?.({data: JSON.stringify(event)}));
+  window.__emit = (event) => {
+    if (event.phase && !event.runId && window.__activeRunId) event = {...event,runId:window.__activeRunId};
+    streams.forEach(source => source.onmessage?.({data: JSON.stringify(event)}));
+  };
   window.__runEvent = (status) => window.__emit({ id: 'case-1', phase: 'test', status,
     spec: 'cypress/e2e/home.cy.js', test: '首页 / case', command: '', detail: '' });
   window.__commandEvent = (status, id = 'step-1', command = 'get ".old"') => window.__emit({ id, phase: 'command', status,
@@ -33,7 +36,11 @@ export const fixture = `
     else if (command === 'ai_settings_get') data = window.__settings;
     else if (command === 'ai_settings_save') data = {...window.__settings, ...args.settings, hasApiKey: true};
     else if (command === 'ai_skills') data = [{name: 'code-test-design', path: '/skills/SKILL.md', description: '生成测试'}];
-    else if (command === 'run_specs') data = await new Promise(resolve => {window.__finishRun = resolve});
+    else if (command === 'run_specs') {
+      window.__activeRunId = args.request.runId;
+      data = await new Promise(resolve => {window.__finishRun = resolve});
+      window.__activeRunId = '';
+    }
     else if (command === 'pause_run') data = await new Promise(resolve => {window.__finishPause = () => resolve({paused: true})});
     else if (command === 'probe_page_url') {
       if (window.__probeError) return new Response(JSON.stringify({ok:false,error:'页面探测超时'}), {status:400});

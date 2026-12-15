@@ -8,6 +8,8 @@ mod windows;
 mod ai;
 mod control;
 mod navigation;
+#[cfg(test)]
+mod run_event_tests;
 use navigation::*;
 use webview::*;
 use bridge::*;
@@ -89,6 +91,8 @@ struct RunRequest {
     project: String,
     specs: Vec<String>,
     #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
     overrides: std::collections::HashMap<String, String>,
     browser: String,
     headless: bool,
@@ -154,6 +158,8 @@ fn execute_run(
     state: &AppState,
     request: RunRequest,
 ) -> Result<RunSummary, String> {
+    if request.run_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128) { return Err("运行请求 ID 为空或超过 128 字符".into()); }
+    let run_id = request.run_id.clone();
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("已有运行中的测试".into());
     }
@@ -213,7 +219,7 @@ fn execute_run(
             until,
             hold: keep.then(|| Arc::clone(&state.live)),
         },
-        &|event| publish(app, state, &event),
+        &|event| publish(app, state, &event, run_id.as_deref()),
     )?;
     if keep && !summary.cancelled {
         closer.0.take();
@@ -309,7 +315,7 @@ fn reveal(app: &AppHandle, window: &WebviewWindow, headless: bool) -> Result<(),
         .map_err(|_| "调整测试页失败".to_string())
 }
 
-fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent) {
+fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent, run_id: Option<&str>) {
     if event.phase == "command" && event.status == "running" {
         state.control.checkpoint(&state.stop);
     }
@@ -322,12 +328,10 @@ fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent) {
             eprintln!("  {}", event.detail);
         }
     }
-    if let Some(app) = app {
-        let _ = app.emit("run://event", event);
-    }
-    if let Ok(line) = serde_json::to_string(event) {
-        state.events.publish(&line);
-    }
+    let Ok(mut payload) = serde_json::to_value(event) else { return };
+    if let Some(id) = run_id { payload["runId"] = json!(id); }
+    if let Some(app) = app { let _ = app.emit("run://event", &payload); }
+    if let Ok(line) = serde_json::to_string(&payload) { state.events.publish(&line); }
 }
 
 fn stop_browser(state: &AppState) {
