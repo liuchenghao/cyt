@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseFrontmatter } from '@earendil-works/pi-coding-agent'
 
 const bundledSkills = fileURLToPath(new URL('../.agents/skills', import.meta.url))
 
@@ -81,8 +82,9 @@ export function discoverSkills(project, configured = []) {
       }
     } else if (path.basename(full) === 'SKILL.md' && stat.size <= 256 * 1024) {
       const source = fs.readFileSync(full, 'utf8')
-      const frontmatter = source.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1] || ''
-      const field = name => frontmatter.match(new RegExp(`^${name}:\\s*(.*)$`, 'm'))?.[1]?.replace(/^['"]|['"]$/g, '')
+      let frontmatter
+      try { ({ frontmatter } = parseFrontmatter(source)) } catch { return }
+      const field = name => typeof frontmatter?.[name] === 'string' ? frontmatter[name].trim() : ''
       skills.set(full, { name: field('name') || path.basename(path.dirname(full)), description: field('description') || '', path: full, filePath: full })
     }
   }

@@ -10,7 +10,7 @@ const SOURCES = [
 ]
 const LABELS = { link: '页面链接', project: '项目代码', tests: '自动化测试用例', requirements: '需求文档' }
 
-export function createProjectGenerator({ runner, onOpen }) {
+export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const root = el('div', 'ai-workbench project-generator')
   const form = el('form', 'ai-form card')
   const sourceList = el('fieldset', 'generation-sources')
@@ -32,7 +32,7 @@ export function createProjectGenerator({ runner, onOpen }) {
   modeField.append(el('span', null, '输出方式'), mode)
   const url = field('页面链接', { type: 'url', placeholder: 'https://example.com 或 http://127.0.0.1:8888' })
   const probe = button('探测链接页面', probePage)
-  const certificate = createCertificateSwitch()
+  const certificate = createCertificateSwitch(certificatePolicy)
   const snapshotText = el('p', 'form-notice')
   const snapshotDetails = el('details', 'source-review')
   snapshotDetails.append(el('summary', null, '查看页面探测结果'))
@@ -49,7 +49,7 @@ export function createProjectGenerator({ runner, onOpen }) {
   const skill = el('select', 'generation-skill')
   skillField.append(el('span', null, 'Skill（生成新用例）'), skill)
   const refresh = button('刷新 Skills', () => loadSkills(true))
-  const skillDescription = el('p', 'muted')
+  const skillDescription = el('p', 'muted generation-skill-description')
   const instruction = field('生成 / 更新要求（可选）', { tag: 'textarea', rows: 4,
     placeholder: '说明期望覆盖的流程、边界、断言或需要更新的行为。可与上方依据自由组合。' })
   const outputPath = field('单规格输出路径', { placeholder: 'cypress/e2e/ai-generated.cy.js' })
@@ -89,6 +89,7 @@ export function createProjectGenerator({ runner, onOpen }) {
   let snapshotUrl = ''
   let skillsKey = null
   let skillChosen = false
+  let skillDescriptions = new Map()
   let lastBatchRequest = null
   let repairAttempted = false
   const review = createProjectReview({ runner, onOpen, canRepair: () => !repairAttempted,
@@ -136,6 +137,7 @@ export function createProjectGenerator({ runner, onOpen }) {
 
   function sync() {
     const locked = busy || probing || saving
+    certificate.setBusy(locked)
     const sources = selectedSources()
     const needsProject = sources.some(source => ['project', 'tests'].includes(source)) || mode.value !== 'batch'
     const hasProject = Boolean(project())
@@ -153,6 +155,7 @@ export function createProjectGenerator({ runner, onOpen }) {
     skillField.hidden = mode.value === 'update'
     refresh.hidden = mode.value === 'update'
     skillDescription.hidden = mode.value === 'update'
+    skillDescription.textContent = skillDescriptions.get(skill.value) || ''
     visible(outputPath, mode.value === 'single')
     targetField.hidden = mode.value !== 'update'
     const target = mode.value !== 'update' || Boolean(selectedTarget())
@@ -160,7 +163,7 @@ export function createProjectGenerator({ runner, onOpen }) {
       : mode.value === 'single' ? '生成单个规格' : '生成更新方案'
     submit.disabled = locked || !sources.length || (needsProject && !hasProject) || !target || (mode.value !== 'update' && !skill.value)
     cancel.disabled = !busy || cancelled || !activeId
-    for (const input of [mode, url.input, certificate.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input,
+    for (const input of [mode, url.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input,
       requirements.input, ...sourceList.querySelectorAll('input'), ...automationSpecs.querySelectorAll('input')]) input.disabled = locked
     review.sync(locked)
     singleProposal.sync(locked)
@@ -176,11 +179,11 @@ export function createProjectGenerator({ runner, onOpen }) {
       if (selectedProject !== project()) return
       const previous = skill.value
       skill.replaceChildren(option('', '选择一个 Skill'))
+      skillDescriptions = new Map(skills.map(entry => [entry.path || entry.filePath, entry.description || '']))
       for (const entry of skills) skill.append(option(entry.path || entry.filePath, entry.name))
       const exists = [...skill.options].some(item => item.value === previous)
       const defaultSkill = skills.find(item => item.name === 'code-test-design')
       skill.value = skillChosen && exists ? previous : defaultSkill?.path || defaultSkill?.filePath || ''
-      skillDescription.textContent = defaultSkill?.description || ''
       skillsKey = key
       await review.loadDirectory(force)
     } catch (error) { feedback.set(error, 'bad') }
@@ -192,15 +195,24 @@ export function createProjectGenerator({ runner, onOpen }) {
     let parsed
     try { parsed = new URL(address) } catch { throw new Error('请填写有效的 HTTP(S) 页面链接') }
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('请填写 HTTP(S) 页面链接')
+    snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true
     snapshotText.textContent = '正在探测页面…'
-    const value = await call('probe_page_url', { url: address, ignoreCertificateErrors: certificate.input.checked })
-    snapshot = typeof value === 'string' ? JSON.parse(value) : value
-    if (!snapshot?.html?.trim()) throw new Error('页面未返回可读取内容，请确认链接已加载。')
-    snapshotUrl = address
-    snapshotText.textContent = `已探测：${snapshot.title || '页面'} · ${snapshot.url}`
-    snapshotOutput.textContent = JSON.stringify(snapshot, null, 2)
-    snapshotDetails.hidden = false
-    return snapshot
+    snapshotText.hidden = false
+    try {
+      const value = await call('probe_page_url', { url: address, ignoreCertificateErrors: certificate.input.checked })
+      snapshot = typeof value === 'string' ? JSON.parse(value) : value
+      if (!snapshot?.html?.trim()) throw new Error('页面未返回可读取内容，请确认链接已加载。')
+      snapshotUrl = address
+      const loading = snapshot.readyState === 'interactive' ? '（正文已就绪，部分资源仍在加载）' : ''
+      snapshotText.textContent = `已探测：${snapshot.title || '页面'} · ${snapshot.url}${loading}`
+      snapshotOutput.textContent = JSON.stringify(snapshot, null, 2)
+      snapshotDetails.hidden = false
+      return snapshot
+    } catch (error) {
+      snapshot = null; snapshotUrl = ''; snapshotOutput.textContent = ''; snapshotDetails.hidden = true
+      snapshotText.textContent = '页面探测失败，请查看下方错误并重试。'
+      throw error
+    }
   }
 
   async function probePage() {
@@ -266,13 +278,19 @@ export function createProjectGenerator({ runner, onOpen }) {
   url.input.addEventListener('input', () => {
     snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
   })
-  certificate.input.addEventListener('change', () => {
+  certificate.onChange(() => {
     snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
   })
   checks.get('link').addEventListener('change', sync)
   checks.get('project').addEventListener('change', sync)
   checks.get('tests').addEventListener('change', () => { renderAutomationSources(); renderTargets(); sync() })
   checks.get('requirements').addEventListener('change', sync)
+
+  function clearValidation() {
+    if (!busy && !probing && !saving && feedback.node.classList.contains('bad')) feedback.set()
+  }
+  form.addEventListener('input', clearValidation)
+  form.addEventListener('change', clearValidation)
 
   form.addEventListener('submit', async event => {
     event.preventDefault()

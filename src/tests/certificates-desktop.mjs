@@ -50,9 +50,19 @@ try {
     const allowed = await call('run_specs', { request: { ...base, ignoreCertificateErrors: true } })
     assert.equal(allowed.failed, 0, `${browser.label} on: ${JSON.stringify(allowed)}`)
     assert.equal(allowed.passed, 1)
+    if (browser.name === 'webview') {
+      const page = await call('navigate_test_page', {url:url+'/target'})
+      assert.match(page.html, /Certificate page/)
+    }
     const disabled = await call('run_specs', { request: { ...base, ignoreCertificateErrors: false } })
     assert.equal(disabled.failed, 1, `${browser.label} off must not reuse insecure session: ${JSON.stringify(disabled)}`)
     console.log(`PASS: ${browser.label} run: default rejects → on passes → off rejects again (held session)`)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fresh = await call('run_specs', { request: { ...base, keepOpen: false, ignoreCertificateErrors: true } })
+      assert.equal(fresh.failed, 0, `${browser.label} closing-window reuse: ${JSON.stringify(fresh)}`)
+      assert.equal(fresh.passed, 1)
+    }
+    console.log(`PASS: ${browser.label} two consecutive headless runs after closing the held window`)
     await call('stop_run')
   }
 } finally {

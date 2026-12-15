@@ -3,7 +3,8 @@ use super::*;
 // Changing policy requires a fresh WebView so previously accepted TLS connections cannot leak.
 pub(super) fn reusable_window(app: &AppHandle, label: &str, ignore: bool) -> Result<Option<WebviewWindow>, String> {
     let Some(window) = app.get_webview_window(label) else { return Ok(None) };
-    if certificate_mode(&window)? == ignore { return Ok(Some(window)); }
+    // A closing window can remain registered briefly; unreadable native state must never be reused.
+    if certificate_mode(&window).is_ok_and(|mode| mode == ignore) { return Ok(Some(window)); }
     window.destroy().map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
     while app.get_webview_window(label).is_some() {
@@ -176,4 +177,11 @@ pub(super) fn install_certificate_policy(window: &WebviewWindow, ignore: bool) -
 #[cfg(target_os = "macos")]
 pub(super) fn navigation_error(window: &WebviewWindow) -> Result<Option<String>, String> {
     macos::state(window, false).map(|(_, error)| error)
+}
+
+pub(super) fn clear_navigation_error(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    { macos::state(window, true).map(|_| ()) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = window; Err("系统 WebView 目前只在 macOS 上运行".into()) }
 }

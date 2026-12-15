@@ -61,7 +61,7 @@ pub(super) fn page_context(state: &AppState) -> Result<Value, String> {
     })())"#)
 }
 
-fn require_webview(state: &AppState) -> Result<(), String> {
+pub(super) fn require_webview(state: &AppState) -> Result<(), String> {
     let active = state.active_browser.lock().map_err(|e| e.to_string())?;
     if active.is_empty() {
         return Err("尚无运行中的被测页面。生成用例可在生成页输入链接并探测；调整页面请先使用系统 WebView 运行用例。".into());

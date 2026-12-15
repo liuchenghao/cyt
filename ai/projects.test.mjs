@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { AiController } from './controller.mjs'
 import { GeneratedProjectStore } from './projects.mjs'
 
@@ -36,6 +37,21 @@ test('each batch saves an independent loadable project, preserves existing direc
   const other = store.save({ projectId: second.projectId, destination, projectName: 'batch-2' })
   assert.equal(JSON.parse(fs.readFileSync(path.join(other.projectPath, '.cypress-tauri-project.json'))).sourceProject, '/source')
   assert.throws(() => store.save({ projectId: first.projectId, destination }), /不存在/)
+})
+
+test('generated projects disable the omitted Cypress support file, with and without a page URL', async t => {
+  const root = directory(t)
+  const store = new GeneratedProjectStore()
+  for (const [name, baseUrl] of [['with-link', args.url], ['without-link', '']]) {
+    const project = store.add(JSON.stringify({ ...draft, files: [...draft.files,
+      { path: 'cypress.config.js', content: "export default {e2e:{supportFile:'cypress/support/missing.js'}}" },
+    ] }), { baseUrl })
+    const saved = store.save({ projectId: project.projectId, destination: root, projectName: name })
+    const { default: config } = await import(pathToFileURL(path.join(saved.projectPath, 'cypress.config.js')).href)
+    assert.equal(config.e2e.supportFile, false, 'official Cypress must not search for a support file that the generator does not emit')
+    assert.equal(fs.existsSync(path.join(saved.projectPath, 'cypress/support/e2e.js')), false)
+    assert.equal(fs.readFileSync(path.join(saved.projectPath, draft.files[0].path), 'utf8'), spec)
+  }
 })
 
 test('project output rejects traversal, duplicates, empty files and unsafe URLs; host controls config', () => {

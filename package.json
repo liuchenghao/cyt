@@ -9,6 +9,8 @@
     "test": "node --test ai/*.test.mjs src/tests/*.test.mjs",
     "test:desktop": "node src/tests/desktop-smoke.mjs",
     "test:certificates": "node src/tests/certificates-desktop.mjs",
+    "test:probe": "node src/tests/probe-desktop.mjs",
+    "test:navigation": "node src/tests/href-navigation-desktop.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -38,6 +38,7 @@ pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Val
             state.control.reset();
             Ok(Value::Null)
         }
+        "navigate_test_page" => navigate_page(state, args["url"].as_str().ok_or("缺少链接目标")?),
         "ai_page_context" => page_context(state),
         "ai_page_apply" => apply_page(state, args["script"].as_str().ok_or("缺少页面脚本")?),
         "probe_page_url" => {

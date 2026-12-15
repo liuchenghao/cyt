@@ -131,7 +131,7 @@ test('adjusted reruns show their result and highlight both complete sources', { 
       __proposal = {...__proposal,
         original: 'it("case", () => {\\n  cy.get(".old").should("be.visible")\\n})',
         updated: 'it("case", () => {\\n  cy.get(".old").should("not.exist")\\n})'};
-      document.querySelector('.case-target').click();
+      __click('AI 调整', document.querySelector('.case'));
       document.querySelector('.ai-drawer [aria-label="用例说明"]').value = '检查元素不存在';
       __submit(document.querySelector('.ai-drawer'))`)
     await waitFor('!document.querySelector(".ai-drawer .proposal").hidden')
@@ -164,7 +164,7 @@ test('adjusted reruns show their result and highlight both complete sources', { 
   } finally { await browser.close() }
 })
 
-test('clicking a case locates its AI adjustment without running it', { timeout: 20000 }, async () => {
+test('selecting a case updates an explicitly opened AI adjustment without running it', { timeout: 20000 }, async () => {
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
@@ -178,6 +178,8 @@ test('clicking a case locates its AI adjustment without running it', { timeout: 
         test: '缺失 / 不存在的控件', command: 'get "#not-a-real-control"'});
       document.querySelector('.case-target').click();
     `)
+    assert.equal(await js('document.querySelector(".ai-drawer").hidden'), true, 'selection alone does not open the drawer')
+    await js(`__click('AI 调整', document.querySelector('.case'))`)
     assert.equal(await js('document.querySelector(".ai-drawer").hidden'), false)
     assert.equal(await js('document.querySelector(".ai-drawer .target-label").textContent'), 'cypress/e2e/home.cy.js · 首页 / case')
     assert.equal(await js('document.querySelector(".group").classList.contains("shut")'), false)

@@ -85,13 +85,20 @@ parser validation and rerunning the selected case belong to the caller.
 
 The generation page can work without an opened Cypress project or a prior test run.
 Rust command `probe_page_url({url, ignoreCertificateErrors?: boolean})` opens a separate reusable system WebView, waits for a
-loaded and stable DOM, removes scripts/password/hidden inputs and form values, and returns
-`{url,title,html,links}`. The window stays available for login and reprobes, independently of
+readable and stable DOM after DOMContentLoaded (without waiting for every image or third-party
+resource), removes scripts/password/hidden inputs and form values, and returns
+`{url,title,readyState,html,links}`. An `interactive` snapshot is labelled as still loading some
+resources. Reusing the window first clears its old document so slow navigation cannot return
+stale evidence; probe requests are serialized. `npm run test:probe` verifies a ready DOM with a
+never-finishing image and delayed navigation through the running macOS desktop app. The window stays available for login and reprobes, independently of
 any paused runner window. A redirect is shown as the captured URL. This is page observation;
 it does not crawl every linked route or infer hidden authenticated behavior.
 
-The runner and link probe each offer an independent **ignore HTTPS certificate errors** switch,
-initially off and never persisted. Omitted API options also default to verification. On macOS,
+The runner and link probe display the same session-wide **ignore HTTPS certificate errors** switch,
+initially off and never persisted. Explicit opt-in on either page also applies when opening and
+running a generated project. Disabling on either page revokes it for both and discards the probe
+snapshot. Both controls are locked while probing, generating/saving, or running. Omitted API
+options still default to verification. On macOS,
 a per-window WKNavigationDelegate handles server-trust challenges and forwards other callbacks
 to Wry; Chromium uses an isolated process flag and Firefox uses `acceptInsecureCerts` in BiDi.
 Switching policy replaces the window/session; bypass-mode WebViews use a nonpersistent data store,
@@ -102,12 +109,25 @@ security and is intended only for trusted test environments, not certificate-sec
 `npm run test:certificates` exercises a temporary self-signed HTTPS server through the running desktop
 app: default/off rejects, on succeeds, and off rejects again for probing and all installed browsers.
 
+Selecting a logged case with a literal `should/and("have.attr", "href", target)` opens the last
+asserted href in the held system WebView, without rewriting the spec or adding a test command.
+Relative and protocol-relative targets are resolved against the project's baseUrl. The UI waits
+for an acknowledged pause when running and never automatically resumes. `navigate_test_page({url})`
+validates an absolute HTTP(S) URL (no embedded credentials, at most 8192 characters), requires an
+editable held WebView, preserves its certificate policy, clears old evidence, and returns the
+actual URL/title/redacted DOM. Non-WebView browsers are explicitly unsupported. The AI drawer
+still opens only on the AI-adjust button; selecting a case can navigate while the drawer is closed.
+Loading locks rerun/project switching/resume controls, and a case without an href only selects its
+editor. `npm run test:navigation` verifies real navigation and pause safety with a temporary local site.
+
 `ai_project_generate` requires this page evidence. URL mode permits reading only the selected
 Skill directory; project mode also permits reading the supplied source directory. Both use
 the same saved model, streaming, cancellation and default `code-test-design` Skill. Drafts
 have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,files}`. Each file is
 `{path,content}` under `cypress/e2e/` with a `.cy.js/.jsx/.ts/.tsx` suffix; the host generates
-`cypress.config.js` so the requested URL and spec discovery pattern stay consistent. Rust
+`cypress.config.js` so the requested URL and spec discovery pattern stay consistent. The host sets
+`e2e.supportFile: false` because these standalone batches do not emit a support file; official
+Cypress can therefore load them without searching for `cypress/support/e2e.*`. Rust
 adds `{validation:{ok,files:[{path,ok,tests?,error?}]}}` after parsing every spec and rejects
 saving if any spec is invalid.
 

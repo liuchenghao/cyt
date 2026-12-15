@@ -1,8 +1,9 @@
 import { call, subscribe } from './api.js'
 import { el, button, field, notice, option } from './ui.js'
 import { createProposal } from './proposal.js'
+import { resolveHref } from './href-navigation.js'
 
-export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
+export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNavigateBusy, onPageNavigation }) {
   const adjusting = mode === 'adjust'
   const root = el('div', 'ai-workbench')
   const targetText = el('p', 'target-label')
@@ -151,6 +152,32 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     finally { capturing = false; sync() }
   }
 
+  async function navigateHref(href) {
+    if (busy || applying || capturing) return
+    let url
+    const context = runner.getContext()
+    const report = (message, kind = '') => { feedback.set(message, kind); onPageNavigation?.(message, kind) }
+    try {
+      url = resolveHref(href, context.baseUrl)
+      if (context.browser !== 'webview://tauri') throw new Error('链接目标跳转当前只支持系统 WebView；请使用 WebView 运行并保留页面。')
+    } catch (error) { report(String(error), 'bad'); return }
+    capturing = true
+    onNavigateBusy?.(true)
+    sync()
+    report('正在等待暂停并打开链接目标…')
+    try {
+      await runner.pause()
+      if (context.project !== runner.getContext().project) throw new Error('项目已改变，取消页面跳转。')
+      const page = await call('navigate_test_page', { url })
+      if (context.project !== runner.getContext().project) throw new Error('项目已改变，取消页面跳转。')
+      target.pageUrl = page.url || url
+      pageUrl.input.value = page.url || url
+      pageContext.input.value = JSON.stringify(page, null, 2)
+      report(`已打开链接目标：${page.url || url}。运行不会自动继续。`, 'ok')
+    } catch (error) { report(`链接目标跳转失败：${error}`, 'bad') }
+    finally { capturing = false; onNavigateBusy?.(false); sync() }
+  }
+
   async function cancelAi() {
     if (!activeId || cancelled) return
     cancelled = true
@@ -293,7 +320,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
   function setTarget(value) {
     if (busy || applying || capturing) { feedback.set('请先完成或取消当前 AI 操作。', 'bad'); return false }
     if (target?.spec === value.spec && target?.test === value.test) {
-      target = value
+      target = { ...value, pageUrl: target.pageUrl || value.pageUrl }
       renderSteps(value.steps || [], true)
       sync()
       return true
@@ -303,7 +330,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
     targetText.textContent = `${value.spec} · ${value.test}`
     instruction.input.value = ''
     caseDescription.input.value = value.test || ''
-    pageUrl.input.value = ''
+    pageUrl.input.value = value.pageUrl || ''
     pageDescription.input.value = ''
     renderSteps(value.steps || [])
     pageContext.input.value = ''
@@ -331,5 +358,5 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated }) {
   }
 
   sync()
-  return { root, setTarget, sync, loadSkills, projectChanged, isBusy: () => busy || applying || capturing }
+  return { root, setTarget, navigateHref, sync, loadSkills, projectChanged, isBusy: () => busy || applying || capturing }
 }

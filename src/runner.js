@@ -4,10 +4,10 @@ import { el } from './ui.js'
 import { createRunnerView, renderSummary, statusText, describeRun, renderTargetSummary, casesFromGroups } from './runner-view.js'
 import { createOverrideStore } from './runner-overrides.js'
 
-export function createRunner({ side, root, onAdjust, onProject, onState, onCases = () => {} }) {
-const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root)
+export function createRunner({ side, root, certificatePolicy, onAdjust, onProject, onState, onCases = () => {} }) {
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
 const nodes = new Map()
-const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0 }
+const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0, pageBusy: false }
 const groups = new Map()
 const pauseBtn = el('button', null, '暂停')
 pauseBtn.disabled = true
@@ -35,18 +35,18 @@ function setStatus(text, kind) {
 
 function syncRun() {
   onState({ ...state })
-  projectInput.readOnly = desktop || state.running
-  openBtn.disabled = state.running
-  exampleBtn.disabled = state.running
-  certificate.input.disabled = state.running
-  pauseBtn.disabled = !state.running
+  projectInput.readOnly = desktop || state.running || state.pageBusy
+  openBtn.disabled = state.running || state.pageBusy
+  exampleBtn.disabled = state.running || state.pageBusy
+  certificate.setBusy(state.running || state.pageBusy)
+  pauseBtn.disabled = !state.running || state.pageBusy
   pauseBtn.textContent = state.paused ? '继续运行' : '暂停'
   const boxes = [...specs.querySelectorAll('input')]
   const selected = boxes.filter((input) => input.checked).length
   specCount.textContent = boxes.length ? `${selected}/${boxes.length}` : '0'
   allBtn.textContent = boxes.length && selected === boxes.length ? '取消' : '全选'
-  if (!state.running) runBtn.disabled = selected === 0 || browserSelect.options.length === 0
-  for (const button of log.querySelectorAll('.run')) button.disabled = state.running || !button.parentElement.dataset.test
+  if (!state.running) runBtn.disabled = state.pageBusy || selected === 0 || browserSelect.options.length === 0
+  for (const button of log.querySelectorAll('.run')) button.disabled = state.running || state.pageBusy || !button.parentElement.dataset.test
 }
 
 function selectedSpecs() {
@@ -179,7 +179,7 @@ function rowFor(event, kind) {
     })
     node.addEventListener('click', (ev) => {
       if (ev.target.closest('button')) return
-      if (kind === 'case' && event.test) node.querySelector('.ai-adjust').click()
+      if (kind === 'case' && event.test) node.querySelector('.case-target').click()
       else toggleFold(node, fold)
     })
     const run = el('button', event.test ? 'run' : 'run idle', '运行')
@@ -194,22 +194,22 @@ function rowFor(event, kind) {
     node.append(el('span', 'rail'), run, fold, el('span', 'tag'), line)
     if (kind === 'case' && event.test) {
       const adjust = el('button', 'ai-adjust', 'AI 调整')
-      line.type = 'button'
-      line.classList.add('case-target')
-      line.setAttribute('aria-pressed', 'false')
-      line.addEventListener('click', () => adjust.click())
-      adjust.type = 'button'
-      adjust.setAttribute('aria-label', `AI 调整用例 ${event.test}`)
-      adjust.addEventListener('click', (ev) => {
-        ev.stopPropagation()
+      const select = (open = false) => {
         const steps = [...(groups.get(groupKey(event))?.querySelectorAll('.cmd') || [])].map(row => ({
           index: Number(row.dataset.index), command: row.dataset.command || '',
         }))
-        if (onAdjust({ spec: event.spec, test: event.test, steps }) === false) return
+        if (onAdjust({ spec: event.spec, test: event.test, steps }, open) === false) return
         log.querySelector('.case-target[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false')
         line.setAttribute('aria-pressed', 'true')
         setGroupOpen(node.parentElement, true)
-      })
+      }
+      line.type = 'button'
+      line.classList.add('case-target')
+      line.setAttribute('aria-pressed', 'false')
+      line.addEventListener('click', () => select())
+      adjust.type = 'button'
+      adjust.setAttribute('aria-label', `AI 调整用例 ${event.test}`)
+      adjust.addEventListener('click', (ev) => { ev.stopPropagation(); select(true) })
       node.append(adjust)
     }
     nodes.set(event.id, node)
@@ -230,7 +230,7 @@ function rowFor(event, kind) {
 }
 
 async function runTarget(spec, test, command = 0) {
-  if (!state.project || state.running) return
+  if (!state.project || state.running || state.pageBusy) return
   if (!spec || !test) return
   for (const item of log.querySelectorAll('.picked, .later, .running')) {
     item.classList.remove('picked', 'later', 'running')
@@ -374,7 +374,7 @@ verifyBtn.addEventListener('click', async () => {
 })
 
 runBtn.addEventListener('click', async () => {
-  if (!state.project || state.running) return
+  if (!state.project || state.running || state.pageBusy) return
   state.running = true
   state.paused = false
   runBtn.disabled = true
@@ -471,18 +471,19 @@ async function resume() {
 }
 
 function rerun({ spec, test }) {
-  if (state.running) throw new Error('请先结束当前运行，再重跑此用例。')
+  if (state.running || state.pageBusy) throw new Error('请先结束当前运行或页面跳转，再重跑此用例。')
   const row = [...log.querySelectorAll('.case')].find((node) => node.dataset.spec === spec && node.dataset.test === test)
   if (!row) throw new Error('该用例尚无运行记录，请先运行对应规格。')
   return runTarget(spec, test, 0)
 }
 
 return {
-  getContext: () => ({ ...state, project: state.project?.root || '', specs: state.project?.specs || [], browser: browserSelect.value }),
+  getContext: () => ({ ...state, project: state.project?.root || '', specs: state.project?.specs || [], baseUrl: baseInput.value.trim() || state.project?.baseUrl || '', browser: browserSelect.value }),
   getOverride: specOverrides.get, setOverride: specOverrides.set, restoreOverride: specOverrides.restore,
-  pause, resume, rerun,
+  pause, resume, rerun, notice: setBanner,
+  setPageBusy: value => { state.pageBusy = value; syncRun() },
   openProject: async path => {
-    if (state.running) throw new Error('请先结束当前运行，再打开生成的项目。')
+    if (state.running || state.pageBusy) throw new Error('请先结束当前运行或页面跳转，再打开生成的项目。')
     await choose(path)
   },
   refreshProject: async () => {

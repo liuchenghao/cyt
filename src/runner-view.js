@@ -2,7 +2,7 @@ import { el } from './ui.js'
 import { desktop } from './api.js'
 import { createCertificateSwitch } from './certificate-switch.js'
 
-export function createRunnerView(side, main) {
+export function createRunnerView(side, main, certificatePolicy) {
 const brand = el('div', 'brand')
 brand.append(el('div', 'mark', 'C'), el('div', 'brand-name', 'Cypress'))
 const ver = el('span', 'ver', '16.3.0')
@@ -46,8 +46,10 @@ const runBtn = el('button', 'primary', '运行')
 const stopBtn = el('button', null, '停止')
 runBtn.disabled = true
 stopBtn.disabled = true
-const certificate = createCertificateSwitch()
+const certificate = createCertificateSwitch(certificatePolicy)
 bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, runBtn, stopBtn)
+const header = el('div', 'runner-header')
+header.append(bar, certificate.warning)
 
 const metrics = el('div', 'metrics')
 const passed = el('div', 'metric')
@@ -63,14 +65,14 @@ metrics.append(passed, failed, statusCard)
 
 const panel = el('section', 'panel')
 const panelHead = el('div', 'panel-head')
-panelHead.append(el('h2', null, '日志'), el('span', 'hint', '点用例定位右侧 AI 调整，小三角展开或收起，点运行才执行'))
+panelHead.append(el('h2', null, '日志'), el('span', 'hint', '点用例切换选择，点 AI 调整打开面板；小三角展开或收起，点运行才执行'))
 const log = el('div', 'log')
 const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
 const banner = el('p', 'banner')
 panel.append(panelHead, banner, log)
 const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 只能拦截页面里的 fetch 和 XHR。不含组件测试、时间旅行和 Cypress Cloud。')
-main.append(bar, metrics, panel, note)
+main.append(header, metrics, panel, note)
 
 
 return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, runBtn, stopBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }

@@ -49,7 +49,7 @@ export class GeneratedProjectStore {
     const data = {
       projectId, projectName: typeof parsed.projectName === 'string' ? parsed.projectName.trim() : '', summary: parsed.summary,
       baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url,
-      files: [{ path: 'cypress.config.js', content: `export default { e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}' } }\n` }, ...specs],
+      files: [{ path: 'cypress.config.js', content: `export default { e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}' } }\n` }, ...specs],
     }
     this.projects.set(projectId, data)
     while (this.projects.size > 100) this.projects.delete(this.projects.keys().next().value)

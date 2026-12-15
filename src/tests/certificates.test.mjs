@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { openBrowser } from './browser.mjs'
 import { fixture } from './ui-fixture.mjs'
 
-test('certificate switches default to verification and scope probe/run requests without persistence', { timeout: 30000 }, async () => {
+test('certificate switches default to verification and share the session opt-in without persistence', { timeout: 30000 }, async () => {
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
@@ -26,20 +26,20 @@ test('certificate switches default to verification and scope probe/run requests 
     await js(`__submit(document.querySelector('.project-generator'))`)
     await waitFor('__calls.some(c => c.command === "ai_project_generate")')
     assert.equal(await js('__calls.filter(c => c.command === "probe_page_url")[1].args.ignoreCertificateErrors'), true)
-    assert.equal(await js('document.querySelector(".bar .certificate-policy input").checked'), false, 'probe opt-in cannot change runner policy')
+    assert.equal(await js('document.querySelector(".bar .certificate-policy input").checked'), true, 'probe opt-in must also be visible in the runner')
 
     await js(`__click('运行', document.querySelector('.workspace-nav'));
       document.querySelector('input[aria-label="项目目录"]').value = '/project'; __click('打开')`)
     await waitFor('document.querySelectorAll(".spec input").length === 1')
     await js(`__click('运行', document.querySelector('.bar'))`)
     await waitFor('Boolean(window.__finishRun)')
-    assert.equal(await js('__calls.find(c => c.command === "run_specs").args.request.ignoreCertificateErrors'), false)
+    assert.equal(await js('__calls.find(c => c.command === "run_specs").args.request.ignoreCertificateErrors'), true)
     assert.equal(await js('document.querySelector(".bar .certificate-policy input").disabled'), true)
     await js(`__runEvent('passed'); __commandEvent('passed'); __finishRun({passed:1,failed:0,cancelled:false,tests:[]})`)
     await waitFor('!document.querySelector(".bar .certificate-policy input").disabled')
     await js(`document.querySelector('.bar .certificate-policy input').click(); __click('运行', document.querySelector('.case'))`)
     await waitFor('__calls.filter(c => c.command === "run_specs").length === 2')
-    assert.equal(await js('__calls.filter(c => c.command === "run_specs")[1].args.request.ignoreCertificateErrors'), true, 'case reruns use the current switch')
+    assert.equal(await js('__calls.filter(c => c.command === "run_specs")[1].args.request.ignoreCertificateErrors'), false, 'case reruns use the revoked opt-in')
     await js(`__finishRun({passed:1,failed:0,cancelled:false,tests:[]})`)
     await waitFor('!document.querySelector(".bar .certificate-policy input").disabled')
     assert.equal(await js('__calls.some(c => c.command === "ai_settings_save")'), false)

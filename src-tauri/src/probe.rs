@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn probe_page(state: &AppState, input: &str, ignore: bool) -> Result<Value, String> {
+    let _probe_guard = state.probe_lock.lock().map_err(|e| e.to_string())?;
     let url = tauri::Url::parse(input).map_err(|_| "页面链接无效")?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
         || !url.username().is_empty() || url.password().is_some() {
@@ -9,7 +10,7 @@ pub(super) fn probe_page(state: &AppState, input: &str, ignore: bool) -> Result<
     let app = state.app.lock().map_err(|e| e.to_string())?.clone().ok_or("链接探测需要桌面窗口")?;
     // A separate, reusable window preserves login cookies and leaves paused tests intact.
     let window = if let Some(window) = reusable_window(&app, "page-probe", ignore)? {
-        window.navigate(url.clone()).map_err(|e| e.to_string())?;
+        reset_probe(&window)?;
         let _ = window.show();
         window
     } else {
@@ -26,24 +27,39 @@ pub(super) fn probe_page(state: &AppState, input: &str, ignore: bool) -> Result<
             let _ = window.destroy();
             return Err(error);
         }
-        window.navigate(url).map_err(|e| e.to_string())?;
         window
     };
-    capture_probe(&window)
+    window.navigate(url).map_err(|e| e.to_string())?;
+    capture_probe(&window, None)
 }
 
-fn capture_probe(window: &WebviewWindow) -> Result<Value, String> {
+pub(super) fn reset_probe(window: &WebviewWindow) -> Result<(), String> {
+    // Clear the previous document before navigation; a slow new request must not return old evidence.
+    window.navigate("about:blank".parse().unwrap()).map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if eval_in_window(window, "location.href === 'about:blank' && document.readyState === 'complete'") == Ok(Value::Bool(true)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("清理上一次页面探测超时，请关闭探测窗口后重试".into())
+}
+
+pub(super) fn capture_probe(window: &WebviewWindow, stop: Option<&AtomicBool>) -> Result<Value, String> {
     let start = std::time::Instant::now();
     let mut previous = String::new();
     let mut stable = 0;
     while start.elapsed() < Duration::from_secs(25) {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) { return Err("运行已停止，取消页面跳转".into()); }
         if let Some(error) = navigation_error(window)? { return Err(error); }
         let value = eval_in_window(window, r#"(() => {
-            if (!/^https?:/.test(location.href) || document.readyState !== 'complete' || !document.body) return null;
+            if (!/^https?:/.test(location.href) || document.readyState === 'loading' || !document.body) return null;
             const body = document.body.cloneNode(true);
             body.querySelectorAll('script,style,noscript,input[type=password],input[type=hidden]').forEach(el => el.remove());
             body.querySelectorAll('input,textarea').forEach(el => {el.removeAttribute('value');el.textContent=''});
-            return {url:location.href,title:document.title,html:body.outerHTML.slice(0,60000),
+            if (!body.textContent.trim() && !body.querySelector('input,textarea,button,select,a,img,canvas,svg')) return null;
+            return {url:location.href,title:document.title,readyState:document.readyState,html:body.outerHTML.slice(0,60000),
                 links:Array.from(document.querySelectorAll('a[href]')).slice(0,60).map(a=>({text:a.innerText,url:a.href}))};
         })()"#);
         if let Ok(value) = value {

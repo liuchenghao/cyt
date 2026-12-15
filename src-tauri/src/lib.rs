@@ -7,6 +7,8 @@ mod bridge;
 mod windows;
 mod ai;
 mod control;
+mod navigation;
+use navigation::*;
 use webview::*;
 use bridge::*;
 use windows::*;
@@ -39,6 +41,7 @@ struct AppState {
     live: Arc<LiveSession>,
     page: Mutex<Option<WebviewWindow>>,
     active_browser: Mutex<String>,
+    probe_lock: Mutex<()>,
 }
 
 struct EventBus {
@@ -414,6 +417,7 @@ pub fn run() {
         live: Arc::new(LiveSession::new()),
         page: Mutex::new(None),
         active_browser: Mutex::new(String::new()),
+        probe_lock: Mutex::new(()),
     });
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -427,7 +431,7 @@ pub fn run() {
             stop_run, pause_run, resume_run,
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
             ai_apply, ai_cancel, ai_page_context, ai_page_apply,
-            probe_page_url, ai_project_generate, ai_project_save
+            probe_page_url, navigate_test_page, ai_project_generate, ai_project_save
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<Arc<AppState>>() {

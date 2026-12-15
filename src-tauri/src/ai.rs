@@ -176,7 +176,7 @@ mod tests {
             pid: Arc::new(Mutex::new(None)),
             events: Arc::new(EventBus { listeners: Mutex::new(Vec::new()) }),
             app: Mutex::new(None), live: Arc::new(LiveSession::new()), page: Mutex::new(None),
-            active_browser: Mutex::new(String::new()),
+            active_browser: Mutex::new(String::new()), probe_lock: Mutex::new(()),
         };
         let response = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
         assert!(response.get("apiKey").is_none());

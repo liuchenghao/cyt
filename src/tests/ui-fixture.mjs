@@ -55,6 +55,10 @@ export const fixture = `
       else data = window.__proposal;
     }
     else if (command === 'ai_cancel') { window.__finishAi?.(window.__proposal); data = {cancelled: true}; }
+    else if (command === 'navigate_test_page') {
+      data = {url: args.url, title: '链接目标', html: '<h1>目标页面</h1>', links: []};
+      if (window.__holdNavigation) data = await new Promise(resolve => {window.__finishNavigation = () => resolve(data)});
+    }
     else if (command === 'ai_page_context') data = {url: 'http://localhost:8888/index', html: '<div>home</div>'};
     else if (command === 'ai_page_apply') data = {applied: true};
     else if (command === 'ai_apply') data = {applied: true};

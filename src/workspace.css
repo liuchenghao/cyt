@@ -22,7 +22,10 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .check-label input { width: auto; accent-color: var(--run); }
 .certificate-policy { min-width: 0; }
 .certificate-warning { color: #e8ae59; margin: 4px 0 0; }
-.bar .certificate-policy { max-width: 280px; }
+.runner-header { display: grid; gap: 8px; min-width: 0; }
+.runner-header > .certificate-warning { margin: 0; padding: 6px 10px; border: 1px solid rgba(232, 174, 89, 0.25); border-radius: 6px; background: rgba(232, 174, 89, 0.05); }
+.bar .certificate-policy { display: flex; align-items: center; flex: 0 0 auto; white-space: nowrap; }
+.bar > button, .bar > select, .bar .certificate-policy { min-height: 32px; }
 .form-notice { font-size: 13px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .form-notice.bad { color: var(--bad); }
 .form-notice.ok { color: var(--good); }
