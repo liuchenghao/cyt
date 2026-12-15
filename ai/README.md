@@ -131,6 +131,23 @@ Cypress can therefore load them without searching for `cypress/support/e2e.*`. R
 adds `{validation:{ok,files:[{path,ok,tests?,error?}]}}` after parsing every spec and rejects
 saving if any spec is invalid.
 
+The UI groups the page link/probe/certificate controls, Skill/refresh controls, and instruction
+heading/generate/cancel controls into compact rows. “用例生成”, streamed output, and batch review
+are expandable sections; generation and stream sections close on completed output while review
+opens. Captured page JSON has an editor: validated manual edits are marked `edited: true` and used
+as generation evidence, never executed. Unsaved edits block generation until saved or cancelled.
+
+Before saving a batch, each specification has an editor. `ai_project_update({request:{projectId,
+files:[{path,content}]}})` updates only existing spec contents, preserves host config/provenance,
+consumes the old draft ID, and returns a new ID. It never calls the model. Each edit is limited to
+1 MiB UTF-8, all specs to 2 MiB, and paths/config/NUL/empty content are rejected. Rust reruns the
+parser on every resulting spec and grants save permission only to a valid new ID; invalid edited
+drafts remain reviewable/editable but neither they nor stale IDs can be saved. Failed input checks
+leave the previous draft unchanged. The UI preserves the chosen name/destination and disables save
+while an editor is dirty. Editing applies to unsaved drafts only; saved projects are not overwritten.
+`npm run test:project-edit` uses temporary settings, the actual SDK with a local SSE mock, and an
+otherwise unused desktop bridge to verify invalid edit rejection, correction, save/load/run.
+
 `ai_project_save` consumes a reviewed, validated draft and creates a new directory under
 `destination` (or the settings default). Existing directories are never overwritten. Every
 batch has its own configuration, grouped specification files, and `.cypress-tauri-project.json`

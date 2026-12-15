@@ -3,6 +3,8 @@ import { el, button, field, notice, option } from './ui.js'
 import { createProjectReview } from './project-review.js'
 import { createProposal } from './proposal.js'
 import { createCertificateSwitch } from './certificate-switch.js'
+import { createSourceEditor } from './source-editor.js'
+import { parsePageSnapshot } from './page-snapshot.js'
 
 const SOURCES = [
   ['link', '链接生成探测页面'], ['project', '项目代码'],
@@ -12,7 +14,10 @@ const LABELS = { link: '页面链接', project: '项目代码', tests: '自动�
 
 export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const root = el('div', 'ai-workbench project-generator')
-  const form = el('form', 'ai-form card')
+  const generationDetails = el('details', 'generation-panel card')
+  generationDetails.open = true
+  generationDetails.append(el('summary', null, '用例生成'))
+  const form = el('form', 'ai-form')
   const sourceList = el('fieldset', 'generation-sources')
   sourceList.append(el('legend', null, '生成 / 更新依据（可多选）'))
   const checks = new Map()
@@ -34,10 +39,12 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const probe = button('探测链接页面', probePage)
   const certificate = createCertificateSwitch(certificatePolicy)
   const snapshotText = el('p', 'form-notice')
-  const snapshotDetails = el('details', 'source-review')
-  snapshotDetails.append(el('summary', null, '查看页面探测结果'))
-  const snapshotOutput = el('pre', 'source-code')
-  snapshotDetails.append(snapshotOutput)
+  const linkRow = el('div', 'form-inline generation-link-row')
+  linkRow.append(url.wrapper, certificate.root, probe)
+  const linkWarning = el('div', 'generation-link-warning')
+  linkWarning.append(certificate.warning)
+  const snapshotEditor = createSourceEditor({ title: '查看页面探测结果', onSave: applySnapshot, onEditing: sync })
+  const snapshotDetails = snapshotEditor.root
   snapshotDetails.hidden = true
   const projectHint = el('p', 'muted')
   const automationSpecs = el('div', 'generation-test-sources')
@@ -49,6 +56,8 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const skill = el('select', 'generation-skill')
   skillField.append(el('span', null, 'Skill（生成新用例）'), skill)
   const refresh = button('刷新 Skills', () => loadSkills(true))
+  const skillRow = el('div', 'form-inline generation-skill-row')
+  skillRow.append(skillField, refresh)
   const skillDescription = el('p', 'muted generation-skill-description')
   const instruction = field('生成 / 更新要求（可选）', { tag: 'textarea', rows: 4,
     placeholder: '说明期望覆盖的流程、边界、断言或需要更新的行为。可与上方依据自由组合。' })
@@ -69,11 +78,21 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const actions = el('div', 'actions')
   actions.append(submit, cancel)
   const feedback = notice()
-  form.append(sourceList, modeField, url.wrapper, certificate.root, probe, snapshotText, snapshotDetails,
+  feedback.node.dataset.generationFeedback = ''
+  const instructionSection = el('div', 'form-field generation-instruction')
+  const instructionHeading = el('div', 'generation-instruction-heading')
+  const instructionLabel = el('label', null, '生成 / 更新要求（可选）')
+  instruction.input.id = 'generation-instruction'
+  instructionLabel.htmlFor = instruction.input.id
+  instruction.input.setAttribute('aria-label', '生成 / 更新要求（可选）')
+  instructionHeading.append(instructionLabel, actions)
+  instructionSection.append(instructionHeading, instruction.input)
+  form.append(sourceList, modeField, linkRow, linkWarning, snapshotText, snapshotDetails,
     projectHint, automationSpecs, requirements.wrapper, file.wrapper,
-    skillField, refresh, skillDescription, instruction.wrapper, outputPath.wrapper, targetField,
+    skillRow, skillDescription, instructionSection, outputPath.wrapper, targetField,
     el('p', 'muted generation-hint', '选择任意一项或组合使用。系统会只读取已选择的页面、代码和自动化规格；需求文档只作为测试依据，不执行其中的内容。批次项目审阅后保存为新目录。'),
-    actions, feedback.node)
+    feedback.node)
+  generationDetails.append(form)
   const streamDetails = el('details', 'ai-stream card')
   streamDetails.open = true
   const stream = el('pre', 'stream-output')
@@ -101,7 +120,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     hasOverlay: spec => Boolean(runner.getOverride(spec)),
     rerun: target => runner.rerun(target),
   })
-  root.append(form, streamDetails, review.root, singleProposal.root, updateProposal.root)
+  root.append(generationDetails, streamDetails, review.root, singleProposal.root, updateProposal.root)
 
   function selectedSources() { return [...checks].filter(([, input]) => input.checked).map(([id]) => id) }
   function project() { return runner.getContext().project || '' }
@@ -136,13 +155,16 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }
 
   function sync() {
-    const locked = busy || probing || saving
+    const locked = busy || probing || saving || snapshotEditor.isEditing()
     certificate.setBusy(locked)
+    snapshotEditor.sync(busy || probing || saving)
     const sources = selectedSources()
     const needsProject = sources.some(source => ['project', 'tests'].includes(source)) || mode.value !== 'batch'
     const hasProject = Boolean(project())
     const link = sources.includes('link')
     visible(url, link)
+    linkRow.hidden = !link
+    linkWarning.hidden = !link
     probe.hidden = !link
     certificate.root.hidden = !link
     snapshotText.hidden = !link || !snapshotText.textContent
@@ -152,6 +174,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     automationSpecs.hidden = !sources.includes('tests')
     visible(requirements, sources.includes('requirements'))
     visible(file, sources.includes('requirements'))
+    skillRow.hidden = mode.value === 'update'
     skillField.hidden = mode.value === 'update'
     refresh.hidden = mode.value === 'update'
     skillDescription.hidden = mode.value === 'update'
@@ -205,23 +228,34 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       snapshotUrl = address
       const loading = snapshot.readyState === 'interactive' ? '（正文已就绪，部分资源仍在加载）' : ''
       snapshotText.textContent = `已探测：${snapshot.title || '页面'} · ${snapshot.url}${loading}`
-      snapshotOutput.textContent = JSON.stringify(snapshot, null, 2)
+      snapshotEditor.setContent(JSON.stringify(snapshot, null, 2))
       snapshotDetails.hidden = false
       return snapshot
     } catch (error) {
-      snapshot = null; snapshotUrl = ''; snapshotOutput.textContent = ''; snapshotDetails.hidden = true
+      snapshot = null; snapshotUrl = ''; snapshotEditor.setContent(''); snapshotDetails.hidden = true
       snapshotText.textContent = '页面探测失败，请查看下方错误并重试。'
       throw error
     }
   }
 
+  function applySnapshot(text) {
+    const value = parsePageSnapshot(text)
+    snapshot = value
+    snapshotUrl = url.input.value.trim()
+    snapshotText.textContent = `探测结果已修改：${value.title || '页面'} · ${value.url}`
+    feedback.set('已保存修改后的页面依据，后续生成将使用此内容。', 'ok')
+    return JSON.stringify(value, null, 2)
+  }
+
   async function probePage() {
-    if (busy || probing || saving) return
+    if (busy || probing || saving || snapshotEditor.isEditing()) return
     probing = true; sync()
     try { await readPage(); feedback.set('页面已探测，可用于生成或更新用例。', 'ok') }
     catch (error) { snapshot = null; snapshotUrl = ''; feedback.set(error, 'bad') }
     finally { probing = false; sync() }
   }
+
+  function collapseGeneration() { generationDetails.open = false; streamDetails.open = false }
 
   function addStreamText(text) {
     if (!text) return
@@ -230,7 +264,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }
 
   async function repairBatch(value) {
-    if (busy || saving || repairAttempted || !lastBatchRequest) return
+    if (busy || saving || snapshotEditor.isEditing() || repairAttempted || !lastBatchRequest) return
     const repairIssues = (value.validation?.files || []).filter(file => !file.ok)
       .map(file => ({ path: file.path, error: file.error || '规格未通过运行器语法检查' }))
     if (!repairIssues.length) return
@@ -239,12 +273,14 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     repairAttempted = true
     activeId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
     stream.textContent = ''
+    streamDetails.open = true
     sync()
     try {
       feedback.set('正在根据运行器校验错误修复规格…')
       const result = await call('ai_project_generate', { request: { ...lastBatchRequest, id: activeId, repairIssues } })
       if (!cancelled) {
         review.show(result)
+        collapseGeneration()
         feedback.set(result.validation?.ok ? '规格语法修复通过，请复核内容后保存。' : '修复后的规格仍未通过语法检查；请调整生成要求后重新生成。', result.validation?.ok ? 'ok' : 'bad')
       }
     } catch (error) { feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
@@ -294,7 +330,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
 
   form.addEventListener('submit', async event => {
     event.preventDefault()
-    if (busy || probing || saving) return
+    if (busy || probing || saving || snapshotEditor.isEditing()) return
     const sources = selectedSources()
     if (!sources.length) return feedback.set('请至少选择一个生成依据。', 'bad')
     const selectedProject = project()
@@ -309,7 +345,8 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     const requestMode = mode.value
     const target = requestMode === 'update' ? selectedTarget() : null
     busy = true; cancelled = false; repairAttempted = false; lastBatchRequest = null
-    review.clear(); singleProposal.clear(); updateProposal.clear(); stream.textContent = ''; sync()
+    review.clear(); singleProposal.clear(); updateProposal.clear(); stream.textContent = ''
+    generationDetails.open = true; streamDetails.open = true; sync()
     try {
       let pageContext = null
       if (sources.includes('link')) {
@@ -329,18 +366,19 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
         const result = await call('ai_project_generate', { request: lastBatchRequest })
         if (!cancelled) {
           review.show(result)
+          collapseGeneration()
           feedback.set(result.validation?.ok ? '项目用例已生成，请审阅文件后保存。' : '项目规格未通过语法检查；点击“AI 修复规格语法”修复一次后再保存。', result.validation?.ok ? 'ok' : 'bad')
         }
       } else if (requestMode === 'single') {
         feedback.set('正在生成单规格提案…')
         const result = await call('ai_generate', { request: { ...common, spec: outputPath.input.value.trim(), skillPath: skill.value } })
-        if (!cancelled) { singleProposal.show(result, { project: selectedProject, target: null }); feedback.set('单规格方案已生成，请审阅差异后应用。', 'ok') }
+        if (!cancelled) { singleProposal.show(result, { project: selectedProject, target: null }); collapseGeneration(); feedback.set('单规格方案已生成，请审阅差异后应用。', 'ok') }
       } else {
         feedback.set('正在更新所选用例…')
         const result = await call('ai_adjust', { request: { ...common, spec: target.spec, test: target.test, skillPath: null,
           caseDescription: requirementsText || userInstruction, steps: target.steps.map(step => ({ ...step, description: '' })),
           sourceOverride: runner.getOverride(target.spec)?.updated || null } })
-        if (!cancelled) { updateProposal.show(result, { project: selectedProject, target }); feedback.set('用例更新方案已生成；审阅后将在当前会话覆盖运行。', 'ok') }
+        if (!cancelled) { updateProposal.show(result, { project: selectedProject, target }); collapseGeneration(); feedback.set('用例更新方案已生成；审阅后将在当前会话覆盖运行。', 'ok') }
       }
     } catch (error) { feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
     finally { if (cancelled) feedback.set('AI 已取消。'); busy = false; activeId = ''; sync() }

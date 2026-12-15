@@ -89,6 +89,7 @@ export class AiController {
       case 'ai_skills': return discoverSkills(args.project || process.cwd(), this.settings.read().skillPaths)
       case 'ai_project_save': return this.projects.save({ ...args, destination: args.destination || this.settings.read().projectsDirectory })
       case 'ai_project_generate': return this.projectGenerate(args, args.id ?? transportId)
+      case 'ai_project_update': return this.projects.update(args)
       case 'ai_apply': return this.proposals.apply(args)
       case 'ai_cancel': return this.cancel(args.requestId ?? args.id)
       case 'ai_generate': case 'ai_adjust': return this.propose(name, args, args.id ?? transportId)

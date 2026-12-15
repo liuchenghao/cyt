@@ -44,6 +44,17 @@ export const fixture = `
       if (window.__invalidProject && !args.request.repairIssues) data.validation = {ok:false,files:[{path:'cypress/e2e/home.cy.js',ok:false,error:'第 21 行：不支持的命令 within'}]};
       window.__emit({event:'ai-event',payload:{id:args.request.id,type:'model',provider:'custom',model:'configured-model'}});
       if (window.__holdAi) data = await new Promise(resolve => {window.__finishAi = () => resolve(data)});
+      window.__projectProposal = data;
+    }
+    else if (command === 'ai_project_update') {
+      if (window.__updateError) return new Response(JSON.stringify({ok:false,error:'规格修改失败'}), {status:400});
+      const current = window.__projectProposal;
+      const modified = new Map(args.request.files.map(file => [file.path, file.content]));
+      const updated = current.files.map(file => ({...file, content: modified.get(file.path) ?? file.content}));
+      const valid = !updated.some(file => file.content.includes('cy.unsupported'));
+      data = {...current, projectId:'batch-edit-' + (window.__projectEditCount = (window.__projectEditCount || 0) + 1), files:updated,
+        validation:{ok:valid,files:[{path:'cypress/e2e/home.cy.js',ok:valid,...(valid ? {tests:['home / title']} : {error:'不支持的命令 unsupported'})}]}};
+      window.__projectProposal = data;
     }
     else if (command === 'ai_project_save') data = {projectPath:'/generated/batch-1',projectId:args.request.projectId};
     else if (command === 'ai_generate' || command === 'ai_adjust') {

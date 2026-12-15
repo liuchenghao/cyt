@@ -431,7 +431,7 @@ pub fn run() {
             stop_run, pause_run, resume_run,
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
             ai_apply, ai_cancel, ai_page_context, ai_page_apply,
-            probe_page_url, navigate_test_page, ai_project_generate, ai_project_save
+            probe_page_url, navigate_test_page, ai_project_generate, ai_project_save, ai_project_update
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<Arc<AppState>>() {

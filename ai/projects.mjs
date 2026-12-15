@@ -56,6 +56,31 @@ export class GeneratedProjectStore {
     return data
   }
 
+  update({ projectId, files }) {
+    const project = this.projects.get(projectId)
+    if (!project) throw new Error('项目提案不存在或已保存，请重新生成')
+    if (!Array.isArray(files) || !files.length || files.length > 50) throw new Error('请提供 1 至 50 个待修改的规格文件')
+    const replacements = new Map()
+    for (const file of files) {
+      if (!file || typeof file.path !== 'string' || !specPath.test(file.path)
+        || !project.files.some(original => original.path === file.path) || replacements.has(file.path)) {
+        throw new Error('只能编辑当前草案中的规格文件，不能修改配置或文件路径')
+      }
+      if (typeof file.content !== 'string' || !file.content.trim() || file.content.includes('\0')
+        || Buffer.byteLength(file.content, 'utf8') > 1024 * 1024) throw new Error('规格内容为空、包含 NUL 或超过 1 MiB')
+      replacements.set(file.path, file.content)
+    }
+    const updatedFiles = project.files.map(file => ({ ...file, content: replacements.get(file.path) ?? file.content }))
+    if (updatedFiles.filter(file => specPath.test(file.path)).reduce((size, file) => size + Buffer.byteLength(file.content, 'utf8'), 0) > 2 * 1024 * 1024) {
+      throw new Error('项目规格内容超过 2 MiB')
+    }
+    // A new ID cannot inherit the old revision's parser approval or be saved through a stale client.
+    const updated = { ...project, projectId: randomUUID(), files: updatedFiles }
+    this.projects.delete(projectId)
+    this.projects.set(updated.projectId, updated)
+    return updated
+  }
+
   save({ projectId, destination, projectName }) {
     const project = this.projects.get(projectId)
     if (!project) throw new Error('项目提案不存在或已保存，请重新生成')

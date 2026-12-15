@@ -1,10 +1,13 @@
 import { open } from '@tauri-apps/plugin-dialog'
 import { call, desktop } from './api.js'
 import { el, button, field, notice } from './ui.js'
+import { createSourceEditor } from './source-editor.js'
 
 export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepair = () => true }) {
-  const root = el('section', 'project-proposal card')
+  const root = el('details', 'project-proposal card')
   root.hidden = true
+  root.append(el('summary', null, '审阅本批次项目'))
+  const body = el('div', 'project-review-content')
   const summary = el('p', 'proposal-summary')
   const validation = el('p', 'form-notice')
   const files = el('div', 'project-files')
@@ -31,20 +34,24 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   const feedback = notice()
   const actions = el('div', 'actions')
   actions.append(save, repair, openProject)
-  root.append(el('h3', null, '审阅本批次项目'), summary, validation, files,
-    name.wrapper, destination.wrapper, pick, actions, feedback.node)
+  body.append(summary, validation, files, name.wrapper, destination.wrapper, pick, actions, feedback.node)
+  root.append(body)
   let proposal = null
   let savedPath = ''
   let saving = false
   let locked = false
   let settingsLoaded = false
+  let editors = []
 
+  function isEditing() { return editors.some(editor => editor.isEditing()) }
+  function reportBusy() { onBusy(saving || isEditing()); sync() }
   function sync(value = locked) {
     locked = value
-    save.disabled = locked || saving || !proposal?.validation?.ok || Boolean(savedPath)
-    repair.disabled = locked || saving || !canRepair()
-    openProject.disabled = locked || saving || runner.getContext().running
-    for (const input of [name.input, destination.input, pick]) input.disabled = locked || saving || Boolean(savedPath)
+    save.disabled = locked || saving || isEditing() || !proposal?.validation?.ok || Boolean(savedPath)
+    repair.disabled = locked || saving || isEditing() || !canRepair()
+    openProject.disabled = locked || saving || isEditing() || runner.getContext().running
+    for (const input of [name.input, destination.input, pick]) input.disabled = locked || saving || isEditing() || Boolean(savedPath)
+    for (const editor of editors) editor.sync(Boolean(savedPath) || saving || (locked && !editor.isEditing()))
   }
 
   async function loadDirectory(force = false) {
@@ -56,36 +63,53 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
     } catch (error) { feedback.set(error, 'bad') }
   }
 
-  function show(value) {
+  function show(value, { preserve = false } = {}) {
+    const expanded = new Set(preserve ? editors.filter(editor => editor.root.open).map(editor => editor.path) : [])
     proposal = value
     savedPath = ''
     root.hidden = false
+    if (!preserve) root.open = true
     summary.textContent = value.summary
-    name.input.value = `${(value.projectName || '测试项目').replace(/[^\p{L}\p{N}._ -]/gu, '-').slice(0, 60)}-${value.projectId.slice(0, 8)}`
+    if (!preserve) name.input.value = `${(value.projectName || '测试项目').replace(/[^\p{L}\p{N}._ -]/gu, '-').slice(0, 60)}-${value.projectId.slice(0, 8)}`
     repair.hidden = value.validation?.ok !== false
     const checks = value.validation?.files || []
     validation.className = `form-notice ${value.validation?.ok ? 'ok' : 'bad'}`
     validation.textContent = value.validation?.ok
-      ? `语法检查通过：${checks.length} 个规格，${checks.reduce((n, file) => n + file.tests.length, 0)} 条用例。`
+      ? `语法检查通过：${checks.length} 个规格，${checks.reduce((n, file) => n + (file.tests?.length || 0), 0)} 条用例。`
       : checks.filter(file => !file.ok).map(file => `${file.path}：${file.error}`).join('\n') || '规格未通过运行器语法检查。'
     files.replaceChildren()
-    for (const file of value.files) {
-      const details = el('details', 'source-review')
-      details.append(el('summary', null, file.path), el('pre', 'source-code', file.content))
-      files.append(details)
-    }
+    editors = value.files.map(file => {
+      const editor = createSourceEditor({ title: file.path, content: file.content,
+        editable: file.path.includes('.cy.'), onEditing: reportBusy,
+        onSave: content => updateFile(file.path, content) })
+      editor.path = file.path
+      editor.root.dataset.path = file.path
+      editor.root.open = expanded.has(file.path)
+      files.append(editor.root)
+      return editor
+    })
     openProject.hidden = true
-    feedback.set('每批用例将保存为一个新项目，可修改本批次名称和保存目录。')
+    feedback.set('可在保存前编辑规格代码；修改后重新校验。每批用例将保存为一个新项目。')
     void loadDirectory()
     sync()
+  }
+
+  async function updateFile(path, content) {
+    if (!content.trim() || content.length > 1024 * 1024 || content.includes('\0')
+      || new TextEncoder().encode(content).byteLength > 1024 * 1024) throw new Error('规格内容为空、包含 NUL 或超过 1 MiB。')
+    saving = true; reportBusy()
+    try {
+      const result = await call('ai_project_update', { request: { projectId: proposal.projectId, files: [{ path, content }] } })
+      show(result, { preserve: true })
+      feedback.set(result.validation?.ok ? '规格修改已通过语法检查，可以保存项目。' : '规格修改已保留为草案，但未通过语法检查；请继续编辑修正后保存。', result.validation?.ok ? 'ok' : 'bad')
+      return content
+    } finally { saving = false; reportBusy() }
   }
 
   async function saveProject() {
     if (save.disabled) return
     if (!destination.input.value.trim() || !name.input.value.trim()) return feedback.set('请填写项目名称与保存目录。', 'bad')
-    saving = true
-    onBusy(true)
-    sync()
+    saving = true; reportBusy()
     feedback.set('正在保存独立项目…')
     try {
       const result = await call('ai_project_save', { request: { projectId: proposal.projectId,
@@ -94,8 +118,8 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
       feedback.set(`已保存：${savedPath}`, 'ok')
       openProject.hidden = false
     } catch (error) { feedback.set(error, 'bad') }
-    finally { saving = false; onBusy(false); sync() }
+    finally { saving = false; reportBusy() }
   }
 
-  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; repair.hidden = true; sync() } }
+  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; repair.hidden = true; editors = []; files.replaceChildren(); sync() } }
 }

@@ -6,7 +6,7 @@ import { createServer } from 'vite'
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export async function openBrowser(fixture) {
+export async function openBrowser(fixture, viewport) {
   const vite = await createServer({
     configFile: false, root: process.cwd(), logLevel: 'error',
     server: { host: '127.0.0.1', port: 0 },
@@ -16,6 +16,7 @@ export async function openBrowser(fixture) {
   const executable = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
   const chrome = spawn(executable, ['--headless=new', '--disable-gpu', '--no-sandbox',
     '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
+    ...(viewport ? [`--window-size=${viewport.width},${viewport.height}`] : []),
     `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' })
   const close = async () => {
     chrome.kill('SIGTERM')

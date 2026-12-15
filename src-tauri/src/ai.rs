@@ -114,7 +114,9 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
             args["pageContext"] = json!({"currentPage":context,"requestedPage":args.get("pageContext")});
         }
     }
+    let previous_project = if command == "ai_project_update" { args["projectId"].as_str().map(str::to_owned) } else { None };
     let mut result = state.ai.request(state, command, args)?;
+    if let Some(id) = previous_project { state.ai.validated.lock().map_err(|e| e.to_string())?.remove(&id); }
     if command == "ai_project_save" {
         if let Some(id) = result["projectId"].as_str() {
             state.ai.validated.lock().map_err(|e| e.to_string())?.remove(id);
@@ -135,7 +137,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
             Err(error) => { result["validation"] = json!({"ok":false,"error":error}); }
         }
     }
-    if command == "ai_project_generate" {
+    if matches!(command, "ai_project_generate" | "ai_project_update") {
         let files = result["files"].as_array().ok_or("项目未包含文件")?;
         let mut checks = Vec::new();
         let mut ok = true;
@@ -234,4 +236,8 @@ pub(super) async fn ai_project_generate(state: State<'_, Arc<AppState>>, request
 #[tauri::command]
 pub(super) async fn ai_project_save(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
     self::request(Arc::clone(state.inner()), "ai_project_save", request).await
+}
+#[tauri::command]
+pub(super) async fn ai_project_update(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
+    self::request(Arc::clone(state.inner()), "ai_project_update", request).await
 }
