@@ -134,5 +134,10 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
     finally { saving = false; reportBusy() }
   }
 
-  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; repair.hidden = true; editors = []; files.replaceChildren(); artifacts.clear(); sync() } }
+  return { root, show, sync, loadDirectory, clear() {
+    proposal = null; savedPath = ''; editors = []
+    root.hidden = true; root.open = false; repair.hidden = true; openProject.hidden = true
+    name.input.value = ''; summary.textContent = ''; validation.textContent = ''; feedback.set()
+    files.replaceChildren(); artifacts.clear(); sync()
+  } }
 }

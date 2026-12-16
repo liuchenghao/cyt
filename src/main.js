@@ -78,9 +78,11 @@ const runner = createRunner({
 const generationRoot = el('section', 'workspace-view')
 generationRoot.hidden = true
 const generationHeader = el('header', 'view-heading')
-generationHeader.append(el('h1', null, '生成 / 更新测试用例'),
-  el('p', 'muted', '页面链接、项目代码、现有自动化规格和需求文档可自由组合。可生成批次项目、当前项目单规格或更新已运行用例。'))
 generator = createProjectGenerator({ runner, certificatePolicy, onOpen: () => navigate('run') })
+const generationHeading = el('div', 'generation-heading')
+generationHeading.append(el('h1', null, '生成 / 更新测试用例'), generator.resetButton)
+generationHeader.append(generationHeading,
+  el('p', 'muted', '页面链接、项目代码、现有自动化规格和需求文档可自由组合。可生成批次项目、当前项目单规格或更新已运行用例。'))
 generationRoot.append(generationHeader, generator.root)
 adjuster = createAiWorkbench({
   mode: 'adjust', runner,

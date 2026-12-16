@@ -55,6 +55,6 @@ export function createSourceEditor({ title, content = '', onSave, onEditing = ()
   sync()
   return {
     root, sync, isEditing: () => editing,
-    setContent(value) { current = value; output.textContent = value; feedback.set(); setEditing(false) },
+    setContent(value) { current = value; input.value = value; output.textContent = value; feedback.set(); setEditing(false) },
   }
 }

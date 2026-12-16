@@ -54,7 +54,7 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .form-inline > .form-field { flex: 1; min-width: 0; }
 .form-inline > button, .form-inline > .certificate-policy { flex: 0 0 auto; }
 .form-inline > .certificate-policy { min-height: 21px; display: flex; align-items: center; white-space: nowrap; }
-.generation-instruction-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.generation-heading, .generation-instruction-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .generation-instruction-heading > label { color: var(--muted); font-size: 13px; }
 .generation-instruction-heading .actions { flex-shrink: 0; }
 .source-editor > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

@@ -14,6 +14,9 @@ const LABELS = { link: '页面链接', project: '项目代码', tests: '自动�
 
 export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const root = el('div', 'ai-workbench project-generator')
+  const resetButton = button('重置', resetGeneration)
+  resetButton.setAttribute('aria-label', '重置生成 / 更新测试用例')
+  resetButton.title = '清空本页输入、探测结果、AI 输出和审阅草案；保留当前项目、Skill、证书选项和保存目录，不删除已保存文件。'
   const generationDetails = el('details', 'generation-panel card')
   generationDetails.open = true
   generationDetails.append(el('summary', null, '用例生成'))
@@ -102,6 +105,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   let busy = false
   let probing = false
   let saving = false
+  let readingFile = false
   let cancelled = false
   let activeId = ''
   let snapshot = null
@@ -113,9 +117,11 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   let repairAttempted = false
   const review = createProjectReview({ runner, onOpen, canRepair: () => !repairAttempted,
     onBusy(value) { saving = value; sync() }, onRepair: repairBatch })
-  const singleProposal = createProposal({ runner, refresh: runner.refreshProject, mode: 'generate' })
+  const singleProposal = createProposal({ runner, refresh: runner.refreshProject, mode: 'generate',
+    onBusy(value) { saving = value; sync() } })
   const updateProposal = createProposal({
     runner, refresh: runner.refreshProject, mode: 'adjust',
+    onBusy(value) { saving = value; sync() },
     onOverlay: value => runner.setOverride(value.specPath, value),
     hasOverlay: spec => Boolean(runner.getOverride(spec)),
     rerun: target => runner.rerun(target),
@@ -155,9 +161,11 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }
 
   function sync() {
-    const locked = busy || probing || saving || snapshotEditor.isEditing()
+    const locked = busy || probing || saving || readingFile || snapshotEditor.isEditing()
+    const context = runner.getContext()
+    resetButton.disabled = locked || context.running || context.pageBusy
     certificate.setBusy(locked)
-    snapshotEditor.sync(busy || probing || saving)
+    snapshotEditor.sync(busy || probing || saving || readingFile)
     const sources = selectedSources()
     const needsProject = sources.some(source => ['project', 'tests'].includes(source)) || mode.value !== 'batch'
     const hasProject = Boolean(project())
@@ -248,11 +256,26 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }
 
   async function probePage() {
-    if (busy || probing || saving || snapshotEditor.isEditing()) return
+    if (busy || probing || saving || readingFile || snapshotEditor.isEditing()) return
     probing = true; sync()
     try { await readPage(); feedback.set('页面已探测，可用于生成或更新用例。', 'ok') }
     catch (error) { snapshot = null; snapshotUrl = ''; feedback.set(error, 'bad') }
     finally { probing = false; sync() }
+  }
+
+  function resetGeneration() {
+    if (resetButton.disabled) return
+    for (const input of [url.input, instruction.input, requirements.input, file.input]) input.value = ''
+    for (const input of [...checks.values(), ...automationSpecs.querySelectorAll('input')]) input.checked = false
+    mode.value = 'batch'; targets.value = ''
+    outputPath.input.value = 'cypress/e2e/ai-generated.cy.js'
+    snapshot = null; snapshotUrl = ''; snapshotText.textContent = ''
+    snapshotEditor.setContent(''); snapshotDetails.open = false
+    stream.textContent = ''; feedback.set()
+    lastBatchRequest = null; repairAttempted = false; cancelled = false; activeId = ''
+    review.clear(); singleProposal.clear(); updateProposal.clear()
+    generationDetails.open = true; streamDetails.open = true
+    sync()
   }
 
   function collapseGeneration() { generationDetails.open = false; streamDetails.open = false }
@@ -264,7 +287,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }
 
   async function repairBatch(value) {
-    if (busy || saving || snapshotEditor.isEditing() || repairAttempted || !lastBatchRequest) return
+    if (busy || saving || readingFile || snapshotEditor.isEditing() || repairAttempted || !lastBatchRequest) return
     const repairIssues = (value.validation?.files || []).filter(file => !file.ok)
       .map(file => ({ path: file.path, error: file.error || '规格未通过运行器语法检查' }))
     if (!repairIssues.length) return
@@ -296,14 +319,17 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }, error => feedback.set(error, 'bad'))
 
   file.input.addEventListener('change', async () => {
+    if (busy || probing || saving || readingFile || snapshotEditor.isEditing()) return
     const selected = file.input.files?.[0]
     if (!selected) return
     if (selected.size > 1024 * 1024) { feedback.set('需求文档不能超过 1 MiB。', 'bad'); file.input.value = ''; return }
+    readingFile = true; sync()
     try {
       requirements.input.value = await selected.text()
       if (requirements.input.value.length > 500000) throw new Error('需求文档文字不能超过 500000 字符')
       feedback.set(`已读取需求文档：${selected.name}`, 'ok')
     } catch (error) { feedback.set(error, 'bad') }
+    finally { readingFile = false; sync() }
   })
   skill.addEventListener('change', () => { skillChosen = true; sync() })
   mode.addEventListener('change', () => {
@@ -323,14 +349,14 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   checks.get('requirements').addEventListener('change', sync)
 
   function clearValidation() {
-    if (!busy && !probing && !saving && feedback.node.classList.contains('bad')) feedback.set()
+    if (!busy && !probing && !saving && !readingFile && feedback.node.classList.contains('bad')) feedback.set()
   }
   form.addEventListener('input', clearValidation)
   form.addEventListener('change', clearValidation)
 
   form.addEventListener('submit', async event => {
     event.preventDefault()
-    if (busy || probing || saving || snapshotEditor.isEditing()) return
+    if (busy || probing || saving || readingFile || snapshotEditor.isEditing()) return
     const sources = selectedSources()
     if (!sources.length) return feedback.set('请至少选择一个生成依据。', 'bad')
     const selectedProject = project()
@@ -388,7 +414,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   renderTargets()
   sync()
   return {
-    root, sync, loadSkills,
+    root, resetButton, sync, loadSkills,
     refreshCases() { renderTargets(); sync() },
     projectChanged() { skillsKey = null; renderAutomationSources(); renderTargets(); sync(); void loadSkills() },
   }

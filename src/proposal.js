@@ -142,5 +142,9 @@ export function createProposal({ runner, refresh, rerun, mode = 'generate', onOv
     sync()
   }
 
-  return { root, show, sync, clear: () => { proposal = null; root.hidden = true } }
+  return { root, show, sync, clear() {
+    proposal = null; project = ''; target = null; applied = false; pageApplied = false; root.hidden = true
+    for (const node of [summary, path, validation, diff, before, after, script]) node.replaceChildren()
+    full.open = false; pageReview.open = false; feedback.set(); sync()
+  } }
 }
