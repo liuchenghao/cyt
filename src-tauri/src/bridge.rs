@@ -25,9 +25,7 @@ pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Val
         "run_specs" => {
             let request = serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
                 .map_err(|error| error.to_string())?;
-            execute_run(None, state, request).and_then(|summary| {
-                serde_json::to_value(summary).map_err(|error| error.to_string())
-            })
+            execute_run(None, state, request)
         }
         "stop_run" => {
             stop_browser(state);
@@ -38,6 +36,7 @@ pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Val
             state.control.reset();
             Ok(Value::Null)
         }
+        "generate_project_documents" => saved_project_documents(state,args["project"].as_str().ok_or("缺少项目目录")?),
         "navigate_test_page" => navigate_page(state, args["url"].as_str().ok_or("缺少链接目标")?),
         "ai_page_context" => page_context(state),
         "ai_page_apply" => apply_page(state, args["script"].as_str().ok_or("缺少页面脚本")?),

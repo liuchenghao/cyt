@@ -100,16 +100,7 @@ pub(super) fn resolve_spec(root: &Path, spec: &str) -> Result<PathBuf, String> {
 }
 
 pub(super) fn format_call(call: &Call) -> String {
-    if call.args.is_empty() {
-        return call.method.clone();
-    }
-    let args = call
-        .args
-        .iter()
-        .map(|arg| serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".into()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{} {args}", call.method)
+    call.label()
 }
 
 pub(super) fn bump(next_id: &mut u64) -> u64 {

@@ -2,6 +2,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { call, desktop } from './api.js'
 import { el, button, field, notice } from './ui.js'
 import { createSourceEditor } from './source-editor.js'
+import { createArtifactsView } from './artifacts-view.js'
 
 export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepair = () => true }) {
   const root = el('details', 'project-proposal card')
@@ -11,6 +12,8 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   const summary = el('p', 'proposal-summary')
   const validation = el('p', 'form-notice')
   const files = el('div', 'project-files')
+  const artifacts = createArtifactsView('项目文档与流程图')
+  artifacts.root.open = true
   const name = field('本批次项目名称')
   const destination = field('项目保存目录', { placeholder: '在此目录下为本批次新建独立项目文件夹' })
   const pick = button('选择保存目录', async () => {
@@ -21,6 +24,13 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
     } catch (error) { feedback.set(error, 'bad') }
   })
   const save = button('保存为独立项目', saveProject, 'primary')
+  const prepare = button('生成 / 刷新项目文档',async()=>{
+    if(prepare.disabled)return
+    saving=true;reportBusy()
+    try {show(await call('ai_project_prepare',{request:{projectId:proposal.projectId}}),{preserve:true})}
+    catch(error){feedback.set(error,'bad')}
+    finally {saving=false;reportBusy()}
+  })
   const repair = button('AI 修复规格语法', async () => {
     try { await onRepair?.(proposal) }
     catch (error) { feedback.set(error, 'bad') }
@@ -33,8 +43,8 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   openProject.hidden = true
   const feedback = notice()
   const actions = el('div', 'actions')
-  actions.append(save, repair, openProject)
-  body.append(summary, validation, files, name.wrapper, destination.wrapper, pick, actions, feedback.node)
+  actions.append(save, prepare, repair, openProject)
+  body.append(summary, validation, files, artifacts.root, name.wrapper, destination.wrapper, pick, actions, feedback.node)
   root.append(body)
   let proposal = null
   let savedPath = ''
@@ -49,6 +59,7 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
     locked = value
     save.disabled = locked || saving || isEditing() || !proposal?.validation?.ok || Boolean(savedPath)
     repair.disabled = locked || saving || isEditing() || !canRepair()
+    prepare.disabled=locked||saving||isEditing()||!proposal?.validation?.ok||Boolean(savedPath)
     openProject.disabled = locked || saving || isEditing() || runner.getContext().running
     for (const input of [name.input, destination.input, pick]) input.disabled = locked || saving || isEditing() || Boolean(savedPath)
     for (const editor of editors) editor.sync(Boolean(savedPath) || saving || (locked && !editor.isEditing()))
@@ -89,7 +100,8 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
       return editor
     })
     openProject.hidden = true
-    feedback.set('可在保存前编辑规格代码；修改后重新校验。每批用例将保存为一个新项目。')
+    artifacts.show(value.artifacts || [],'',value.artifactError || '')
+    feedback.set(value.artifactError ? `文档生成失败，可点击“生成 / 刷新项目文档”重试：${value.artifactError}` : '可编辑规格；用例文档、PNG/Markdown 流程图和 XMind 会随项目保存。',value.artifactError?'bad':'')
     void loadDirectory()
     sync()
   }
@@ -115,11 +127,12 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
       const result = await call('ai_project_save', { request: { projectId: proposal.projectId,
         destination: destination.input.value.trim(), projectName: name.input.value.trim() } })
       savedPath = result.projectPath
-      feedback.set(`已保存：${savedPath}`, 'ok')
+      artifacts.show(proposal.artifacts || [],savedPath)
+      feedback.set(`已保存：${savedPath}（含用例文档、流程图和 XMind）`, 'ok')
       openProject.hidden = false
     } catch (error) { feedback.set(error, 'bad') }
     finally { saving = false; reportBusy() }
   }
 
-  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; repair.hidden = true; editors = []; files.replaceChildren(); sync() } }
+  return { root, show, sync, loadDirectory, clear() { proposal = null; root.hidden = true; savedPath = ''; repair.hidden = true; editors = []; files.replaceChildren(); artifacts.clear(); sync() } }
 }

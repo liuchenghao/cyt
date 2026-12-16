@@ -3,6 +3,8 @@ import { discoverSkills, projectRoot, readSpec } from './files.mjs'
 import { ProposalStore } from './proposals.mjs'
 import { createPiSession, proposalPrompt, projectPrompt } from './pi-session.mjs'
 import { GeneratedProjectStore, pageUrl } from './projects.mjs'
+import { ReportStore } from './reports.mjs'
+import { loadSavedProject, buildSavedDocuments } from './saved-project-documents.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
@@ -74,6 +76,7 @@ export class AiController {
     this.settings = new SettingsStore(home)
     this.proposals = new ProposalStore(this.settings.home)
     this.projects = new GeneratedProjectStore()
+    this.reports = new ReportStore()
     this.createSession = createSession
     this.emit = emit
     this.timeoutMs = timeoutMs
@@ -90,6 +93,12 @@ export class AiController {
       case 'ai_project_save': return this.projects.save({ ...args, destination: args.destination || this.settings.read().projectsDirectory })
       case 'ai_project_generate': return this.projectGenerate(args, args.id ?? transportId)
       case 'ai_project_update': return this.projects.update(args)
+      case 'ai_project_get': return this.projects.get(args.projectId)
+      case 'ai_project_build': return this.projects.build(args, this.settings.read().apiKey)
+      case 'ai_run_report': return this.reports.write(args, this.settings.read().apiKey)
+      case 'ai_report_batch': return this.reports.batch(args, this.settings.read().apiKey)
+      case 'ai_saved_project_get': return loadSavedProject(args.project)
+      case 'ai_saved_project_build': return buildSavedDocuments(args, this.settings.read().apiKey)
       case 'ai_apply': return this.proposals.apply(args)
       case 'ai_cancel': return this.cancel(args.requestId ?? args.id)
       case 'ai_generate': case 'ai_adjust': return this.propose(name, args, args.id ?? transportId)

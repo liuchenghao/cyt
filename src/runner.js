@@ -1,12 +1,13 @@
 import { call, desktop, subscribe } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
 import { el } from './ui.js'
-import { createRunnerView, renderSummary, describeRun, renderTargetSummary, casesFromGroups, paintRow as paint, toggleRow as toggleFold } from './runner-view.js'
+import { createRunnerView, renderSummary, describeRun, renderTargetSummary, casesFromGroups, specParts, paintRow as paint, toggleRow as toggleFold } from './runner-view.js'
 import { readRounds, runRounds, runRequestId } from './runner-rounds.js'
+import { batchReport, showRunReport } from './run-reporting.js'
 import { createOverrideStore } from './runner-overrides.js'
 
 export function createRunner({ side, root, certificatePolicy, onAdjust, onReset, onProject, onState, onCases = () => {} }) {
-const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
 const nodes = new Map()
 const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0, pageBusy: false, round: 0, activeRunId: '', stopRequested: false, pauseRequested: false }
 let pinGroup = null
@@ -44,6 +45,7 @@ function syncRun() {
   pauseBtn.disabled = !state.running || state.pageBusy || state.stopRequested || (state.pauseRequested && !state.paused)
   roundsInput.disabled = state.running || state.pageBusy
   resetBtn.disabled = state.running || state.pageBusy
+  documentsBtn.disabled=!state.project||state.running||state.pageBusy
   browserSelect.disabled = state.running || state.pageBusy
   modeSelect.disabled = state.running || state.pageBusy
   baseInput.disabled = state.running || state.pageBusy
@@ -59,12 +61,6 @@ function syncRun() {
 
 function selectedSpecs() {
   return [...specs.querySelectorAll('input:checked')].map((input) => input.value)
-}
-
-function specParts(spec) {
-  const parts = spec.split('/')
-  const file = parts.pop() || spec
-  return { file, dir: parts.join('/') }
 }
 
 function renderProject(info) {
@@ -100,6 +96,7 @@ function resetLog() {
   countedIds.clear()
   passedCount.textContent = '0'
   failedCount.textContent = '0'
+  reportView.clear(); documentsView.clear()
 }
 
 function groupKey(event) {
@@ -207,6 +204,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
   const node = command > 0 ? mainRows[command - 1] : group?.querySelector('.case')
   node?.classList.add('picked')
   setGroupOpen(group, true)
+  reportView.clear()
   state.running = true
   state.paused = false
   state.round = 0
@@ -238,6 +236,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
         keepOpen: modeSelect.value !== 'headless',
       },
     })
+    showRunReport(reportView,summary.report,summary.reportError)
     if (command > 0 && !summary.cancelled && !summary.failed) {
       for (const row of mainRows) {
         if (Number(row.dataset.index || '-1') > command) row.classList.add('later')
@@ -382,6 +381,8 @@ runBtn.addEventListener('click', async () => {
       },
     })
     if (!result.interrupted) { passedCount.textContent = String(result.summary.passed); failedCount.textContent = String(result.summary.failed) }
+    const reporting=await batchReport(state.project.root,result)
+    showRunReport(reportView,reporting.report,reporting.error)
     const outcome = describeRun(result.summary)
     const progress = rounds > 1 ? `已完成 ${result.completed} / ${rounds} 轮。` : ''
     setBanner(progress + outcome.message, outcome.kind)
@@ -394,6 +395,14 @@ stopBtn.addEventListener('click', () => {
   state.stopRequested = true
   syncRun()
   call('stop_run').catch((error) => setError(String(error)))
+})
+
+documentsBtn.addEventListener('click',async()=>{
+  if(documentsBtn.disabled)return
+  state.pageBusy=true;syncRun()
+  try {const result=await call('generate_project_documents',{project:state.project.root});documentsView.show(result.artifacts,result.directory);documentsView.root.open=true;setBanner(`项目文档已保存：${result.directory}`,'ok')}
+  catch(error){setError(String(error))}
+  finally{state.pageBusy=false;syncRun()}
 })
 
 resetBtn.addEventListener('click', () => {

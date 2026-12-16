@@ -123,9 +123,9 @@ editor. `npm run test:navigation` verifies real navigation and pause safety with
 `ai_project_generate` requires this page evidence. URL mode permits reading only the selected
 Skill directory; project mode also permits reading the supplied source directory. Both use
 the same saved model, streaming, cancellation and default `code-test-design` Skill. Drafts
-have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,files}`. Each file is
-`{path,content}` under `cypress/e2e/` with a `.cy.js/.jsx/.ts/.tsx` suffix; the host generates
-`cypress.config.js` so the requested URL and spec discovery pattern stay consistent. The host sets
+have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,files,artifacts?}`. Model
+specifications are `{path,content}` under `cypress/e2e/` with a `.cy.js/.jsx/.ts/.tsx` suffix. The host
+also emits reporting helpers and generates `cypress.config.js` so the requested URL and spec discovery pattern stay consistent. The host sets
 `e2e.supportFile: false` because these standalone batches do not emit a support file; official
 Cypress can therefore load them without searching for `cypress/support/e2e.*`. Rust
 adds `{validation:{ok,files:[{path,ok,tests?,error?}]}}` after parsing every spec and rejects
@@ -156,6 +156,53 @@ with creation time and source metadata. Project drafts are limited to 50 input f
 opening a saved batch in the runner and preserves the original single-file generation flow
 under a collapsed section.
 
+## Generated documents and execution reports
+
+After native parser validation, batches include an `artifacts` array with MIME/encoding/content.
+The host generates these fixed files (the model must not supply auxiliary code or binary files):
+
+- `docs/测试用例.md`: cases, setup/cleanup, commands and assertions, explicitly not yet executed.
+- `docs/项目流程.md`: Mermaid overview and full per-case ordered operations.
+- `docs/项目流程.png`: real raster overview by spec, with bounded representative labels.
+- `docs/业务流程与测试点.xmind`: two right-oriented sheets, including three case branches
+  (preconditions/steps/expected results); both JSON and XML are validated.
+
+`core::describe_spec` uses the execution parser and preserves command-chain boundaries and supported
+force/timeout options. Internal baseUrl markers are translated to readable placeholders. These
+artifacts recover tests, not the entire product's independently verified business process. Editing a
+spec clears old artifacts; generating/preparing/saving rebuilds them for the new revision. Save writes
+binary contents correctly and lists paths rather than embedding payloads in the manifest. The review
+page previews Markdown/PNG and provides “生成 / 刷新项目文档”.
+
+PNG and XMind rendering use the bundled trusted Python script, Python 3, Pillow, and a CJK font
+(STHeiti/PingFang on macOS; Microsoft YaHei/Noto Sans CJK on other systems). There is no model-driven
+execution. Missing dependencies, invalid XML or exceeding 4 MiB are explicit errors, not placeholder
+files. Existing saved batches can use `generate_project_documents({project})`; it rejects scope or
+baseUrl divergence from the batch manifest, hashes current config/manifest/specs, rechecks before
+writing, and creates a fresh `docs/generated-<id>/` directory without overwriting existing documents.
+
+Desktop/CLI runs automatically save actual-result reports to
+`reports/<timestamp>-<id>/report.md` and `report.html`. A flat `run_specs` response retains the real
+summary and adds `report` or `reportError`; export failures never rewrite pass/fail counts. Reports
+show failed/cancelled/pinned/pending states without filling unexecuted tests as passes, include memory
+override names, HTML escaping/CSP/sandbox preview, and redact known credentials. Sharing still
+requires checking business data. Registry snapshots are immutable and pre-redacted, including for
+later key rotation. `ai_report_batch` accepts only distinct original-run IDs belonging to the same
+project, never aggregate IDs or client-supplied summaries; original round ordinals are retained.
+Missing exports produce a warning and no misleading full aggregate. The report registry retains the
+latest 200 entries; persisted report files remain even when an ID expires or the service restarts.
+
+Generated projects contain self-contained `cypress-tauri/reporting.mjs`, `report-format.mjs` and
+`output-files.mjs`; config enables official Cypress after:spec/after:run hooks (including interactive
+events) without importing the runner checkout. Older projects can get desktop reports immediately,
+but official Cypress automatic hooks require regenerating a project or integrating the new helper.
+Internal `ai_project_get/build`, `ai_saved_project_get/build`, and `ai_run_report` commands are denied
+at the native public API. Source/specs are never modified to create these files.
+
+Validation: `node --test --test-concurrency=1 ai/*.test.mjs src/tests/*.test.mjs`,
+`npm run test:project-edit` (free desktop bridge and temporary settings), and
+`npm run test:deliverables` (official installed Cypress with a local page).
+
 ## Runner rounds and reset
 
 The toolbar includes a reset button and a round count (default 1, integers 1–100). Full selected-spec
@@ -166,7 +213,7 @@ subsequent round; row-level case/step reruns remain single executions. `run_spec
 row IDs so repeated backend command IDs cannot overwrite earlier rounds. Older callers may omit it.
 Reset restores the round count to 1 and clears log/counters/selection, but preserves the opened
 project, selected specs, certificate option, generated drafts and memory overrides. It does not stop
-a browser or write files. Active runs/page navigation disable reset; an active AI adjustment rejects
+a browser or delete files. Clearing the report preview does not delete exported reports. Active runs/page navigation disable reset; an active AI adjustment rejects
 it without discarding the task. `npm run test:rounds` uses a temporary local project and the running
 desktop app to verify actual repeated execution, correlated events and stop-at-boundary behavior.
 

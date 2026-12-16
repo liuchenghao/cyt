@@ -25,6 +25,16 @@ fn run_events_include_request_id_and_preserve_legacy_payloads() {
 }
 
 #[test]
+fn invalid_round_metadata_cannot_start_a_run_or_create_reports() {
+    let state=state();
+    for round in [0,101] {
+        let request:RunRequest=serde_json::from_value(json!({"project":"/unused","specs":[],"browser":"webview://tauri","headless":false,"round":round})).unwrap();
+        assert!(execute_run(None,&state,request).unwrap_err().contains("测试轮次"));
+        assert!(!state.running.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
 fn empty_or_oversized_request_ids_do_not_start_a_run() {
     let state = state();
     for id in ["".to_string(), "x".repeat(129)] {

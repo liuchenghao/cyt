@@ -25,7 +25,7 @@ pub(super) struct AiService {
 }
 
 impl AiService {
-    fn request(&self, state: &AppState, command: &str, args: Value) -> Reply {
+    pub(super) fn request(&self, state: &AppState, command: &str, args: Value) -> Reply {
         let id = self.sequence.fetch_add(1, Ordering::SeqCst).to_string();
         let (sender, receiver) = mpsc::channel();
         let pending = self.send(state, json!({"id": id, "command": command, "args": args}), &id, sender)?;
@@ -95,6 +95,13 @@ impl AiService {
 }
 
 pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> Reply {
+    if matches!(command,"ai_project_get"|"ai_project_build"|"ai_saved_project_get"|"ai_saved_project_build"|"ai_run_report") { return Err("该命令仅供宿主内部使用".into()); }
+    if command == "ai_project_prepare" {
+        let id=args["projectId"].as_str().ok_or("缺少项目提案 ID")?;
+        let result=prepare_project(state,id)?;
+        state.ai.validated.lock().map_err(|e|e.to_string())?.insert(id.to_owned());
+        return Ok(result);
+    }
     if command == "ai_apply" {
         ensure_editable(state)?;
         let id = args["proposalId"].as_str().ok_or("缺少提案 ID")?;
@@ -107,6 +114,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         if !state.ai.validated.lock().map_err(|e| e.to_string())?.contains(id) {
             return Err("项目规格未通过运行器语法检查，不能保存".into());
         }
+        prepare_project(state,id)?;
     }
     if command == "ai_adjust" {
         ensure_editable(state)?;
@@ -153,8 +161,9 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         ok = ok && !checks.is_empty();
         result["validation"] = json!({"ok":ok,"files":checks});
         if ok {
-            if let Some(id) = result["projectId"].as_str() {
-                state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.to_owned());
+            if let Some(id) = result["projectId"].as_str().map(str::to_owned) {
+                state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.clone());
+                match prepare_project(state,&id) { Ok(enriched)=>result=enriched, Err(error)=>result["artifactError"]=json!(error) }
             }
         }
     }
@@ -194,6 +203,9 @@ mod tests {
         let restarted = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
         assert_eq!(response, restarted);
         assert!(ai_dispatch(&state, "ai_apply", json!({"proposalId":"unvalidated"})).is_err());
+        for command in ["ai_run_report","ai_project_get","ai_project_build","ai_saved_project_get","ai_saved_project_build"] {
+            assert!(ai_dispatch(&state,command,json!({})).unwrap_err().contains("内部"));
+        }
         *state.active_browser.lock().unwrap() = "/browser/chrome".into();
         assert!(page_context(&state).unwrap_err().contains("仅支持系统 WebView"));
         assert!(apply_page(&state, "document.title = 'updated'").unwrap_err().contains("仅支持系统 WebView"));
@@ -240,4 +252,12 @@ pub(super) async fn ai_project_save(state: State<'_, Arc<AppState>>, request: Va
 #[tauri::command]
 pub(super) async fn ai_project_update(state: State<'_, Arc<AppState>>, request: Value) -> Reply {
     self::request(Arc::clone(state.inner()), "ai_project_update", request).await
+}
+#[tauri::command]
+pub(super) async fn ai_project_prepare(state: State<'_,Arc<AppState>>,request: Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_project_prepare",request).await
+}
+#[tauri::command]
+pub(super) async fn ai_report_batch(state: State<'_,Arc<AppState>>,request: Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_report_batch",request).await
 }

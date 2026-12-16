@@ -16,17 +16,22 @@ export async function runRounds({ rounds, request, run, shouldStop, onStart, onC
   const batchId = runRequestId()
   let completed = 0
   let interrupted = false
+  const reportIds=[]
+  const reportErrors=[]
+  let lastReport=null
   for (let round = 1; round <= count; round++) {
     if (shouldStop()) { summary.cancelled = true; break }
     const runId = `${batchId}-${round}`
     await onStart({ round, count, runId })
     if (shouldStop()) { summary.cancelled = true; break }
     let result
-    try { result = await run({ ...request, runId }) }
+    try { result = await run({ ...request, runId, round }) }
     catch (error) {
       if (shouldStop()) { summary.cancelled = true; interrupted = true; break }
       throw new Error(`第 ${round} 轮运行中断：${error}`)
     }
+    if(result.report?.reportId) {reportIds.push(result.report.reportId);lastReport=result.report}
+    if(result.reportError)reportErrors.push(`第 ${round} 轮：${result.reportError}`)
     summary.passed += result.passed
     summary.failed += result.failed
     summary.tests.push(...(result.tests || []).map(test => ({ ...test, round })))
@@ -35,5 +40,5 @@ export async function runRounds({ rounds, request, run, shouldStop, onStart, onC
     onComplete({ round, count, result, summary: { ...summary, tests: [...summary.tests] } })
     if (summary.cancelled) break
   }
-  return { summary, completed, count, interrupted }
+  return { summary, completed, count, interrupted, reportIds, reportErrors, lastReport }
 }

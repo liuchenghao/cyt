@@ -1,6 +1,7 @@
 import { el } from './ui.js'
 import { desktop } from './api.js'
 import { createCertificateSwitch } from './certificate-switch.js'
+import { createArtifactsView } from './artifacts-view.js'
 
 export function createRunnerView(side, main, certificatePolicy) {
 const brand = el('div', 'brand')
@@ -45,6 +46,8 @@ const verifyBtn = el('button', null, '检查浏览器')
 const runBtn = el('button', 'primary', '运行')
 const stopBtn = el('button', null, '停止')
 const resetBtn = el('button', null, '重置')
+const documentsBtn = el('button', null, '生成项目文档')
+documentsBtn.disabled=true
 const roundsInput = el('input')
 roundsInput.type = 'number'
 roundsInput.min = '1'; roundsInput.max = '100'; roundsInput.step = '1'; roundsInput.value = '1'
@@ -55,7 +58,7 @@ roundsField.append(el('span', null, '测试轮次'), roundsInput)
 runBtn.disabled = true
 stopBtn.disabled = true
 const certificate = createCertificateSwitch(certificatePolicy)
-bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, roundsField, runBtn, stopBtn, resetBtn)
+bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, roundsField, runBtn, stopBtn, documentsBtn, resetBtn)
 const header = el('div', 'runner-header')
 header.append(bar, certificate.warning)
 
@@ -78,12 +81,20 @@ const log = el('div', 'log')
 const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
 const banner = el('p', 'banner')
-panel.append(panelHead, banner, log)
+const reportView=createArtifactsView('测试报告（Markdown / HTML）')
+const documentsView=createArtifactsView('项目文档与流程图')
+panel.append(panelHead, banner, reportView.root, documentsView.root, log)
 const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 只能拦截页面里的 fetch 和 XHR。不含组件测试、时间旅行和 Cypress Cloud。')
 main.append(header, metrics, panel, note)
 
 
-return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+}
+
+export function specParts(spec) {
+  const parts=spec.split('/')
+  const file=parts.pop() || spec
+  return {file,dir:parts.join('/')}
 }
 
 export function toggleRow(node, fold) {

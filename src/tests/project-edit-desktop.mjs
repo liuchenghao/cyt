@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawn, execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { spawn, execFileSync, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
@@ -58,6 +59,9 @@ try {
   const snapshot = await call('probe_page_url',{url})
   const generated = await call('ai_project_generate',{id:'project-edit-check',sources:['link'],url,pageContext:snapshot,instruction:'Generate one title test.'})
   assert.equal(generated.validation.ok,true)
+  assert.equal(generated.artifacts.length,4)
+  assert.match(generated.artifacts.find(file=>file.path.endsWith('测试用例.md')).content,/original title/)
+  assert.match(generated.files[0].content,/attachReports/)
   await assert.rejects(call('ai_project_update',{projectId:generated.projectId,files:[{path:'cypress.config.js',content:'throw 1'}]}),/配置|路径/)
   const invalid = await call('ai_project_update',{projectId:generated.projectId,files:[{path:spec,content:"it('bad', () => cy.unsupported())"}]})
   assert.notEqual(invalid.projectId,generated.projectId)
@@ -69,15 +73,47 @@ try {
   assert.notEqual(corrected.projectId,invalid.projectId)
   await assert.rejects(call('ai_project_save',{projectId:invalid.projectId,destination:temporary,projectName:'stale-edit'}),/语法检查/)
   assert.equal(corrected.summary,generated.summary)
+  assert.match(corrected.artifacts.find(file=>file.path.endsWith('测试用例.md')).content,/edited title/)
   assert.deepEqual(corrected.files[0],generated.files[0],'host configuration stays unchanged')
   const saved = await call('ai_project_save',{projectId:corrected.projectId,destination:temporary,projectName:'edited'})
   assert.equal(await readFile(path.join(saved.projectPath,spec),'utf8'),edited)
+  const png=await readFile(path.join(saved.projectPath,'docs/项目流程.png'))
+  assert.equal(png.subarray(0,4).toString('hex'),'89504e47')
+  assert.equal((await readFile(path.join(saved.projectPath,'docs/业务流程与测试点.xmind'))).subarray(0,2).toString(),'PK')
+  const docs=await call('generate_project_documents',{project:saved.projectPath})
+  assert.equal(docs.artifacts.length,4)
+  assert.ok(docs.directory.startsWith(path.join(saved.projectPath,'docs')))
   const info = await call('open_project',{path:saved.projectPath})
-  const summary = await call('run_specs',{request:{project:saved.projectPath,specs:info.specs,browser:'webview://tauri',headless:false,keepOpen:false}})
+  const summary = await call('run_specs',{request:{project:saved.projectPath,specs:info.specs,browser:'webview://tauri',headless:false,keepOpen:false,round:1}})
   assert.equal(summary.failed,0,JSON.stringify(summary))
   assert.equal(summary.passed,1)
-  assert.equal(requests,1,'manual edits do not call the model')
-  console.log('PASS: actual Pi SDK → local mock SSE → draft → invalid manual edit/save rejected → corrected edit → new validation ID → save/load/run: 1 passed; config unchanged and stale revisions rejected')
+  assert.equal(summary.report.files.length,2)
+  assert.match(await readFile(summary.report.files[0].path,'utf8'),/通过：1/)
+  assert.match(await readFile(summary.report.files[1].path,'utf8'),/测试执行报告/)
+  const failed=await call('run_specs',{request:{project:saved.projectPath,specs:info.specs,browser:'webview://tauri',headless:false,keepOpen:false,round:2,
+    overrides:{[spec]:edited.replace("'Home'","'Deliberate missing title'")}}})
+  assert.equal(failed.failed,1)
+  const report=await call('ai_report_batch',{project:saved.projectPath,reportIds:[summary.report.reportId,failed.report.reportId],requestedRounds:2,cancelled:false})
+  assert.match(await readFile(report.files[0].path,'utf8'),/通过：1/)
+  assert.match(await readFile(report.files[0].path,'utf8'),/失败：1/)
+  await assert.rejects(call('ai_report_batch',{project:saved.projectPath,reportIds:[summary.report.reportId,report.reportId],requestedRounds:2,cancelled:false}),/原始运行报告/)
+  const configPath=path.join(saved.projectPath,'cypress.config.js')
+  const config=await readFile(configPath,'utf8')
+  const extra=path.join(saved.projectPath,'cypress/e2e/extra.cy.js')
+  await writeFile(extra,edited)
+  await assert.rejects(call('generate_project_documents',{project:saved.projectPath}),/规格清单/)
+  await rm(extra)
+  await writeFile(configPath,config.replace(url,'http://example.invalid'))
+  await assert.rejects(call('generate_project_documents',{project:saved.projectPath}),/baseUrl/)
+  await writeFile(configPath,config)
+  assert.equal(await readFile(path.join(saved.projectPath,spec),'utf8'),edited)
+  await assert.rejects(call('ai_project_build',{projectId:corrected.projectId,design:[]}),/内部/)
+  await assert.rejects(call('ai_run_report',{project:saved.projectPath,summary:{passed:999,failed:0,cancelled:false,tests:[]}}),/内部/)
+  const cli=await promisify(execFile)(path.resolve('target/debug/cypress-tauri'),['run','--project',saved.projectPath],{env:{...process.env,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai-cli')},timeout:90000,maxBuffer:1024*1024})
+  assert.match(cli.stdout,/通过 1\s+失败 0/)
+  assert.match(cli.stdout,/测试报告：/)
+  assert.equal(requests,1,'manual edits and CLI reports do not call the model')
+  console.log('PASS: actual Pi SDK → local mock SSE → draft/documents/PNG/XMind → invalid edits rejected → corrected validation ID → save/load/run/report; aggregate 1 passed/1 deliberate failure; config/source unchanged and internal command spoofing rejected')
 } catch(error) {console.error(output);throw error}
 finally {
   if (child && child.exitCode === null) {

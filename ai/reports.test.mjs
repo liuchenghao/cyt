@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { ReportStore } from './reports.mjs'
+import { redactReportText } from './report-format.mjs'
+import { writeCypressReport, cypressSummary } from './cypress-report.mjs'
+
+function directory(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-reports-test-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return root}
+const result=(status,error=null)=>({spec:'cypress/e2e/test.cy.js',name:'case',status,error})
+const pass={passed:1,failed:0,cancelled:false,tests:[result('passed')]}
+
+test('reports preserve actual failures, escape HTML and redact secrets without changing inputs',t=>{
+  const project=directory(t)
+  const store=new ReportStore()
+  const summary={passed:1,failed:1,cancelled:false,tests:[result('passed'),{...result('failed','api-secret Bearer real-token password=private\nAuthorization: Basic dXNlcjpwYXNz\npassword="two word secret"'),name:'<script>alert(1)</script>'}]}
+  const original=JSON.stringify(summary)
+  const report=store.write({project,summary,runId:'run-1',browser:'webview',durationMs:125,overriddenSpecs:['cypress/e2e/test.cy.js']},'api-secret')
+  assert.equal(JSON.stringify(summary),original)
+  for(const file of report.files){
+    assert.equal(fs.readFileSync(file.path,'utf8'),file.content)
+    assert.equal(file.content.includes('api-secret'),false)
+    assert.equal(file.content.includes('real-token'),false)
+    assert.equal(file.content.includes('password=private'),false)
+    assert.equal(file.content.includes('dXNlcjpwYXNz'),false)
+    assert.equal(file.content.includes('word secret'),false)
+  }
+  const markdown=report.files[0].content
+  assert.match(markdown,/总体状态：失败/)
+  assert.match(markdown,/通过：1/)
+  assert.match(markdown,/失败：1/)
+  assert.match(markdown,/会话覆盖规格/)
+  const html=report.files[1].content
+  assert.equal(html.includes('<script>'),false)
+  assert.match(html,/&lt;script&gt;/)
+  assert.match(html,/Content-Security-Policy/)
+})
+
+test('pinned/cancelled results are not written as complete passes and report writes never overwrite previous files',t=>{
+  const project=directory(t)
+  const store=new ReportStore()
+  const pinned=store.write({project,summary:{passed:0,failed:0,cancelled:false,tests:[result('pinned')]},untilCommand:3})
+  assert.match(pinned.files[0].content,/总体状态：定点未完成/)
+  assert.match(pinned.files[0].content,/已完成轮次：0 \/ 1/)
+  const stopped=store.write({project,summary:{passed:0,failed:0,cancelled:true,tests:[]}})
+  assert.match(stopped.files[0].content,/总体状态：已停止/)
+  assert.notEqual(stopped.directory,pinned.directory)
+  assert.ok(fs.existsSync(pinned.files[0].path))
+})
+
+test('batch reports only aggregate trusted stored results, reject foreign/missing IDs and show missing rounds as incomplete',t=>{
+  const project=directory(t)
+  const other=directory(t)
+  const store=new ReportStore()
+  const first=store.write({project,summary:pass})
+  const second=store.write({project,summary:{passed:0,failed:1,cancelled:false,tests:[result('failed','actual failure')]}})
+  first.files[0].content='fake 999 passed'
+  const batch=store.batch({project,reportIds:[first.reportId,second.reportId],requestedRounds:2,summary:{passed:999}})
+  assert.match(batch.files[0].content,/通过：1/)
+  assert.match(batch.files[0].content,/失败：1/)
+  assert.equal(batch.files[0].content.includes('999'),false)
+  assert.throws(()=>store.batch({project:other,reportIds:[first.reportId],requestedRounds:1}),/不属于/)
+  assert.throws(()=>store.batch({project,reportIds:['missing'],requestedRounds:1}),/不存在/)
+  assert.throws(()=>store.batch({project,reportIds:[first.reportId,first.reportId],requestedRounds:2}),/无效/)
+  const partial=store.batch({project,reportIds:[first.reportId],requestedRounds:3,cancelled:true})
+  assert.match(partial.files[0].content,/总体状态：批次未完成/)
+  assert.match(partial.files[0].content,/已完成轮次：1 \/ 3/)
+})
+
+test('aggregate IDs cannot be re-used to double-count a single actual run',t=>{
+  const project=directory(t)
+  const store=new ReportStore()
+  const first=store.write({project,summary:pass})
+  const aggregate=store.batch({project,reportIds:[first.reportId],requestedRounds:1})
+  assert.throws(()=>store.batch({project,reportIds:[first.reportId,aggregate.reportId],requestedRounds:2}),/原始运行报告/)
+  assert.throws(()=>store.batch({project,reportIds:[aggregate.reportId],requestedRounds:1}),/原始运行报告/)
+})
+
+test('redaction covers Basic authorization and full quoted multiword credentials',()=>{
+  for(const value of ['Authorization: Basic dXNlcjpwYXNz','Authorization="Bearer real-token secret tail"','password="two word secret"',"password='other multiword secret'",'"apiKey": "quoted token value"']) {
+    const text=redactReportText(value)
+    for(const secret of ['dXNlcjpwYXNz','real-token','secret tail','word secret','multiword secret','quoted token value'])assert.equal(text.includes(secret),false)
+    assert.match(text,/REDACTED/)
+  }
+})
+
+test('original round ordinals survive missing earlier exports',t=>{
+  const project=directory(t)
+  const store=new ReportStore()
+  const second=store.write({project,summary:pass,round:2})
+  assert.match(second.files[0].content,/\| 1 \| 2 \| cypress/)
+  const partial=store.batch({project,reportIds:[second.reportId],requestedRounds:3})
+  assert.match(partial.files[0].content,/\| 1 \| 2 \| cypress/)
+  assert.match(partial.files[0].content,/批次未完成/)
+})
+
+test('stored report snapshots cannot change or leak an old key after callers mutate inputs or rotate credentials',t=>{
+  const project=directory(t)
+  const store=new ReportStore()
+  const summary={passed:1,failed:0,cancelled:false,tests:[result('passed','old-api-key')]}
+  const first=store.write({project,summary},'old-api-key')
+  summary.passed=999;summary.tests[0].error='mutated'
+  const batch=store.batch({project,reportIds:[first.reportId],requestedRounds:1},'new-api-key')
+  assert.match(batch.files[0].content,/通过：1/)
+  assert.equal(batch.files[0].content.includes('old-api-key'),false)
+  assert.equal(batch.files[0].content.includes('mutated'),false)
+})
+
+test('report output refuses a reports symlink and invalid summary data',t=>{
+  const project=directory(t)
+  const outside=directory(t)
+  fs.symlinkSync(outside,path.join(project,'reports'))
+  const store=new ReportStore()
+  assert.throws(()=>store.write({project,summary:pass}),/符号链接/)
+  assert.deepEqual(fs.readdirSync(outside),[])
+  assert.throws(()=>store.write({project,summary:{...pass,passed:'1'}}),/摘要无效/)
+})
+
+test('official Cypress result adapters keep failed/pending tests and produce Markdown/HTML files',t=>{
+  const project=directory(t)
+  const data={stats:{passes:1,failures:1,duration:32},tests:[
+    {title:['suite','pass'],state:'passed',attempts:[{state:'failed',error:{message:'old retry failure'}},{state:'passed'}]},
+    {title:['suite','fail'],state:'failed',attempts:[{error:{message:'actual error <script>'}}]},
+    {title:['suite','pending'],state:'pending',attempts:[]},
+  ]}
+  const summary=cypressSummary(data,{relative:'cypress/e2e/official.cy.js'})
+  assert.equal(summary.passed,1)
+  assert.equal(summary.failed,1)
+  assert.deepEqual(summary.tests.map(test=>test.status),['passed','failed','pending'])
+  assert.equal(summary.tests[0].error,'','successful retry must not be shown as a final error')
+  const output=writeCypressReport(project,data,{relative:'cypress/e2e/official.cy.js'})
+  assert.ok(fs.existsSync(path.join(output,'report.md')))
+  assert.match(fs.readFileSync(path.join(output,'report.html'),'utf8'),/actual error &lt;script&gt;/)
+})

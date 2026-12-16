@@ -1,6 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { artifactBytes, buildProjectArtifacts } from './project-artifacts.mjs'
+import { fileURLToPath } from 'node:url'
+
+function reportingFiles() {
+  return [['cypress-report.mjs','reporting.mjs'],['report-format.mjs','report-format.mjs'],['output-files.mjs','output-files.mjs']]
+    .map(([input,output])=>({path:`cypress-tauri/${output}`,content:fs.readFileSync(fileURLToPath(new URL(`./${input}`,import.meta.url)),'utf8')}))
+}
 
 const specPath = /^cypress\/e2e\/(?:[^/]+\/)*[^/]+\.cy\.(?:js|jsx|ts|tsx)$/
 
@@ -49,11 +56,25 @@ export class GeneratedProjectStore {
     const data = {
       projectId, projectName: typeof parsed.projectName === 'string' ? parsed.projectName.trim() : '', summary: parsed.summary,
       baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url,
-      files: [{ path: 'cypress.config.js', content: `export default { e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}' } }\n` }, ...specs],
+      files: [{ path: 'cypress.config.js', content: `import { attachReports } from './cypress-tauri/reporting.mjs'\nexport default { experimentalInteractiveRunEvents: true, e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}', setupNodeEvents(on, config) { attachReports(on, config); return config } } }\n` }, ...specs, ...reportingFiles()],
     }
     this.projects.set(projectId, data)
     while (this.projects.size > 100) this.projects.delete(this.projects.keys().next().value)
     return data
+  }
+
+  get(projectId) {
+    const project = this.projects.get(projectId)
+    if (!project) throw new Error('项目提案不存在或已保存，请重新生成')
+    return project
+  }
+
+  build({ projectId, design }, secret) {
+    const project = this.get(projectId)
+    const artifacts = buildProjectArtifacts(project, design, secret)
+    const updated = { ...project, artifacts }
+    this.projects.set(projectId, updated)
+    return updated
   }
 
   update({ projectId, files }) {
@@ -75,7 +96,7 @@ export class GeneratedProjectStore {
       throw new Error('项目规格内容超过 2 MiB')
     }
     // A new ID cannot inherit the old revision's parser approval or be saved through a stale client.
-    const updated = { ...project, projectId: randomUUID(), files: updatedFiles }
+    const updated = { ...project, projectId: randomUUID(), files: updatedFiles, artifacts: [] }
     this.projects.delete(projectId)
     this.projects.set(updated.projectId, updated)
     return updated
@@ -96,19 +117,19 @@ export class GeneratedProjectStore {
       throw error
     }
     try {
-      for (const file of project.files) {
+      for (const file of [...project.files, ...(project.artifacts || [])]) {
         const output = path.join(target, file.path)
         fs.mkdirSync(path.dirname(output), { recursive: true })
-        fs.writeFileSync(output, file.content, { encoding: 'utf8', flag: 'wx' })
+        fs.writeFileSync(output, artifactBytes(file), { flag: 'wx' })
       }
-      const { files, ...metadata } = project
-      const manifest = { type: 'cypress-tauri-generated-project', ...metadata, projectName: name, files: files.map(file => file.path), createdAt: new Date().toISOString() }
+      const { files, artifacts = [], ...metadata } = project
+      const manifest = { type: 'cypress-tauri-generated-project', ...metadata, projectName: name, files: [...files, ...artifacts].map(file => file.path), createdAt: new Date().toISOString() }
       fs.writeFileSync(path.join(target, '.cypress-tauri-project.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' })
     } catch (error) {
       fs.rmSync(target, { recursive: true, force: true })
       throw new Error(`保存生成项目失败：${error.message}`)
     }
     this.projects.delete(projectId)
-    return { projectId, projectPath: target, files: project.files.map(file => file.path) }
+    return { projectId, projectPath: target, files: [...project.files, ...(project.artifacts || [])].map(file => file.path) }
   }
 }

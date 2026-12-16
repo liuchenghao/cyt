@@ -8,6 +8,10 @@ mod windows;
 mod ai;
 mod control;
 mod navigation;
+mod artifacts;
+use artifacts::*;
+mod reporting;
+use reporting::*;
 #[cfg(test)]
 mod run_event_tests;
 use navigation::*;
@@ -26,7 +30,7 @@ use std::time::Duration;
 
 use cypress_core::{
     browsers, example_project, load_project, probe_browser, run_project, Browser, LiveSession,
-    ProjectInfo, RunEvent, RunOptions, RunSummary, Until,
+    ProjectInfo, RunEvent, RunOptions, Until,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -93,6 +97,8 @@ struct RunRequest {
     #[serde(default)]
     run_id: Option<String>,
     #[serde(default)]
+    round: Option<u32>,
+    #[serde(default)]
     overrides: std::collections::HashMap<String, String>,
     browser: String,
     headless: bool,
@@ -137,7 +143,7 @@ async fn run_specs(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     request: RunRequest,
-) -> Result<RunSummary, String> {
+) -> Result<Value, String> {
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || execute_run(Some(&app), &state, request))
         .await
@@ -157,8 +163,12 @@ fn execute_run(
     app: Option<&AppHandle>,
     state: &AppState,
     request: RunRequest,
-) -> Result<RunSummary, String> {
+) -> Result<Value, String> {
+    let started=std::time::Instant::now();
+    let started_at=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis() as u64;
+    let mut report_request=json!({"project":request.project.clone(),"runId":request.run_id.clone().unwrap_or_default(),"browser":request.browser.clone(),"startedAt":started_at,"untilCommand":request.until_command.unwrap_or(0),"round":request.round.unwrap_or(1),"baseUrl":request.base_url.clone().unwrap_or_default(),"overriddenSpecs":request.overrides.keys().cloned().collect::<Vec<_>>()});
     if request.run_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128) { return Err("运行请求 ID 为空或超过 128 字符".into()); }
+    if request.round.is_some_and(|round|round==0||round>100) {return Err("测试轮次必须在 1 至 100 之间".into());}
     let run_id = request.run_id.clone();
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("已有运行中的测试".into());
@@ -224,7 +234,11 @@ fn execute_run(
     if keep && !summary.cancelled {
         closer.0.take();
     }
-    Ok(summary)
+    report_request["summary"]=json!(&summary);
+    report_request["durationMs"]=json!(started.elapsed().as_millis() as u64);
+    let mut response=serde_json::to_value(summary).map_err(|e|e.to_string())?;
+    match state.ai.request(state,"ai_run_report",report_request) { Ok(report)=>response["report"]=report,Err(error)=>response["reportError"]=json!(error) }
+    Ok(response)
 }
 
 struct CloseOnDrop(Option<WebviewWindow>);
@@ -372,6 +386,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .ok_or("没有找到 Chrome 或 Firefox")?;
     let info = load_project(&project)?;
     println!("{} {}", browser.name, info.root);
+    let report_project=project.clone();
+    let report_browser=browser.name.clone();
+    let started_at=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis() as u64;
+    let started=std::time::Instant::now();
     let summary = run_project(
         RunOptions {
             project,
@@ -403,6 +421,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         summary.failed,
         if summary.cancelled { "  已取消" } else { "" }
     );
+    match cli_report(&report_project,&summary,&report_browser,started.elapsed().as_millis() as u64,started_at) {
+        Ok(report)=>println!("测试报告：{}",report["directory"].as_str().unwrap_or("")),
+        Err(error)=>eprintln!("测试结果保持原样，报告生成失败：{error}"),
+    }
     Ok(())
 }
 
@@ -435,7 +457,8 @@ pub fn run() {
             stop_run, pause_run, resume_run,
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
             ai_apply, ai_cancel, ai_page_context, ai_page_apply,
-            probe_page_url, navigate_test_page, ai_project_generate, ai_project_save, ai_project_update
+            probe_page_url, navigate_test_page, generate_project_documents,
+            ai_project_generate, ai_project_save, ai_project_update, ai_project_prepare, ai_report_batch
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<Arc<AppState>>() {

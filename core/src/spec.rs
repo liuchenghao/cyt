@@ -13,6 +13,14 @@ pub(crate) struct Call {
     pub force: bool,
 }
 
+impl Call {
+    pub(crate) fn label(&self) -> String {
+        if self.args.is_empty() { return self.method.clone(); }
+        let args = self.args.iter().map(|arg| serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".into())).collect::<Vec<_>>().join(", ");
+        format!("{} {args}", self.method)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TestCase {
     pub suite: Vec<String>,
