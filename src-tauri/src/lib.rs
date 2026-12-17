@@ -12,6 +12,8 @@ mod artifacts;
 use artifacts::*;
 mod reporting;
 use reporting::*;
+mod feedback;
+use feedback::*;
 #[cfg(test)]
 mod run_event_tests;
 use navigation::*;
@@ -174,6 +176,7 @@ fn execute_run(
         return Err("已有运行中的测试".into());
     }
     let _guard = RunningGuard(Arc::clone(&state.running));
+    let _workflow = HostWorkflowGuard::new(state);
     state.stop.store(false, Ordering::Relaxed);
     state.control.reset();
     *state.active_browser.lock().map_err(|e| e.to_string())? = request.browser.clone();
@@ -455,6 +458,7 @@ pub fn run() {
             verify_browser,
             run_specs,
             stop_run, pause_run, resume_run,
+            feedback_command,
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
             ai_apply, ai_cancel, ai_page_context, ai_page_apply,
             probe_page_url, navigate_test_page, generate_project_documents,

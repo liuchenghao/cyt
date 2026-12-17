@@ -39,6 +39,17 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .form-notice.bad { color: var(--bad); }
 .form-notice.ok { color: var(--good); }
 .form-notice:empty { display: none; }
+.feedback-form { display: grid; gap: 12px; margin-bottom: 14px; }
+.feedback-view > .card { margin-bottom: 14px; }
+.feedback-entry { border-bottom: 1px solid var(--line); padding: 10px 0; }
+.feedback-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.feedback-repair { padding: 10px 0; border-top: 1px solid var(--line); }
+.feedback-repair > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.operation-logs-view .stream-output { max-height: none; }
+.log-tabs { margin-bottom: 14px; }
+.log-tabs .active { color: var(--ink); background: rgba(174, 184, 240, 0.1); }
+.log-pagination { justify-content: center; margin-top: 16px; }
+.log-pagination > span { text-align: center; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .settings-form > button, .ai-form > button { justify-self: start; }
 .ai-workbench { display: grid; gap: 16px; }

@@ -4,10 +4,11 @@ import { AiController } from './controller.mjs'
 
 export async function runProtocol({ input = process.stdin, output = process.stdout, createSession, home } = {}) {
   const send = message => output.write(`${JSON.stringify(message)}\n`)
-  const controller = new AiController({ createSession, home, emit: send })
+  const controller = new AiController({ createSession, home, emit: send, scheduleFeedback: !createSession })
+  if (!createSession) { try {controller.getFeedback().start()} catch {console.error('反馈/日志服务启动失败，原有 AI 功能保持可用；请在反馈页重试。')} }
   const pending = new Map()
   const lines = createInterface({ input, crlfDelay: Infinity, terminal: false })
-  const shutdown = () => { controller.cancel(); lines.close() }
+  const shutdown = () => { controller.cancel(); controller.feedback?.cancel(); lines.close() }
   process.once('SIGTERM', shutdown)
   process.once('SIGINT', shutdown)
   try {
@@ -34,6 +35,7 @@ export async function runProtocol({ input = process.stdin, output = process.stdo
     }
     await Promise.allSettled(pending.values())
   } finally {
+    await controller.feedback?.close()
     process.removeListener('SIGTERM', shutdown)
     process.removeListener('SIGINT', shutdown)
   }

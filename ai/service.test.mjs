@@ -74,8 +74,8 @@ test('skills discover project and configured SKILL.md, deduplicate and skip syml
   fs.writeFileSync(configured, '---\nname: configured\ndescription: 测试\n---\n规则')
   fs.symlinkSync(path.dirname(configured), path.join(path.dirname(configured), 'loop'))
   const skills = discoverSkills(f.project, [configured, path.dirname(configured), f.skillPath])
-  assert.equal(skills.length, 3)
-  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design']))
+  assert.equal(skills.length, 4)
+  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design', 'frontend-feedback-fix']))
 })
 
 test('review-only generation streams client id, preserves snapshot and applies exact stored proposal with backup', async t => {

@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { FeedbackRuntime } from './feedback-runtime.mjs'
 import { SettingsStore } from './settings.mjs'
 import { discoverSkills, projectRoot, readSpec } from './files.mjs'
 import { ProposalStore } from './proposals.mjs'
@@ -5,6 +8,7 @@ import { createPiSession, proposalPrompt, projectPrompt } from './pi-session.mjs
 import { GeneratedProjectStore, pageUrl } from './projects.mjs'
 import { ReportStore } from './reports.mjs'
 import { loadSavedProject, buildSavedDocuments } from './saved-project-documents.mjs'
+import { modelResponse, outputLimitError } from './model-response.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
@@ -72,20 +76,44 @@ function abortable(promise, signal) {
 }
 
 export class AiController {
-  constructor({ home, createSession = createPiSession, emit = () => {}, timeoutMs = 180000 } = {}) {
+  constructor({ home, createSession = createPiSession, emit = () => {}, timeoutMs = 180000, feedbackRoot = fileURLToPath(new URL('..', import.meta.url)), scheduleFeedback = false } = {}) {
     this.settings = new SettingsStore(home)
     this.proposals = new ProposalStore(this.settings.home)
     this.projects = new GeneratedProjectStore()
     this.reports = new ReportStore()
     this.createSession = createSession
-    this.emit = emit
+    this.emit = packet => {
+      const data=packet.data
+      if (packet.event==='ai-event' && this.feedback && ['started','model','tool_execution_start','tool_execution_end','finalizing','repairing','output_limit','response','completed','cancelled','error'].includes(data?.type)) {
+        const detail=data.type==='response'?`结束原因 ${data.stopReason}; 输出 ${data.outputTokens ?? '未知'} Token (推理 ${data.reasoningTokens ?? '未知'}); 请求上限 ${data.maxOutputTokens ?? '未知'}`
+          : data.type==='model'?`${data.provider} / ${data.model}`:data.type.startsWith('tool_')?`${data.toolName || ''} ${data.path || ''}`:data.text || data.type
+        try {this.feedback.recordOperation({action:`ai.${data.type}`,status:data.type==='error'?'failed':data.type==='cancelled'?'cancelled':data.type==='completed'?'completed':'running',jobId:String(data.id),spec:data.spec || '',test:data.test || '',source:'ai-backend',summary:detail.slice(0,900)})} catch { /* Audit failures never alter model results. */ }
+      }
+      emit(packet)
+    }
     this.timeoutMs = timeoutMs
     this.active = new Map()
+    this.feedbackRoot = fs.realpathSync(feedbackRoot)
+    this.feedback = null
+    this.scheduleFeedback = scheduleFeedback
+  }
+
+  getFeedback() {
+    if (!this.feedback) {
+      fs.mkdirSync(this.settings.home,{recursive:true,mode:0o700})
+      this.feedback = new FeedbackRuntime({home:fs.realpathSync(this.settings.home),settings:this.settings,root:this.feedbackRoot,
+        createSession:this.createSession,emit:this.emit,timeoutMs:this.timeoutMs,isBusy:()=>this.active.size>0})
+    }
+    if(this.scheduleFeedback)this.feedback.start()
+    return this.feedback
   }
 
   async dispatch(command, args = {}, transportId) {
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('args 必须是对象')
     const name = command.startsWith('ai_') ? command : `ai_${command}`
+    if (name.startsWith('ai_feedback_') || name.startsWith('ai_operation_')) return this.getFeedback().dispatch(name,args)
+    if (name === 'ai_workflow_host_state') { this.getFeedback().setHostBusy(args.busy); return {busy:args.busy} }
+    if (this.feedback?.active.size && ['ai_generate','ai_adjust','ai_project_generate'].includes(name)) throw new Error('前端反馈修复正在进行，请完成或取消后再生成用例')
     switch (name) {
       case 'ai_settings_get': return this.settings.public()
       case 'ai_settings_save': return this.settings.save(args.settings || args)
@@ -158,12 +186,7 @@ export class AiController {
       })
       await abortable(job.session.prompt(projectPrompt({ ...args, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill)), signal)
       signal.throwIfAborted()
-      const checkFinal = () => {
-        const message = [...(job.session.messages || [])].reverse().find(item => item.role === 'assistant')
-        if (['error', 'aborted'].includes(message?.stopReason)) throw new Error(message.errorMessage || 'AI 请求失败')
-        if (message?.stopReason === 'length') throw new Error('AI 输出达到长度限制，请缩小生成范围')
-        return message
-      }
+      const checkFinal = () => modelResponse(job.session, event)
       if (checkFinal()?.stopReason === 'toolUse') {
         event({ type: 'finalizing', text: '已结束读取，正在整理项目文件…' })
         job.session.setActiveToolsByName([])
@@ -180,8 +203,10 @@ export class AiController {
         await abortable(job.session.prompt(`上次提案格式错误：${error.message}。只返回唯一 JSON 项目提案 {projectName,summary,files}。files 必须包含至少一个完整的 cypress/e2e/*.cy.js 文件；不要解释，不要 Markdown，不要调用工具。`), signal)
         signal.throwIfAborted()
         checkFinal()
-        result = this.projects.add(job.session.getLastAssistantText(), metadata)
+        try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }
+        catch (error) { if (checkFinal()?.stopReason === 'length') throw outputLimitError(job.session, '项目提案'); throw error }
       }
+      if (checkFinal()?.stopReason === 'length') result.summary += '\n注意：接口返回长度截止，JSON 结构完整；预期覆盖范围仍需人工核对。'
       event({ type: 'completed', projectId: result.projectId })
       return result
     } catch (error) {
@@ -254,17 +279,15 @@ export class AiController {
       })
       await abortable(job.session.prompt(proposalPrompt(command, args, snapshot, skill)), signal)
       signal.throwIfAborted()
-      let final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
+      let final = modelResponse(job.session, event)
       // A tool-only turn can end when every pending tool call hits the read guard.
       if (final?.stopReason === 'toolUse') {
         event({ type: 'finalizing', text: '已结束源码读取，正在整理最终提案…' })
         job.session.setActiveToolsByName([])
-        await abortable(job.session.prompt('读取阶段已结束，禁止继续调用工具。请只依据已经读取的证据，返回约定的完整 JSON 提案 {summary,specPath,original,updated,pageScript}。提案是供用户审阅的草案，不是直接写文件；即使证据不足或存在歧义，也必须返回一份最小、完整、可审阅的 Cypress 规格，把未确认点写进 summary。生成任务的 updated 绝不能为空；不得编造未读取的应用行为，不得删除断言来掩盖不确定性。'), signal)
+        await abortable(job.session.prompt('读取阶段已结束，禁止继续调用工具。请只依据已经读取的证据，返回约定的完整 JSON 提案 {summary,specPath,updated,pageScript}，原文由宿主保留，不要重复输出。提案是供用户审阅的草案，不是直接写文件；即使证据不足或存在歧义，也必须返回一份最小、完整、可审阅的 Cypress 规格，把未确认点写进 summary。生成任务的 updated 绝不能为空；不得编造未读取的应用行为，不得删除断言来掩盖不确定性。'), signal)
         signal.throwIfAborted()
-        final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
+        final = modelResponse(job.session, event)
       }
-      if (final?.stopReason === 'error' || final?.stopReason === 'aborted') throw new Error(final.errorMessage || 'AI 请求失败')
-      if (final?.stopReason === 'length') throw new Error('AI 输出达到长度限制，请缩小调整范围')
       let result
       try {
         result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride })
@@ -272,12 +295,13 @@ export class AiController {
         if (!/提案摘要和规格内容不能为空|提案不是有效 JSON|提案缺少字符串字段/.test(error.message)) throw error
         event({ type: 'repairing', text: '模型首次提案不完整，正在请求可审阅版本…' })
         job.session.setActiveToolsByName?.([])
-        await abortable(job.session.prompt('上一次返回不是可应用的完整提案。不要解释或拒绝生成，请只返回唯一 JSON 对象 {summary,specPath,original,updated,pageScript}；updated 必须是非空的完整 Cypress 规格，original 必须逐字等于输入快照。证据不足时生成最小保守用例，并在 summary 中记录限制。不要调用工具。'), signal)
+        await abortable(job.session.prompt('上一次返回不是可应用的完整提案。不要解释或拒绝生成，请只返回唯一 JSON 对象 {summary,specPath,updated,pageScript}；updated 必须是非空的完整 Cypress 规格，不要重复输出 original，原文由宿主保留。证据不足时生成最小保守用例，并在 summary 中记录限制。不要调用工具。'), signal)
         signal.throwIfAborted()
-        final = [...(job.session.messages || [])].reverse().find(message => message.role === 'assistant')
-        if (final?.stopReason === 'error' || final?.stopReason === 'aborted') throw new Error(final.errorMessage || 'AI 请求失败')
-        result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride })
+        final = modelResponse(job.session, event)
+        try { result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride }) }
+        catch (error) { if (final?.stopReason === 'length') throw outputLimitError(job.session, '规格提案'); throw error }
       }
+      if (final?.stopReason === 'length') result.summary += '\n注意：接口返回长度截止，提案结构完整；预期覆盖范围仍需人工核对。'
       event({ type: 'completed', proposalId: result.proposalId })
       return result
     } catch (error) {

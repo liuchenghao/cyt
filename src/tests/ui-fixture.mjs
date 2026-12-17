@@ -1,6 +1,9 @@
 export const fixture = `
 (() => {
   window.__calls = [];
+  window.__operations = [];
+  window.__feedbackData = {feedback:[],repairs:[],schedule:{enabled:true,hour:20,minute:0,lastRunDay:null}};
+  window.confirm = () => true;
   window.__settings = { provider: 'openai', model: 'test-model', baseUrl: '', hasApiKey: true, skillPaths: ['/skills'], projectsDirectory: '/generated' };
   window.__proposal = { proposalId: 'proposal-1', summary: '更新断言', specPath: 'cypress/e2e/home.cy.js',
     original: 'it("case", () => cy.get(".old"))', updated: 'it("case", () => cy.get(".new"))',
@@ -25,6 +28,11 @@ export const fixture = `
     node.click();
   };
   window.__submit = (scope) => scope.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  const pageRecords = (records, args) => {
+    const pageSize=args.pageSize || 20,total=records.length,totalPages=Math.max(1,Math.ceil(total/pageSize)),page=Math.min(args.page || 1,totalPages)
+    const end=total-(page-1)*pageSize
+    return {items:records.slice(Math.max(0,end-pageSize),end).reverse(),total,page,pageSize,totalPages,operationsDirectory:'/private/feedback'}
+  };
   const originalFetch = window.fetch.bind(window);
   window.fetch = async (url, options) => {
     if (!String(url).startsWith('http://127.0.0.1:14721/call')) return originalFetch(url, options);
@@ -33,6 +41,21 @@ export const fixture = `
     let data;
     if (command === 'app_info') data = { browsers: [{label: 'WebView', path: 'webview://tauri'}] };
     else if (command === 'open_project') data = { root: args.path, baseUrl: 'http://localhost:8888', specs: ['cypress/e2e/home.cy.js'] };
+    else if (command === 'ai_operation_record') { data={id:'operation-'+(__operations.length+1),createdAt:new Date().toISOString(),...args};__operations.push(data); }
+    else if (command === 'ai_operation_list') {
+      if(args.page || args.pageSize){const {items,...pagination}=pageRecords(window.__pagedOperations || __operations,args);data={...pagination,operations:items};}
+      else data={operations:__operations.slice(-(args.limit || 100)),operationsDirectory:'/private/feedback'};
+    }
+    else if (command === 'ai_feedback_history') {
+      const entries=args.kind==='feedback'?__feedbackData.feedback:__feedbackData.repairs.map(item=>({...item,files:(item.files || []).map(file=>typeof file==='string'?file:file.path)}));
+      const {items,...pagination}=pageRecords(entries,args);data={...pagination,entries:items};
+    }
+    else if (command === 'ai_feedback_create') { data={id:'feedback-'+(__feedbackData.feedback.length+1),state:'pending',createdAt:new Date().toISOString(),...args};__feedbackData.feedback.push(data); }
+    else if (command === 'ai_feedback_list') data=__feedbackData;
+    else if (command === 'ai_feedback_config') { __feedbackData.schedule.enabled=args.enabled;data=__feedbackData.schedule; }
+    else if (command === 'ai_feedback_run') { data={id:'repair-1',state:'queued',feedbackIds:__feedbackData.feedback.filter(f=>f.state==='pending').map(f=>f.id),files:[],validation:{syntax:'not-run'},trigger:'manual',createdAt:new Date().toISOString()};__feedbackData.repairs.push(data); }
+    else if (command === 'ai_feedback_cancel') { __feedbackData.repairs.filter(r=>['queued','running'].includes(r.state)).forEach(r=>r.state='cancelled');data={cancelled:['repair-1']}; }
+    else if (command === 'ai_feedback_apply' || command === 'ai_feedback_rollback') { data=__feedbackData.repairs.find(r=>r.id===args.repairId);data.state=command==='ai_feedback_apply'?'applied':'rolled-back'; }
     else if (command === 'ai_settings_get') data = window.__settings;
     else if (command === 'ai_settings_save') data = {...window.__settings, ...args.settings, hasApiKey: true};
     else if (command === 'ai_skills') data = [{name: 'code-test-design', path: '/skills/SKILL.md', description: '生成测试'}];

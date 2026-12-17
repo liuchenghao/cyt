@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { openBrowser } from './browser.mjs'
+import { fixture } from './ui-fixture.mjs'
+
+async function openFeedback(browser) {
+  await browser.evaluate(`__click('反馈')`)
+  await browser.waitFor('__calls.some(c=>c.command==="ai_feedback_list") && ![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="刷新反馈").disabled')
+}
+
+test('feedback submission, local 20:00 switch, manual repair, reviewed apply and rollback are visible and do not execute proposal code',{timeout:30000},async()=>{
+  const browser=await openBrowser(fixture);const {evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    assert.equal(await js('document.querySelector("[aria-label=每天20点处理反馈]").checked'),true)
+    await js(`document.querySelector('[aria-label=用户反馈内容]').value='生成页按钮不对齐，请保留21px高度';__click('提交反馈',document.querySelector('.feedback-view'))`)
+    await waitFor('document.querySelector(".feedback-entries").textContent.includes("生成页按钮")')
+    assert.equal(await js('document.querySelector("[aria-label=用户反馈内容]").value'),'')
+    await waitFor('!document.querySelector("[aria-label=每天20点处理反馈]").disabled')
+    await js(`document.querySelector('[aria-label=每天20点处理反馈]').click()`)
+    await waitFor('__calls.some(c=>c.command==="ai_feedback_config"&&c.args.enabled===false)')
+    await waitFor('![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="立即使用 AI 处理").disabled')
+    await js(`__click('立即使用 AI 处理',document.querySelector('.feedback-view'))`)
+    await waitFor('document.querySelector(".feedback-repairs").textContent.includes("已排队")')
+    assert.equal(await js('[...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="立即使用 AI 处理").disabled'),true)
+    await js(`Object.assign(__feedbackData.repairs[0],{state:'proposed',summary:'调整按钮布局',files:[{path:'src/ui.js',original:'old',updated:'<img src=x onerror="window.__executed=true">'}],validation:{syntax:'passed'}});__emit({event:'ai-feedback-event',data:{id:'repair-1',state:'proposed'}})`)
+    await waitFor('document.querySelector(".feedback-repairs").textContent.includes("待审阅")')
+    assert.equal(await js('document.querySelector(".feedback-repairs img")===null'),true)
+    assert.equal(await js('Boolean(window.__executed)'),false)
+    await js(`__click('应用前端修复（需确认）',document.querySelector('.feedback-view'))`)
+    await waitFor('__calls.some(c=>c.command==="ai_feedback_apply")')
+    assert.deepEqual(await js('__calls.find(c=>c.command==="ai_feedback_apply").args'),{repairId:'repair-1'})
+    await waitFor('document.querySelector(".feedback-repairs").textContent.includes("已应用")')
+    await js(`__click('回滚前端修复',document.querySelector('.feedback-view'))`)
+    await waitFor('document.querySelector(".feedback-repairs").textContent.includes("已回滚")')
+    assert.equal(await js('Boolean(window.__executed)'),false)
+    assert.deepEqual(browser.exceptions,[])
+  } finally {await browser.close()}
+})
+
+test('operation history includes AI case-adjustment context and completion without full specs, DOM or API key payloads',{timeout:30000},async()=>{
+  const browser=await openBrowser(fixture);const {evaluate:js,waitFor}=browser
+  try {
+    await js(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length===1')
+    await js(`__runEvent('failed');__commandEvent('failed');__click('AI 调整',document.querySelector('.case'));document.querySelector('.ai-drawer [aria-label=用例说明]').value='修正首页标题断言';__submit(document.querySelector('.ai-drawer'))`)
+    await waitFor('!document.querySelector(".ai-drawer .proposal").hidden')
+    await waitFor('__operations.some(item=>item.action==="ai_adjust"&&item.status==="completed")')
+    const log=await js('__operations.find(item=>item.action==="ai_adjust"&&item.status==="started")')
+    assert.equal(log.spec,'cypress/e2e/home.cy.js')
+    assert.equal(log.test,'首页 / case')
+    assert.match(log.instructionSummary,/修正首页标题断言/)
+    assert.equal('sourceOverride' in log,false)
+    assert.equal('pageContext' in log,false)
+    assert.ok(await js('__operations.some(item=>item.action==="ai.model")'))
+    await js(`__click('日志',document.querySelector('.workspace-nav'))`)
+    await waitFor('document.querySelector("[aria-label=用户操作日志]").textContent.includes("ai_adjust")')
+    assert.match(await js('document.querySelector("[aria-label=用户操作日志]").textContent'),/首页 \/ case/)
+    assert.deepEqual(browser.exceptions,[])
+  } finally {await browser.close()}
+})
+
+test('unresponsive operation persistence does not block opening a project',{timeout:15000},async()=>{
+  const hanging=fixture+`const originalCommandFetch=window.fetch;window.fetch=async(url,options)=>{if(String(url).startsWith('http://127.0.0.1:14721/call')&&JSON.parse(options.body).command==='ai_operation_record')return new Promise(()=>{});return originalCommandFetch(url,options)};`
+  const browser=await openBrowser(hanging)
+  try {
+    await browser.evaluate(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
+    await browser.waitFor('document.querySelectorAll(".spec input").length===1')
+    assert.equal(await browser.evaluate('document.querySelector("[aria-label=项目目录]").value'),'/project')
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('failure to write operation history never prevents the original user command or reports its outcome as success',{timeout:30000},async()=>{
+  const unavailable=fixture+`const auditFetch=window.fetch;window.fetch=async(url,options)=>{if(String(url).startsWith('http://127.0.0.1:14721/call')&&JSON.parse(options.body).command==='ai_operation_record')return new Response(JSON.stringify({ok:false,error:'只读日志目录'}),{status:400});return auditFetch(url,options)};`
+  const browser=await openBrowser(unavailable);const {evaluate:js,waitFor}=browser
+  try {
+    await js(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length===1')
+    assert.equal(await js('document.querySelector("[aria-label=项目目录]").value'),'/project')
+    assert.deepEqual(browser.exceptions,[])
+  } finally {await browser.close()}
+})

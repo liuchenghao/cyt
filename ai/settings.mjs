@@ -4,7 +4,7 @@ import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 
 export const defaultSettings = Object.freeze({
-  provider: '', model: '', baseUrl: '', skillPaths: [], apiKey: '',
+  provider: '', model: '', baseUrl: '', skillPaths: [], apiKey: '', maxOutputTokens: 16384, maxTokensField: 'auto',
   projectsDirectory: path.join(os.homedir(), '.cypress-tauri', 'projects'),
 })
 
@@ -36,6 +36,14 @@ export class SettingsStore {
       if (!(key in patch)) continue
       if (typeof patch[key] !== 'string' || patch[key].length > 4096) throw new Error(`${key} 必须是字符串`)
       next[key] = patch[key].trim()
+    }
+    if ('maxOutputTokens' in patch) {
+      if (!Number.isInteger(patch.maxOutputTokens) || patch.maxOutputTokens < 256 || patch.maxOutputTokens > 65536) throw new Error('输出 Token 上限须为 256–65536 的整数')
+      next.maxOutputTokens = patch.maxOutputTokens
+    }
+    if ('maxTokensField' in patch) {
+      if (!['auto','max_tokens','max_completion_tokens'].includes(patch.maxTokensField)) throw new Error('输出 Token 参数兼容方式无效')
+      next.maxTokensField = patch.maxTokensField
     }
     if (next.baseUrl) {
       const url = new URL(next.baseUrl)

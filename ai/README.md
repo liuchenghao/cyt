@@ -217,15 +217,68 @@ a browser or delete files. Clearing the report preview does not delete exported 
 it without discarding the task. `npm run test:rounds` uses a temporary local project and the running
 desktop app to verify actual repeated execution, correlated events and stop-at-boundary behavior.
 
+## Feedback, source-repair proposals and operation history
+
+“反馈” accepts feedback; the separate “日志” view contains “操作日志”, “反馈记录” and
+“更新日志” tabs. Each tab independently pages through retained records, newest first, 20 per page,
+with first/previous/next/last navigation and refresh. Update history shows actual AI repair states,
+changed file paths and validation metadata, not fabricated release notes or source/backup payloads.
+Operation history includes selected-case AI requests, model/read/finalization/repair phases,
+application and cancellation. Switching tabs preserves unsubmitted feedback, and log refresh does
+not depend on feedback loading. Metadata summaries are bounded and redact saved/environment credentials; source/DOM-bearing values
+are omitted entirely, and passwords, full specifications, overrides and DOM are not logged.
+Audit failures or five-second audit timeouts warn without rewriting/blocking the original command
+result. State and exclusive backups live in
+`$CYPRESS_TAURI_AI_HOME/frontend-feedback/` (default `~/.cypress-tauri/ai/frontend-feedback/`),
+with private directory/file permissions. Limits are 500 feedback items, 1000 operation entries,
+30 repair records and 1000 retained backup files. Logs are operational evidence, not test results.
+
+`ai_feedback_create/list/config/run/cancel/apply/rollback/history` and `ai_operation_record/list` are
+public commands. Paged `ai_operation_list({page,pageSize})` returns operations with total/page/totalPages,
+while legacy `{limit}` preserves its original ordering. `ai_feedback_history({kind:"feedback"|"updates",
+page,pageSize})` returns masked metadata only, never source snapshots or backup manifests; invalid
+parameters are rejected and out-of-range pages clamp after retention changes. A run returns a queued
+record; inspect or subscribe to `ai-feedback-event` for progress.
+Manual run and the enabled-by-default local 20:00 timer use the same worker. The service must be
+running; there is no OS wake/background launcher. Startup checks today's due work, model/test busy
+state defers execution, and a persisted daily claim prevents duplicate daily runs after restart.
+Manual processing is independent of the daily claim. Failed/cancelled/unapplied jobs retain feedback.
+
+Frontend source repair reads current source and the fixed Skill, but refuses outbound processing if
+known saved/environment credentials occur in them. Waiting proposals are not regenerated nightly;
+explicitly selected pending feedback may be reprocessed. Production retry after an initialization
+failure restarts the idempotent timer, and native subprocess restart restores current test-busy state.
+
+Frontend source repair is a separate purpose from test-spec adjustment. It reads CURRENT trusted
+frontend snapshots and `.agents/skills/frontend-feedback-fix/SKILL.md`, with all model tools disabled.
+Only whitelisted existing UI JS/CSS files may change; API transport, credentials, certificates,
+runner/tests, Rust, package/config/lock files and the Skill cannot be changed by this worker.
+Generated code is never executed during automatic processing. Validation is isolated `node --check`
+and conservative static AST/import/stylesheet-URL guards, **not a build or business regression**.
+Review the diff and approve application separately. Apply/rollback recheck original/applied hashes,
+reject stale edits, and retain exclusive recovery backups. Development-mode application may trigger
+Vite page refresh; installed-binary updating and automatic publishing are not included.
+
 ## Settings and authentication
 
 Settings live in `$CYPRESS_TAURI_AI_HOME/settings.json`, defaulting to
 `~/.cypress-tauri/ai/settings.json`; backups live below the same directory. Settings
 writes use mode 0600 and atomic rename. The API never returns the stored `apiKey`.
-Fields are `provider`, `model`, `baseUrl`, `apiKey`, `skillPaths` (absolute path array), and
+Fields are `provider`, `model`, `baseUrl`, `apiKey`, `skillPaths` (absolute path array),
+`maxOutputTokens` (custom models, 256–65536, default 16384), `maxTokensField`
+(`auto`, `max_tokens`, `max_completion_tokens`), and
 `projectsDirectory` (default `~/.cypress-tauri/projects`). The settings page supports a directory
 picker; each batch can override the destination at review time.
 An omitted or blank API key preserves the saved key; set `clearApiKey: true` to remove it.
+Auto token-field compatibility follows the installed Pi provider/URL detection; explicitly select
+`max_tokens` or `max_completion_tokens` if a gateway requires it. A small live check of the currently
+configured endpoint accepted both fields; ignored token parameters are therefore a conditional risk,
+not a confirmed cause for that endpoint. Actual output can be lower due to provider caps, reasoning
+usage or context fitting. A `length` ending is validated
+before rejection: complete JSON receives a visible coverage warning, incomplete JSON gets at most
+one same-session/tool-disabled recovery under the same timeout/cancellation. There is no unchecked
+splicing or acceptance of unfinished code. Spec originals are captured by the host; model replies
+may omit `original`, but a supplied original must still match the snapshot exactly.
 The Rust host launches `node` from PATH; set `CYPRESS_TAURI_NODE` to an absolute Node
 executable before starting the desktop app if needed.
 
@@ -245,7 +298,8 @@ Case adjustment has no Skill selector and does not load Skill rules.
 Skill instructions
 are included explicitly; arbitrary project extensions, packages and shell tools are not
 loaded. Agents can only use `project_read` and `project_list`, confined to the project
-and selected Skill directory. `pi-agent-core` enforces the tool allowlist and call limit. If the read-call limit ends
+and selected Skill directory. `pi-agent-core` enforces the tool allowlist, 32-call limit and
+200000-character cumulative read allowance. If the read-call limit ends
 a turn on tool calls, the controller disables further tools and requests a final proposal
 from the same selected model, while instructing it not to invent missing evidence.
 

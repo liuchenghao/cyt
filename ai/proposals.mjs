@@ -3,12 +3,13 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readSpec, projectRoot, specFile } from './files.mjs'
 
-export function parseProposal(text) {
+export function parseProposal(text, { original } = {}) {
   if (typeof text !== 'string') throw new Error('AI 未返回提案')
   const json = text.trim().replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '')
   let proposal
   try { proposal = JSON.parse(json) } catch { throw new Error('AI 返回的提案不是有效 JSON，请重试') }
   if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) throw new Error('提案必须是 JSON 对象')
+  if (original !== undefined && !Object.hasOwn(proposal, 'original')) proposal.original = original
   for (const key of ['summary', 'specPath', 'original', 'updated', 'pageScript']) {
     if (typeof proposal[key] !== 'string') throw new Error(`提案缺少字符串字段 ${key}`)
   }
@@ -21,9 +22,9 @@ export class ProposalStore {
   constructor(home) { this.home = home; this.proposals = new Map() }
 
   add(project, snapshot, result, { overlay = false, sourceOverride = null } = {}) {
-    const proposal = parseProposal(typeof result === 'string' ? result : JSON.stringify(result))
-    const file = specFile(project, proposal.specPath)
     const expectedOriginal = sourceOverride ?? snapshot.original
+    const proposal = parseProposal(typeof result === 'string' ? result : JSON.stringify(result), { original: expectedOriginal })
+    const file = specFile(project, proposal.specPath)
     if (file.relative !== snapshot.relative) throw new Error('AI 提案修改了未选中的规格路径')
     if (proposal.original !== expectedOriginal) throw new Error('AI 提案原文与当前用例快照不一致')
     const proposalId = randomUUID()

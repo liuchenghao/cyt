@@ -1,4 +1,7 @@
 import { el, button } from './ui.js'
+import { recordOperation } from './api.js'
+import { createFeedbackView } from './feedback-view.js'
+import { createOperationLogs } from './operation-logs.js'
 import { createRunner } from './runner.js'
 import { createSettings } from './settings.js'
 import { createAiWorkbench } from './ai-workbench.js'
@@ -19,6 +22,8 @@ app.replaceChildren(shell)
 let generator
 let adjuster
 let settings
+let feedbackView
+let currentView = 'run'
 let projectRoot = ''
 let lastFocus
 let pageSelection = ''
@@ -71,6 +76,7 @@ const runner = createRunner({
   onState() {
     generator?.sync()
     adjuster?.sync()
+    feedbackView?.sync()
   },
   onCases() { generator?.refreshCases() },
 })
@@ -94,13 +100,18 @@ settings = createSettings({ onSaved() {
   generator.loadSkills(true)
   adjuster.loadSkills(true)
 } })
-workspace.append(generationRoot, settings.root)
+feedbackView = createFeedbackView({runner,getSource:()=>{
+  const selected=document.querySelector('.case-target[aria-pressed="true"]')?.closest('.case')
+  return `页面:${currentView}; 项目:${projectRoot}; 规格:${selected?.dataset.spec || ''}; 用例:${selected?.dataset.test || ''}`
+}})
+const operationLogs=createOperationLogs()
+workspace.append(generationRoot, settings.root, feedbackView.root, operationLogs.root)
 
 const nav = el('nav', 'workspace-nav')
 nav.setAttribute('aria-label', '工作区导航')
-const views = { run: runRoot, generate: generationRoot, settings: settings.root }
+const views = { run: runRoot, generate: generationRoot, settings: settings.root, feedback: feedbackView.root, logs: operationLogs.root }
 const navButtons = new Map()
-for (const [id, label] of [['run', '运行'], ['generate', '生成 / 更新'], ['settings', '设置']]) {
+for (const [id, label] of [['run', '运行'], ['generate', '生成 / 更新'], ['feedback','反馈'], ['logs','日志'], ['settings', '设置']]) {
   const node = button(label, () => navigate(id))
   navButtons.set(id, node)
   nav.append(node)
@@ -108,6 +119,7 @@ for (const [id, label] of [['run', '运行'], ['generate', '生成 / 更新'], [
 side.insertBefore(nav, side.children[1])
 
 function navigate(id) {
+  currentView = id
   if (id !== 'run') drawer.hidden = true
   for (const [key, root] of Object.entries(views)) root.hidden = id !== key
   for (const [key, node] of navButtons) {
@@ -117,7 +129,22 @@ function navigate(id) {
   }
   if (id === 'settings') settings.load()
   if (id === 'generate') generator.loadSkills()
+  if (id === 'feedback') feedbackView.load()
+  if (id === 'logs') operationLogs.load()
 }
+
+document.addEventListener('click',event=>{
+  const node=event.target.closest?.('button')
+  if(!node || node.disabled || node.closest('[hidden]'))return
+  const row=node.closest('.case,.cmd')
+  void recordOperation({action:'ui.click',status:'started',source:node.closest('.ai-drawer')?'ai-adjust':currentView,
+    spec:row?.dataset.spec,test:row?.dataset.test,summary:`点击：${node.textContent || node.getAttribute('aria-label') || '按钮'}`})
+})
+document.addEventListener('change',event=>{
+  const node=event.target
+  if(!node.matches?.('.generation-source input,.generation-test-sources input,.project-generator select,.ai-drawer .adjust-step input[type="checkbox"],[aria-label="测试轮次"],[role="switch"]'))return
+  void recordOperation({action:'ui.change',status:'completed',source:currentView,summary:`选择：${node.getAttribute('aria-label') || node.value || '选项'}${node.type==='checkbox'?` = ${node.checked}`:` = ${node.value}`}`})
+})
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !drawer.hidden) closeDrawer.click()

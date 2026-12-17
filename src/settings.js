@@ -1,6 +1,6 @@
 import { call, desktop } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
-import { el, button, field, notice } from './ui.js'
+import { el, button, field, notice, option } from './ui.js'
 
 export function createSettings({ onSaved }) {
   const root = el('section', 'workspace-view settings-view')
@@ -11,6 +11,12 @@ export function createSettings({ onSaved }) {
   const provider = field('Provider', { placeholder: '例如 openai、anthropic' })
   const model = field('模型', { placeholder: '模型 ID' })
   const baseUrl = field('API Base URL（可选）', { type: 'url', placeholder: 'https://api.example.com/v1' })
+  const maxOutput = field('模型输出 Token 上限（兼容接口）', { type: 'number', placeholder: '16384' })
+  maxOutput.input.min = '256'; maxOutput.input.max = '65536'; maxOutput.input.step = '1'
+  const tokenField = el('select')
+  tokenField.setAttribute('aria-label','输出 Token 参数兼容方式')
+  tokenField.append(option('auto','自动（跟随接口兼容检测）'),option('max_tokens','max_tokens'),option('max_completion_tokens','max_completion_tokens'))
+  const tokenWrapper = el('label','form-field');tokenWrapper.append(el('span',null,'输出 Token 参数兼容方式'),tokenField)
   const apiKey = field('API Key', { type: 'password', placeholder: '填写新的 API Key' })
   apiKey.input.autocomplete = 'new-password'
   const keyHint = el('p', 'muted')
@@ -32,7 +38,7 @@ export function createSettings({ onSaved }) {
   const save = button('保存设置', null, 'primary')
   save.type = 'submit'
   const feedback = notice()
-  form.append(provider.wrapper, model.wrapper, baseUrl.wrapper, apiKey.wrapper, keyHint,
+  form.append(provider.wrapper, model.wrapper, baseUrl.wrapper, maxOutput.wrapper, tokenWrapper, apiKey.wrapper, keyHint,
     clearLabel, skills.wrapper, directory.wrapper, pick, save, feedback.node)
   root.append(heading, form)
   let dirty = false
@@ -43,6 +49,8 @@ export function createSettings({ onSaved }) {
     provider.input.value = settings.provider || ''
     model.input.value = settings.model || ''
     baseUrl.input.value = settings.baseUrl || ''
+    maxOutput.input.value = String(settings.maxOutputTokens || 16384)
+    tokenField.value = settings.maxTokensField || 'auto'
     apiKey.input.value = ''
     clearKey.checked = false
     keyHint.textContent = settings.hasApiKey
@@ -73,6 +81,8 @@ export function createSettings({ onSaved }) {
       provider: provider.input.value.trim(),
       model: model.input.value.trim(),
       baseUrl: baseUrl.input.value.trim(),
+      maxOutputTokens: Number(maxOutput.input.value),
+      maxTokensField: tokenField.value,
       skillPaths: skills.input.value.split('\n').map((value) => value.trim()).filter(Boolean),
       clearApiKey: clearKey.checked,
       projectsDirectory: directory.input.value.trim(),

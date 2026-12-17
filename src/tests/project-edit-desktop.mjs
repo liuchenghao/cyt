@@ -22,12 +22,21 @@ const server = http.createServer((request, response) => {
     response.writeHead(200, {'content-type':'text/html'})
     return response.end('<!doctype html><html><body><h1>Home</h1></body></html>')
   }
-  request.resume()
+  let body=''
+  request.on('data',data=>body+=data)
   request.on('end', () => {
     requests++
+    const input=JSON.parse(body)
+    const messages=input.messages.flatMap(message=>Array.isArray(message.content)?message.content.filter(item=>item.type==='text').map(item=>item.text):[message.content || ''])
+    const frontend=messages.find(message=>message.startsWith('{"task":"frontend feedback repair proposal"'))
+    let proposal=draft
+    if(frontend) {
+      const source=JSON.parse(frontend).sources.find(file=>file.path==='src/styles.css')
+      proposal={summary:'Native feedback static proposal; manually review before application',changes:[{path:'src/styles.css',updated:source.content+'\n/* Native feedback integration fixture: review only. */\n'}]}
+    }
     response.writeHead(200, {'content-type':'text/event-stream'})
     const chunk = (delta, finish_reason) => `data: ${JSON.stringify({id:'edit-check',object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason}]})}\n\n`
-    response.end(chunk({role:'assistant',content:JSON.stringify(draft)},null)+chunk({},'stop')+'data: [DONE]\n\n')
+    response.end(chunk({role:'assistant',content:JSON.stringify(proposal)},null)+chunk({},'stop')+'data: [DONE]\n\n')
   })
 })
 await new Promise(resolve => server.listen(0,'127.0.0.1',resolve))
@@ -112,8 +121,51 @@ try {
   const cli=await promisify(execFile)(path.resolve('target/debug/cypress-tauri'),['run','--project',saved.projectPath],{env:{...process.env,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai-cli')},timeout:90000,maxBuffer:1024*1024})
   assert.match(cli.stdout,/通过 1\s+失败 0/)
   assert.match(cli.stdout,/测试报告：/)
-  assert.equal(requests,1,'manual edits and CLI reports do not call the model')
-  console.log('PASS: actual Pi SDK → local mock SSE → draft/documents/PNG/XMind → invalid edits rejected → corrected validation ID → save/load/run/report; aggregate 1 passed/1 deliberate failure; config/source unchanged and internal command spoofing rejected')
+  const frontendOriginal=await readFile(path.resolve('src/styles.css'),'utf8')
+  await call('ai_feedback_config',{enabled:false})
+  const feedback=await call('ai_feedback_create',{text:'生成页按钮布局需要检查',title:'Native feedback fixture'})
+  await call('ai_operation_record',{action:'ai_adjust',status:'started',spec,test:'edited title',instructionSummary:'调整标题 password="private words"'})
+  const eventsController=new AbortController()
+  const eventResponse=await fetch('http://127.0.0.1:14721/events',{signal:eventsController.signal})
+  const eventReader=eventResponse.body.getReader()
+  let feedbackEvents=''
+  const readingEvents=(async()=>{try {while(true){const {done,value}=await eventReader.read();if(done)break;feedbackEvents+=new TextDecoder().decode(value)}}catch { /* Explicit subscription cleanup. */ }})()
+  const repair=await call('ai_feedback_run',{feedbackIds:[feedback.id]})
+  let repairResult
+  for(let index=0;index<150;index++) {
+    repairResult=(await call('ai_feedback_list')).repairs.find(item=>item.id===repair.id)
+    if(!['queued','running'].includes(repairResult.state))break
+    await delay(100)
+  }
+  assert.equal(repairResult.state,'proposed',JSON.stringify(repairResult))
+  for(let index=0;index<40&&!feedbackEvents.includes('"state":"proposed"');index++)await delay(50)
+  assert.match(feedbackEvents,/ai-feedback-event/)
+  assert.match(feedbackEvents,/"state":"proposed"/)
+  eventsController.abort();await readingEvents
+  assert.equal(repairResult.validation.businessRegression,'not-run')
+  assert.equal(repairResult.files[0].path,'src/styles.css')
+  assert.equal(await readFile(path.resolve('src/styles.css'),'utf8'),frontendOriginal,'native feedback must not apply automatically')
+  const operations=await call('ai_operation_list',{limit:200})
+  assert.ok(operations.operations.some(item=>item.action==='ai_adjust'&&item.test==='edited title'))
+  assert.equal(JSON.stringify(operations).includes('private words'),false)
+  assert.equal(JSON.stringify(operations).includes('local-mock-key'),false)
+  const operationPage=await call('ai_operation_list',{page:1,pageSize:2})
+  assert.ok(operationPage.total>=operations.operations.length)
+  assert.equal(operationPage.operations.length,2)
+  assert.equal(operationPage.page,1)
+  const feedbackPage=await call('ai_feedback_history',{kind:'feedback',page:1,pageSize:20})
+  assert.equal(feedbackPage.total,1)
+  assert.equal(feedbackPage.entries[0].id,feedback.id)
+  const updatesPage=await call('ai_feedback_history',{kind:'updates',page:1,pageSize:20})
+  assert.equal(updatesPage.entries[0].id,repair.id)
+  assert.equal(updatesPage.entries[0].state,'proposed')
+  assert.deepEqual(updatesPage.entries[0].files,['src/styles.css'])
+  assert.equal(JSON.stringify(updatesPage).includes('originalSha256'),false)
+  assert.equal(JSON.stringify(updatesPage).includes('review only.'),false)
+  await assert.rejects(call('ai_feedback_history',{kind:'updates',page:0}),/页码/)
+  await assert.rejects(call('ai_workflow_host_state',{busy:false}),/内部/)
+  assert.equal(requests,2,'one spec generation and one review-only frontend feedback proposal; edits and CLI do not call the model')
+  console.log('PASS: actual Pi SDK → local mock SSE → draft/documents/edit/save/run/report + native feedback persistence/static proposal/operation redaction; source unchanged, no automatic apply, internal command spoofing rejected')
 } catch(error) {console.error(output);throw error}
 finally {
   if (child && child.exitCode === null) {

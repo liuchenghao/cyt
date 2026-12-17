@@ -46,7 +46,8 @@ impl AiService {
                 .arg(script).current_dir(&root)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
                 .spawn().map_err(|e| format!("无法启动 Pi AI 服务，请安装 Node.js 22 并运行 npm install: {e}"))?;
-            let stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
+            let mut stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
+            writeln!(stdin,"{}",json!({"id":"host-busy-bootstrap","command":"ai_workflow_host_state","args":{"busy":state.running.load(Ordering::SeqCst)}})).and_then(|_|stdin.flush()).map_err(|e|e.to_string())?;
             let stdout = child.stdout.take().ok_or("没有 AI 输出通道")?;
             let process_pending: Pending = Arc::new(Mutex::new(HashMap::new()));
             let pending = Arc::clone(&process_pending);
@@ -58,9 +59,9 @@ impl AiService {
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
                     let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
-                    if value.get("event").and_then(Value::as_str) == Some("ai-event") {
-                        if let Some(app) = &app { let _ = app.emit("ai-event", &value["data"]); }
-                        events.publish(&json!({"event":"ai-event","payload":value["data"]}).to_string());
+                    if let Some(event)=value.get("event").and_then(Value::as_str).filter(|event|matches!(*event,"ai-event"|"ai-feedback-event")) {
+                        if let Some(app) = &app { let _ = app.emit(event, &value["data"]); }
+                        events.publish(&json!({"event":event,"payload":value["data"]}).to_string());
                         continue;
                     }
                     let id = value["id"].as_str().map(str::to_owned)
@@ -95,7 +96,10 @@ impl AiService {
 }
 
 pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> Reply {
-    if matches!(command,"ai_project_get"|"ai_project_build"|"ai_saved_project_get"|"ai_saved_project_build"|"ai_run_report") { return Err("该命令仅供宿主内部使用".into()); }
+    if matches!(command,"ai_project_get"|"ai_project_build"|"ai_saved_project_get"|"ai_saved_project_build"|"ai_run_report"|"ai_workflow_host_state") { return Err("该命令仅供宿主内部使用".into()); }
+    if matches!(command,"ai_feedback_run"|"ai_feedback_apply"|"ai_feedback_rollback") && state.running.load(Ordering::SeqCst) {
+        return Err("测试正在运行，请结束后再处理或应用前端反馈修复".into());
+    }
     if command == "ai_project_prepare" {
         let id=args["projectId"].as_str().ok_or("缺少项目提案 ID")?;
         let result=prepare_project(state,id)?;

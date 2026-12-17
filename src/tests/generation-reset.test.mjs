@@ -69,7 +69,7 @@ test('generation reset clears inputs and saved previews while preserving project
       document.querySelector('input[placeholder="cypress/e2e/ai-generated.cy.js"]').value='cypress/e2e/custom.cy.js';
     }`)
     const source = await js('JSON.stringify(__projectProposal)')
-    const calls = await js('__calls.length')
+    const calls = await js('__calls.filter(c=>c.command!=="ai_operation_record").length')
     assert.equal(await js(`${reset}.getBoundingClientRect().height`), 21)
     assert.equal(await js(`${reset}.getBoundingClientRect().left>document.querySelector('.generation-heading h1').getBoundingClientRect().right`), true)
     await js(`__click('重置',document.querySelector('.generation-heading'))`)
@@ -91,7 +91,7 @@ test('generation reset clears inputs and saved previews while preserving project
     assert.equal(await js('document.querySelector(".spec input").checked'), true)
     assert.equal(await js('document.querySelectorAll(".case").length'), 1)
     assert.equal(await js('document.querySelectorAll(".metric b")[1].textContent'), '1')
-    assert.equal(await js('__calls.length'), calls, 'reset must not call a model, save/delete files, or stop a browser')
+    assert.equal(await js('__calls.filter(c=>c.command!=="ai_operation_record").length'), calls, 'reset only adds an operation log, never calls a model, save/delete files, or stops a browser')
     assert.equal(await js('JSON.stringify(__projectProposal)'), source)
     await js(`__emit({event:'ai-event',payload:{id:__calls.find(c=>c.command==='ai_project_generate').args.request.id,type:'text_delta',text:'stale output'}})`)
     assert.equal(await js('document.querySelector(".project-generator > .ai-stream pre").textContent'), '')
