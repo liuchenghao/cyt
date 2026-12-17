@@ -47,7 +47,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     run.disabled=busy || host || running || !data.feedback.some(item=>item.state==='pending')
     cancel.disabled=busy || !running
     refresh.disabled=loading
-    for(const node of repairs.querySelectorAll('button'))node.disabled=busy || host || running
+    for(const node of repairs.querySelectorAll('button'))node.disabled=busy || host || running || data.sourceReadOnly
   }
   function render() {
     const selected=new Set([...entries.querySelectorAll('input:checked')].map(input=>input.value))
@@ -88,7 +88,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     }
     if(!data.repairs.length)repairs.append(el('p','muted','尚无修复任务。'))
     enabled.checked=data.schedule.enabled
-    schedule.textContent=`本地时间 20:00 检查；当天已启动日期：${data.schedule.lastRunDay || '无'}。源代码、Rust、凭据设置、运行器和测试断言均有修改范围限制。`
+    schedule.textContent=`${data.sourceReadOnly?'安装版只能审阅修复方案，不能直接修改应用源码；请在开发项目中应用并重新打包。 ':''}本地时间 20:00 检查；当天已启动日期：${data.schedule.lastRunDay || '无'}。源代码、Rust、凭据设置、运行器和测试断言均有修改范围限制。`
     sync()
   }
   async function load() {
@@ -96,7 +96,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     loading=true;sync()
     try {
       const current=await call('ai_feedback_list',{})
-      data={feedback:current.feedback || [],repairs:current.repairs || [],schedule:current.schedule || data.schedule}
+      data={feedback:current.feedback || [],repairs:current.repairs || [],schedule:current.schedule || data.schedule,sourceReadOnly:current.sourceReadOnly===true}
       render()
     } catch(error) {feedback.set(error,'bad')}
     finally {loading=false;sync()}

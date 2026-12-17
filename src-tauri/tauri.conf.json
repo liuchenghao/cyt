@@ -7,7 +7,7 @@
     "frontendDist": "../dist",
     "devUrl": "http://localhost:14720",
     "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeBuildCommand": "npm run prepare:dmg && npm run build"
   },
   "app": {
     "withGlobalTauri": false,
@@ -28,6 +28,14 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": ["app"],
+    "icon": ["../target/dmg-icons/icon.icns", "icons/icon.png"],
+    "resources": { "../target/dmg-runtime/": "runtime/" },
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    }
   }
 }

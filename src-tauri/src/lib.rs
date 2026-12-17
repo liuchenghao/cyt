@@ -5,6 +5,7 @@ use certificates::*;
 mod webview;
 mod bridge;
 mod windows;
+mod runtime;
 mod ai;
 mod control;
 mod navigation;
@@ -126,8 +127,8 @@ fn app_info() -> AppInfo {
 }
 
 #[tauri::command]
-fn example_path() -> Result<String, String> {
-    example_project().map(|path| path.to_string_lossy().into_owned())
+fn example_path(app: AppHandle) -> Result<String, String> {
+    runtime::example(Some(&app)).map(|path| path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -368,7 +369,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("run") {
         return Err("用法: cypress-tauri run [--project 目录] [--headed]".into());
     }
-    let mut project = example_project()?;
+    let mut project = None;
     let mut headless = true;
     let mut index = 1;
     while index < args.len() {
@@ -376,13 +377,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             "--project" => {
                 index += 1;
                 let value = args.get(index).ok_or("缺少项目目录")?;
-                project = PathBuf::from(value);
+                project = Some(PathBuf::from(value));
             }
             "--headed" => headless = false,
             other => return Err(format!("未知参数 {other}")),
         }
         index += 1;
     }
+    let project = match project { Some(project) => project, None => runtime::example(None)? };
     let browser = browsers()
         .into_iter()
         .find(|item| item.path != "webview://tauri")

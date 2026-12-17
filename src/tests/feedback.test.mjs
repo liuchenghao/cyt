@@ -2,6 +2,18 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { openBrowser } from './browser.mjs'
 import { fixture } from './ui-fixture.mjs'
+test('installed app visibly keeps feedback repair proposals read-only',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.sourceReadOnly=true;__feedbackData.repairs=[{id:'repair-installed',state:'proposed',feedbackIds:[],summary:'Review only',files:[],validation:{syntax:'passed'},trigger:'manual'}];`)
+  try {
+    await browser.evaluate(`__click('反馈')`)
+    await browser.waitFor('document.querySelector(".feedback-view .feedback-repair")')
+    assert.match(await browser.evaluate('document.querySelector(".feedback-view").textContent'),/安装版只能审阅修复方案/)
+    assert.equal(await browser.evaluate('[...document.querySelectorAll(".feedback-view .feedback-repairs button")].every(button=>button.disabled)'),true)
+    assert.equal(await browser.evaluate('__calls.some(c=>["ai_feedback_apply","ai_feedback_rollback"].includes(c.command))'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
 
 async function openFeedback(browser) {
   await browser.evaluate(`__click('反馈')`)

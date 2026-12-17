@@ -7,7 +7,10 @@ import path from 'node:path'
 import http from 'node:http'
 import net from 'node:net'
 
-// Requires built debug binary, Vite :14720, and an unused bridge :14721. Uses temporary AI settings.
+// Requires built debug binary and Vite :14720, or CYPRESS_TAURI_TEST_BINARY pointing to a packaged app.
+// Both modes require an unused bridge :14721 and use temporary AI settings.
+const packagedBinary = process.env.CYPRESS_TAURI_TEST_BINARY
+const binary = path.resolve(packagedBinary || 'target/debug/cypress-tauri')
 const check = net.createServer()
 await new Promise((resolve, reject) => { check.once('error', reject); check.listen(14721, '127.0.0.1', resolve) })
 await new Promise(resolve => check.close(resolve))
@@ -52,7 +55,12 @@ async function call(command, request = {}) {
   return result.data
 }
 try {
-  child = spawn(path.resolve('target/debug/cypress-tauri'), [], {env:{...process.env,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai')},stdio:['ignore','pipe','pipe']})
+  const environment={...process.env,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai')}
+  if(packagedBinary) {
+    environment.HOME=temporary;environment.PATH='/usr/bin:/bin'
+    for(const key of ['CYPRESS_TAURI_NODE','CYPRESS_TAURI_PYTHON','NODE_PATH','NODE_OPTIONS','PYTHONHOME','PYTHONPATH'])delete environment[key]
+  }
+  child = spawn(binary, [], {cwd:packagedBinary?temporary:process.cwd(),env:environment,stdio:['ignore','pipe','pipe']})
   child.stdout.on('data',data=>{output+=data})
   child.stderr.on('data',data=>{output+=data})
   child.on('error',error=>{output+=error.message})
@@ -64,6 +72,13 @@ try {
   assert.equal(ready,true,output)
   const owner = execFileSync('lsof',['-t','-iTCP:14721','-sTCP:LISTEN'],{encoding:'utf8'}).trim()
   assert.equal(owner,String(child.pid),'must never modify another app\'s settings')
+  if(packagedBinary) {
+    const example=await call('example_path')
+    assert.ok(example.startsWith(temporary),'installed example must be writable and outside app resources')
+    assert.ok((await call('open_project',{path:example})).specs.length)
+    const settings=await call('ai_settings_get')
+    assert.equal(settings.hasApiKey,false,'bundle must never ship local credentials')
+  }
   await call('ai_settings_save',{settings:{provider:'project-edit-check',model:'mock-model',baseUrl:url+'/v1',apiKey:'local-mock-key'}})
   const snapshot = await call('probe_page_url',{url})
   const generated = await call('ai_project_generate',{id:'project-edit-check',sources:['link'],url,pageContext:snapshot,instruction:'Generate one title test.'})
@@ -118,7 +133,8 @@ try {
   assert.equal(await readFile(path.join(saved.projectPath,spec),'utf8'),edited)
   await assert.rejects(call('ai_project_build',{projectId:corrected.projectId,design:[]}),/内部/)
   await assert.rejects(call('ai_run_report',{project:saved.projectPath,summary:{passed:999,failed:0,cancelled:false,tests:[]}}),/内部/)
-  const cli=await promisify(execFile)(path.resolve('target/debug/cypress-tauri'),['run','--project',saved.projectPath],{env:{...process.env,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai-cli')},timeout:90000,maxBuffer:1024*1024})
+  // Legacy Chrome's macOS helper needs the real user HOME; AI credentials still use an isolated home.
+  const cli=await promisify(execFile)(binary,['run','--project',saved.projectPath],{cwd:packagedBinary?temporary:process.cwd(),env:{...environment,HOME:process.env.HOME,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai-cli')},timeout:90000,maxBuffer:1024*1024})
   assert.match(cli.stdout,/通过 1\s+失败 0/)
   assert.match(cli.stdout,/测试报告：/)
   const frontendOriginal=await readFile(path.resolve('src/styles.css'),'utf8')
@@ -165,6 +181,11 @@ try {
   await assert.rejects(call('ai_feedback_history',{kind:'updates',page:0}),/页码/)
   await assert.rejects(call('ai_workflow_host_state',{busy:false}),/内部/)
   assert.equal(requests,2,'one spec generation and one review-only frontend feedback proposal; edits and CLI do not call the model')
+  if(packagedBinary) {
+    assert.equal((await call('ai_feedback_list')).sourceReadOnly,true)
+    for(const command of ['ai_feedback_apply','ai_feedback_rollback'])await assert.rejects(call(command,{repairId:repair.id}),/安装版不能直接修改/)
+    console.log('PASS: relocated installed app with system-only PATH and no source/Vite/Node/Python overrides → writable bundled example, private settings, SDK, PNG/XMind, real WebView runs, reports and read-only repair review')
+  }
   console.log('PASS: actual Pi SDK → local mock SSE → draft/documents/edit/save/run/report + native feedback persistence/static proposal/operation redaction; source unchanged, no automatic apply, internal command spoofing rejected')
 } catch(error) {console.error(output);throw error}
 finally {

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::AtomicU64;
 
 type Reply = Result<Value, String>;
@@ -40,12 +40,10 @@ impl AiService {
             if process.child.try_wait().map_err(|e| e.to_string())?.is_some() { slot.take(); }
         }
         if slot.is_none() {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-            let script = root.join("ai/service.mjs");
-            let mut child = Command::new(std::env::var("CYPRESS_TAURI_NODE").unwrap_or("node".into()))
-                .arg(script).current_dir(&root)
+            let app = state.app.lock().ok().and_then(|slot| slot.clone());
+            let mut child = runtime::ai_command(app.as_ref())?
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-                .spawn().map_err(|e| format!("无法启动 Pi AI 服务，请安装 Node.js 22 并运行 npm install: {e}"))?;
+                .spawn().map_err(|e| format!("无法启动 Pi AI 运行服务，请检查内置资源或 CYPRESS_TAURI_NODE 设置：{e}"))?;
             let mut stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
             writeln!(stdin,"{}",json!({"id":"host-busy-bootstrap","command":"ai_workflow_host_state","args":{"busy":state.running.load(Ordering::SeqCst)}})).and_then(|_|stdin.flush()).map_err(|e|e.to_string())?;
             let stdout = child.stdout.take().ok_or("没有 AI 输出通道")?;
@@ -53,7 +51,6 @@ impl AiService {
             let pending = Arc::clone(&process_pending);
             let closed = Arc::new(AtomicBool::new(false));
             let reader_closed = Arc::clone(&closed);
-            let app = state.app.lock().ok().and_then(|slot| slot.clone());
             let events = Arc::clone(&state.events);
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines() {

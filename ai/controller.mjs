@@ -76,7 +76,7 @@ function abortable(promise, signal) {
 }
 
 export class AiController {
-  constructor({ home, createSession = createPiSession, emit = () => {}, timeoutMs = 180000, feedbackRoot = fileURLToPath(new URL('..', import.meta.url)), scheduleFeedback = false } = {}) {
+  constructor({ home, createSession = createPiSession, emit = () => {}, timeoutMs = 180000, feedbackRoot = fileURLToPath(new URL('..', import.meta.url)), scheduleFeedback = false, sourceReadOnly = false } = {}) {
     this.settings = new SettingsStore(home)
     this.proposals = new ProposalStore(this.settings.home)
     this.projects = new GeneratedProjectStore()
@@ -96,13 +96,14 @@ export class AiController {
     this.feedbackRoot = fs.realpathSync(feedbackRoot)
     this.feedback = null
     this.scheduleFeedback = scheduleFeedback
+    this.sourceReadOnly = sourceReadOnly
   }
 
   getFeedback() {
     if (!this.feedback) {
       fs.mkdirSync(this.settings.home,{recursive:true,mode:0o700})
       this.feedback = new FeedbackRuntime({home:fs.realpathSync(this.settings.home),settings:this.settings,root:this.feedbackRoot,
-        createSession:this.createSession,emit:this.emit,timeoutMs:this.timeoutMs,isBusy:()=>this.active.size>0})
+        createSession:this.createSession,emit:this.emit,timeoutMs:this.timeoutMs,isBusy:()=>this.active.size>0,sourceReadOnly:this.sourceReadOnly})
     }
     if(this.scheduleFeedback)this.feedback.start()
     return this.feedback

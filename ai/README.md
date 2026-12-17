@@ -279,8 +279,9 @@ before rejection: complete JSON receives a visible coverage warning, incomplete 
 one same-session/tool-disabled recovery under the same timeout/cancellation. There is no unchecked
 splicing or acceptance of unfinished code. Spec originals are captured by the host; model replies
 may omit `original`, but a supplied original must still match the snapshot exactly.
-The Rust host launches `node` from PATH; set `CYPRESS_TAURI_NODE` to an absolute Node
-executable before starting the desktop app if needed.
+The debug host launches `node` from PATH. The installed macOS app launches its bundled Node 22
+and resources relative to `Contents/Resources/runtime`, independent of the build checkout and shell
+PATH. `CYPRESS_TAURI_NODE` / `CYPRESS_TAURI_PYTHON` can override absolute executables for diagnosis.
 
 With `baseUrl`, an OpenAI Chat Completions compatible provider is registered via
 `pi-ai.createProvider` and the coding SDK's `ModelRuntime`. `model` is then required.
@@ -327,8 +328,37 @@ link probing before any test session, batch generation in both modes, invalid-ba
 project saving/loading and a passing run of the saved specs, then
 closes only the process it launched and removes its temporary files.
 
-The current host runs the service from this source checkout and requires Node plus
-installed npm dependencies. Standalone application distribution still needs service
-and Node dependency packaging. Page changes currently target the system WebView;
+## macOS DMG
+
+On Apple Silicon macOS with Node 22, Rust, installed npm dependencies and `uv`, run
+`npm run build:dmg`. It builds the release `.app`, then uses system `hdiutil` to create and verify
+a compressed DMG without Finder/AppleScript automation. The resource-preparation step copies only production npm packages, the
+current frontend/AI sources, trusted Skills and the Kitchen example, plus the official Node
+runtime and a relocatable Python 3.11.13/Pillow 12.0.0 runtime. It retains third-party license
+files and emits `RUNTIME-MANIFEST.json`; no user settings, credentials, feedback or logs are
+included. Build outputs are ignored under `target/release/bundle/`.
+
+The DMG contains `Cypress Tauri.app` and an Applications shortcut. Drag the application to
+Applications before launching. This build is arm64, macOS 12+, locally ad-hoc signed and not
+notarized; it does not use a corporate certificate or upload to Apple. Gatekeeper acceptance
+and Intel Macs are not validated. AI endpoints/credentials must be configured separately;
+Chrome/Firefox and official Cypress remain external tools if selected.
+
+Installed examples are copied to `~/.cypress-tauri/examples/kitchen` only when missing; existing
+projects are not overwritten. Feedback persistence, daily proposals and diff review remain
+available, but installed app source application/rollback is explicitly disabled: changing
+bundle source cannot update the embedded frontend and would invalidate its signature. Apply
+reviewed fixes in the development checkout and rebuild instead.
+
+For DMG integration verification, close the running test tool after verifying process ownership
+and run `npm run test:dmg`. It mounts the image read-only, verifies its Applications shortcut and
+signature, copies the app to a temporary installation location, then runs the shared integration
+check via `CYPRESS_TAURI_TEST_BINARY`. The app uses temporary HOME/settings, system-only PATH,
+no Node/Python overrides, a real Pi SDK against local mock SSE, native WebView and actual
+PNG/XMind/report output. The external-browser CLI check retains the real macOS HOME required
+by legacy Chrome helpers, while AI settings remain isolated. It does not claim a real remote
+business regression.
+
+Page changes currently target the system WebView;
 Chrome and Firefox can run specifications but do not support page snapshots or
 AI page script application through this integration.

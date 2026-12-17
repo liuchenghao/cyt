@@ -3,7 +3,10 @@ use super::*;
 pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "app_info" => serde_json::to_value(app_info()).map_err(|error| error.to_string()),
-        "example_path" => example_path().map(Value::String),
+        "example_path" => {
+            let app = state.app.lock().ok().and_then(|slot| slot.clone());
+            runtime::example(app.as_ref()).map(|path| Value::String(path.to_string_lossy().into_owned()))
+        },
         "open_project" => {
             let path = args
                 .get("path")

@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "prepare:dmg": "node scripts/prepare-dmg.mjs",
+    "build:dmg": "tauri build --bundles app && node scripts/create-dmg.mjs",
+    "test:dmg": "node scripts/verify-dmg.mjs",
     "test": "node --test ai/*.test.mjs src/tests/*.test.mjs",
     "test:desktop": "node src/tests/desktop-smoke.mjs",
     "test:certificates": "node src/tests/certificates-desktop.mjs",
@@ -21,7 +24,8 @@
     "@earendil-works/pi-ai": "1.9.0",
     "@earendil-works/pi-coding-agent": "1.9.0",
     "@tauri-apps/api": "2.12.5",
-    "@tauri-apps/plugin-dialog": "2.8.4"
+    "@tauri-apps/plugin-dialog": "2.8.4",
+    "rollup": "4.69.3"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.12.6",

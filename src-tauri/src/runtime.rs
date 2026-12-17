@@ -1,0 +1,74 @@
+use super::*;
+use std::process::Command;
+
+fn installed_root(executable: &Path) -> Result<PathBuf, String> {
+    let contents = executable.parent().and_then(Path::parent).ok_or("无法定位应用资源")?;
+    Ok(contents.join("Resources/runtime"))
+}
+
+pub(super) fn root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions) { return Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")); }
+    // Tauri's cached executable path can be unavailable when a relocated .app is launched directly.
+    let root = app.and_then(|app| app.path().resource_dir().ok()).map(|path| path.join("runtime"))
+        .map(Ok).unwrap_or_else(|| installed_root(&std::env::current_exe().map_err(|e| e.to_string())?))?;
+    if !root.join("ai/service.mjs").is_file() { return Err("应用缺少内置 AI 运行资源，请重新安装完整应用".into()); }
+    Ok(root)
+}
+
+pub(super) fn ai_command(app: Option<&AppHandle>) -> Result<Command, String> {
+    let root = root(app)?;
+    let node = std::env::var_os("CYPRESS_TAURI_NODE").map(PathBuf::from)
+        .unwrap_or_else(|| if cfg!(debug_assertions) { PathBuf::from("node") } else { root.join("bin/node") });
+    let mut command = Command::new(node);
+    command.arg(root.join("ai/service.mjs")).current_dir(&root);
+    if !cfg!(debug_assertions) {
+        command.env("CYPRESS_TAURI_PACKAGED", "1")
+            .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1");
+        if std::env::var_os("CYPRESS_TAURI_PYTHON").is_none() { command.env("CYPRESS_TAURI_PYTHON", root.join("python/bin/python3")); }
+    }
+    Ok(command)
+}
+
+fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() { return Err("示例资源不能包含符号链接".into()); }
+        let destination = target.join(entry.file_name());
+        if kind.is_dir() { std::fs::create_dir(&destination).map_err(|e| e.to_string())?; copy_directory(&entry.path(), &destination)?; }
+        else if kind.is_file() { std::fs::copy(entry.path(), destination).map_err(|e| e.to_string())?; }
+    }
+    Ok(())
+}
+
+pub(super) fn example(app: Option<&AppHandle>) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions) { return example_project(); }
+    let parent = PathBuf::from(std::env::var_os("HOME").ok_or("无法定位用户目录")?).join(".cypress-tauri/examples");
+    let target = parent.join("kitchen");
+    if target.exists() { load_project(&target)?; return Ok(target); }
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let temporary = parent.join(format!(".kitchen-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&temporary).map_err(|e| e.to_string())?;
+    let result = copy_directory(&root(app)?.join("examples/kitchen"), &temporary).and_then(|_| {
+        if target.exists() { return Err("示例项目已存在，请重试".into()); }
+        std::fs::rename(&temporary, &target).map_err(|e| e.to_string())
+    });
+    // Only remove a temporary directory owned by this invocation.
+    if result.is_err() { let _ = std::fs::remove_dir_all(&temporary); }
+    result?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn packaged_runtime_is_relative_to_the_app_not_the_build_checkout() {
+        assert_eq!(installed_root(Path::new("/Applications/Cypress Tauri.app/Contents/MacOS/cypress-tauri")).unwrap(),
+            PathBuf::from("/Applications/Cypress Tauri.app/Contents/Resources/runtime"));
+        assert!(installed_root(Path::new("app")).is_err());
+        let command = ai_command(None).unwrap();
+        assert!(command.get_args().next().unwrap().to_string_lossy().ends_with("ai/service.mjs"));
+    }
+}

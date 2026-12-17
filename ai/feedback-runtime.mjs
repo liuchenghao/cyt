@@ -3,12 +3,13 @@ import { FrontendRepair } from './frontend-repair.mjs'
 import { object, identifier, credentialSecrets } from './feedback-safety.mjs'
 
 export class FeedbackRuntime {
-  constructor({ home, settings, createSession, emit = () => {}, root, isBusy = () => false, timeoutMs = 180000 } = {}) {
+  constructor({ home, settings, createSession, emit = () => {}, root, isBusy = () => false, timeoutMs = 180000, sourceReadOnly = false } = {}) {
     if (!settings || typeof settings.read !== 'function' || typeof createSession !== 'function' || typeof isBusy !== 'function' || !Number.isFinite(timeoutMs) || timeoutMs < 1) throw new Error('Invalid feedback runtime dependencies')
     this.settings = settings
     this.emit = emit
     this.isBusy = isBusy
     this.timeoutMs = timeoutMs
+    this.sourceReadOnly = Boolean(sourceReadOnly)
     this.hostBusy = false
     this.active = new Map()
     this.closed = false
@@ -36,13 +37,14 @@ export class FeedbackRuntime {
     object(args, Object.keys(args))
     switch (name) {
       case 'ai_feedback_create': return this.store.create(args)
-      case 'ai_feedback_list': object(args, []); return this.store.list()
+      case 'ai_feedback_list': object(args, []); return {...this.store.list(),sourceReadOnly:this.sourceReadOnly}
       case 'ai_feedback_config': return this.store.config(args)
       case 'ai_feedback_run': return this.run(args)
       case 'ai_feedback_cancel': return this.cancel(args)
       case 'ai_feedback_apply': case 'ai_feedback_rollback': {
         object(args, ['repairId'])
         identifier(args.repairId, 'repairId')
+        if (this.sourceReadOnly) throw new Error('安装版不能直接修改应用源码；请在开发项目中审阅应用后重新打包。')
         const entry = name.endsWith('_apply') ? this.repair.apply(args.repairId) : this.repair.rollback(args.repairId)
         this.event(entry)
         this.operation(entry, entry.state)
