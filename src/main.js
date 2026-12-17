@@ -111,7 +111,7 @@ const nav = el('nav', 'workspace-nav')
 nav.setAttribute('aria-label', '工作区导航')
 const views = { run: runRoot, generate: generationRoot, settings: settings.root, feedback: feedbackView.root, logs: operationLogs.root }
 const navButtons = new Map()
-for (const [id, label] of [['run', '运行'], ['generate', '生成 / 更新'], ['feedback','反馈'], ['logs','日志'], ['settings', '设置']]) {
+for (const [id, label] of [['run', '运行'], ['generate', '生成'], ['feedback','反馈'], ['logs','日志'], ['settings', '设置']]) {
   const node = button(label, () => navigate(id))
   navButtons.set(id, node)
   nav.append(node)
