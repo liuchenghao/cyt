@@ -2,8 +2,9 @@ use super::*;
 use std::process::Command;
 
 fn installed_root(executable: &Path) -> Result<PathBuf, String> {
-    let contents = executable.parent().and_then(Path::parent).ok_or("无法定位应用资源")?;
-    Ok(contents.join("Resources/runtime"))
+    let parent = executable.parent().ok_or("无法定位应用资源")?;
+    if cfg!(target_os = "macos") { Ok(parent.parent().ok_or("无法定位应用资源")?.join("Resources/runtime")) }
+    else { Ok(parent.join("runtime")) }
 }
 
 pub(super) fn root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
@@ -18,13 +19,18 @@ pub(super) fn root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
 pub(super) fn ai_command(app: Option<&AppHandle>) -> Result<Command, String> {
     let root = root(app)?;
     let node = std::env::var_os("CYPRESS_TAURI_NODE").map(PathBuf::from)
-        .unwrap_or_else(|| if cfg!(debug_assertions) { PathBuf::from("node") } else { root.join("bin/node") });
+        .unwrap_or_else(|| if cfg!(debug_assertions) { PathBuf::from("node") } else { root.join(if cfg!(windows) {"bin/node.exe"} else {"bin/node"}) });
     let mut command = Command::new(node);
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
     command.arg(root.join("ai/service.mjs")).current_dir(&root);
     if !cfg!(debug_assertions) {
         command.env("CYPRESS_TAURI_PACKAGED", "1")
-            .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1");
-        if std::env::var_os("CYPRESS_TAURI_PYTHON").is_none() { command.env("CYPRESS_TAURI_PYTHON", root.join("python/bin/python3")); }
+            .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("PYTHONHOME").env_remove("PYTHONPATH");
+        if std::env::var_os("CYPRESS_TAURI_PYTHON").is_none() { command.env("CYPRESS_TAURI_PYTHON", root.join(if cfg!(windows) {"python/python.exe"} else {"python/bin/python3"})); }
     }
     Ok(command)
 }
@@ -43,7 +49,8 @@ fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
 
 pub(super) fn example(app: Option<&AppHandle>) -> Result<PathBuf, String> {
     if cfg!(debug_assertions) { return example_project(); }
-    let parent = PathBuf::from(std::env::var_os("HOME").ok_or("无法定位用户目录")?).join(".cypress-tauri/examples");
+    let home = std::env::var_os(if cfg!(windows) {"USERPROFILE"} else {"HOME"}).ok_or("无法定位用户目录")?;
+    let parent = PathBuf::from(home).join(".cypress-tauri/examples");
     let target = parent.join("kitchen");
     if target.exists() { load_project(&target)?; return Ok(target); }
     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
@@ -65,9 +72,13 @@ mod tests {
     use super::*;
     #[test]
     fn packaged_runtime_is_relative_to_the_app_not_the_build_checkout() {
-        assert_eq!(installed_root(Path::new("/Applications/Cypress Tauri.app/Contents/MacOS/cypress-tauri")).unwrap(),
-            PathBuf::from("/Applications/Cypress Tauri.app/Contents/Resources/runtime"));
-        assert!(installed_root(Path::new("app")).is_err());
+        if cfg!(target_os = "macos") {
+            assert_eq!(installed_root(Path::new("/Applications/Cypress Tauri.app/Contents/MacOS/cypress-tauri")).unwrap(),
+                PathBuf::from("/Applications/Cypress Tauri.app/Contents/Resources/runtime"));
+        } else {
+            assert_eq!(installed_root(Path::new("C:/Applications/Cypress/cypress-tauri.exe")).unwrap(), PathBuf::from("C:/Applications/Cypress/runtime"));
+        }
+        assert!(installed_root(Path::new("/")).is_err());
         let command = ai_command(None).unwrap();
         assert!(command.get_args().next().unwrap().to_string_lossy().ends_with("ai/service.mjs"));
     }

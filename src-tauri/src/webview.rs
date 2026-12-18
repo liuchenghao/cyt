@@ -8,10 +8,15 @@ pub(super) fn eval_in_window(window: &WebviewWindow, expression: &str) -> Result
         }
         eval_webkit(window, expression)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        if let Some(payload) = expression.strip_prefix('\u{1}') { return webview_windows::install(window,payload); }
+        webview_windows::eval(window,expression)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (window, expression);
-        Err("系统 WebView 目前只在 macOS 上运行".into())
+        Err("此平台尚未实现系统 WebView 执行通道".into())
     }
 }
 

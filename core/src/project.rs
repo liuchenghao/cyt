@@ -38,6 +38,7 @@ const CONFIG_FILES: [&str; 4] = [
 ];
 
 pub(crate) fn webkit_version() -> String {
+    if cfg!(windows) { return String::new(); }
     let output = Command::new("/usr/bin/defaults")
         .args([
             "read",
@@ -63,20 +64,11 @@ fn webview_browser() -> Browser {
 pub fn browsers() -> Vec<Browser> {
     let mut found = vec![webview_browser()];
     found.extend(
-    [
-        ("chrome", "Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        ("chrome-canary", "Chrome Canary", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
-        ("chromium", "Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
-        ("edge", "Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-        ("brave", "Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
-        ("firefox", "Firefox", "/Applications/Firefox.app/Contents/MacOS/firefox"),
-        ("firefox-dev", "Firefox Developer", "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox"),
-        ("firefox-nightly", "Firefox Nightly", "/Applications/Firefox Nightly.app/Contents/MacOS/firefox"),
-    ]
+    crate::platform::browser_candidates()
     .into_iter()
-    .filter(|(_, _, path)| Path::new(path).is_file())
+    .filter(|(_, _, path)| path.is_file())
     .map(|(name, title, path)| {
-        let version = bundle_version(Path::new(path));
+        let version = bundle_version(&path);
         let label = if version.is_empty() {
             title.to_string()
         } else {
@@ -84,7 +76,7 @@ pub fn browsers() -> Vec<Browser> {
         };
         Browser {
             name: name.to_string(),
-            path: path.to_string(),
+            path: path.to_string_lossy().into_owned(),
             version,
             label,
         }
@@ -93,6 +85,10 @@ pub fn browsers() -> Vec<Browser> {
     found
 }
 
+#[cfg(windows)]
+fn bundle_version(executable: &Path) -> String { crate::platform::file_version(executable) }
+
+#[cfg(not(windows))]
 fn bundle_version(executable: &Path) -> String {
     let Some(plist) = executable.parent().and_then(|dir| dir.parent()).map(|dir| dir.join("Info.plist")) else {
         return String::new();

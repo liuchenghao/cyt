@@ -63,7 +63,7 @@ export function buildProjectArtifacts(project, design, secret = '') {
   const tree = { sheets: [{ title: '操作流程', root: topic(title, [topic('当前范围', [topic(clean(project.baseUrl || '未指定页面')), topic(notice)]), ...flowTopics]) }, { title: '测试用例', root: topic(title, testTopics) }] }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cypress-project-artifacts-'))
   try {
-    try { execFileSync(process.env.CYPRESS_TAURI_PYTHON || 'python3', [renderer, temporary, xmindBuilder], { input: JSON.stringify({ diagram, tree }), timeout: 20000, maxBuffer: 256 * 1024 }) }
+    try { execFileSync(process.env.CYPRESS_TAURI_PYTHON || (process.platform==='win32'?'python':'python3'), [renderer, temporary, xmindBuilder], { input: JSON.stringify({ diagram, tree }), timeout: 20000, maxBuffer: 256 * 1024, windowsHide:true }) }
     catch (error) { throw new Error(`生成 PNG/XMind 失败，请确认 Python 3、Pillow 和中文字体可用：${error.message}`) }
     const png = fs.readFileSync(path.join(temporary, '项目流程.png'))
     const xmind = fs.readFileSync(path.join(temporary, '业务流程与测试点.xmind'))

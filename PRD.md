@@ -7,7 +7,7 @@
 | 项 | 说明 |
 | --- | --- |
 | 名称 | Cypress Tauri |
-| 形态 | macOS 桌面应用，壳用 Tauri 2，运行内核用 Rust |
+| 形态 | Tauri 2 桌面应用，运行内核用 Rust；macOS 已交付，Windows x64 适配已接入、待原生构建验证 |
 | 被测对象 | 已有的 Cypress E2E 规格，优先是 `xhhp-front` 的 `cypress/e2e` |
 | 被测页面 | 独立浏览器窗口里的真实页面，不是 iframe |
 | 默认地址 | 规格项目的 `baseUrl`，`xhhp-front` 为 `http://127.0.0.1:8888` |
@@ -176,5 +176,6 @@
 - 整条用例重跑会执行结束清理步骤，按真实结果显示通过、失败或停止；运行日志中的用例、已执行步骤和右侧提案区直接显示结果及失败原因，统计同步更新。只有执行至指定步骤的定点运行显示“停在第 N 步”，不计为整条用例通过。
 - 保存不会替换当前运行已解析的命令；结束当前运行后重跑该用例，才读取新规格。
 - 开发环境需 Node.js 22 和 `npm install`。`npm run build:dmg` 构建 Apple Silicon arm64、macOS 12+ 安装包，内置 Node、AI 服务和生产依赖、Skills、Python/Pillow 及示例，不打入本机凭据/反馈/日志；安装后无需源码目录或 Vite。示例首次复制到用户私有目录，不覆盖旧项目。安装版反馈修复仅生成和审阅提案，禁止直接修改应用源码/回滚，需在开发项目中应用后重新打包。本地 ad-hoc 签名，未使用企业证书或 Apple 公证，不保证 Intel 或 Gatekeeper 自动放行。
+- Windows 参考 llens 的原生 Windows/NSIS 构建方式，但不引入其前端框架或自动发布逻辑。`npm run build:windows` 使用 Windows x64 MSVC、Node 22 和完整 Python 3.11+ 构建简中/英文当前用户安装 EXE，内置平台对应的运行资源；`npm run test:windows` 验证搬迁后的 WebView2、拦截替换、真实用例/报告、SDK 和 PNG/XMind。Windows 目标 cargo check 已通过，EXE 链接和原生安装/运行尚未验证；手动 CI 不自动提交、上传源码或发布，详见 [WINDOWS_BUILD.md](WINDOWS_BUILD.md)。Windows 系统 WebView 暂不支持忽略证书错误，开启会明确拒绝；安装版反馈修复只审阅，不直接改应用源码。
 - 验证命令：`npm test`、`npm run build`、`cargo test -p cypress-tauri --lib`、`cargo test -p cypress-core`。桌面集成验证使用 `npm run test:desktop`，覆盖无运行会话时的链接探测、生成、保存、打开和执行，以及暂停调整流程。
 - 服务协议、认证、Skill 发现与备份位置见 [ai/README.md](ai/README.md)。

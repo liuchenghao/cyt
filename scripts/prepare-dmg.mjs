@@ -4,39 +4,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 
-const root=fileURLToPath(new URL('../',import.meta.url))
-export const runtimeDirectory=path.join(root,'target/dmg-runtime')
+import { projectRoot as root, runtimeDirectory, prepareRuntimeSources } from './runtime-resources.mjs'
+export { runtimeDirectory, runtimePackages } from './runtime-resources.mjs'
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
-
-export function runtimePackages(lock) {
-  return Object.entries(lock.packages).filter(([name,entry])=>name.startsWith('node_modules/')&&!entry.dev)
-    .map(([name])=>name)
-}
 
 export function prepareDmg() {
   if(process.platform!=='darwin'||process.arch!=='arm64'||process.versions.node.split('.')[0]!=='22')throw new Error('DMG 打包需要 Apple Silicon macOS 和 Node.js 22')
-  const lock=JSON.parse(fs.readFileSync(path.join(root,'package-lock.json'),'utf8'))
-  const metadata=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'))
-  fs.rmSync(runtimeDirectory,{recursive:true,force:true});fs.mkdirSync(runtimeDirectory,{recursive:true})
-  const copy=(source,target)=>fs.cpSync(path.join(root,source),path.join(runtimeDirectory,target || source),{recursive:true,verbatimSymlinks:true})
-  for(const folder of ['ai','src']) {
-    fs.mkdirSync(path.join(runtimeDirectory,folder))
-    for(const file of fs.readdirSync(path.join(root,folder))) {
-      if(!/\.(mjs|js|css|py)$/.test(file)||file.includes('.test.')||file.includes('test-fixtures'))continue
-      if(fs.statSync(path.join(root,folder,file)).isFile())copy(`${folder}/${file}`)
-    }
-  }
-  copy('.agents/skills');copy('examples/kitchen')
-  fs.writeFileSync(path.join(runtimeDirectory,'package.json'),JSON.stringify({name:'cypress-tauri-runtime',version:metadata.version,type:'module',dependencies:metadata.dependencies},null,2))
-  const packages=[]
-  for(const relative of runtimePackages(lock)) {
-    const source=path.join(root,relative)
-    if(!fs.existsSync(source)) { if(lock.packages[relative].optional)continue;throw new Error(`缺少运行依赖：${relative}，请运行 npm ci`) }
-    copy(relative)
-    const pkg=JSON.parse(fs.readFileSync(path.join(source,'package.json'),'utf8'))
-    packages.push({name:pkg.name,version:pkg.version,license:pkg.license || 'See package license files'})
-  }
-  fs.mkdirSync(path.join(runtimeDirectory,'bin'))
+  const {metadata,packages}=prepareRuntimeSources()
   fs.copyFileSync(process.execPath,path.join(runtimeDirectory,'bin/node'))
   fs.chmodSync(path.join(runtimeDirectory,'bin/node'),0o755)
   const nodeLicense=path.join(path.dirname(process.execPath),'../LICENSE')

@@ -222,6 +222,10 @@ impl ChromeSession {
         // 物理窗口与 CSS 视口一致，避免页面横向溢出裁剪 tooltip/校验提示。
         let (win_w, win_h) = viewport.map(|(w, h)| (w as i64, h as i64)).unwrap_or((1100, 800));
         let mut command = Command::new(browser);
+        #[cfg(windows)] {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         if firefox {
             command
                 .arg("--no-remote")
@@ -330,7 +334,7 @@ impl ChromeSession {
             pid: 0,
             profile: PathBuf::new(),
             pid_slot,
-            version: "WebKit".into(),
+            version: if cfg!(windows) {"WebView2"} else {"WebKit"}.into(),
             id: 0,
             stop,
             routes: Vec::new(),
@@ -1283,13 +1287,7 @@ fn tail(path: &Path) -> String {
 }
 
 pub(crate) fn kill_group(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    let _ = Command::new("kill")
-        .args(["-9", &format!("-{pid}")])
-        .output();
-    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+    crate::stop_browser_process(pid);
 }
 
 fn transient(err: &str) -> bool {

@@ -182,6 +182,8 @@ pub(super) fn navigation_error(window: &WebviewWindow) -> Result<Option<String>,
 pub(super) fn clear_navigation_error(window: &WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     { macos::state(window, true).map(|_| ()) }
-    #[cfg(not(target_os = "macos"))]
-    { let _ = window; Err("系统 WebView 目前只在 macOS 上运行".into()) }
+    #[cfg(windows)]
+    { let _ = window; Ok(()) }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    { let _ = window; Err("此平台尚未实现系统 WebView 执行通道".into()) }
 }

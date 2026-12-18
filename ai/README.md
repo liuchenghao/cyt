@@ -328,6 +328,27 @@ link probing before any test session, batch generation in both modes, invalid-ba
 project saving/loading and a passing run of the saved specs, then
 closes only the process it launched and removes its temporary files.
 
+## Windows EXE
+
+Windows packaging follows the native Windows/NSIS approach from the referenced llens project,
+not its frontend framework or automatic release logic. On Windows x64 with Rust/MSVC Build Tools,
+Windows SDK, official Node 22 and complete Python 3.11+, run `npm ci`, `npm run build:windows`,
+then `npm run test:windows`. The platform config builds a current-user Chinese/English NSIS EXE,
+bundling Windows Node/Python and SDK resources under `runtime/`. WebView2's embedded bootstrapper
+may require network access on first installation. Windows code signing is not configured.
+
+The WebView2 evaluation path preserves JSON values and reports exceptions explicitly; document-created
+route scripts replace only the runner's owned script. Windows browser discovery uses Program Files
+and LOCALAPPDATA, and owned browser processes use `taskkill /T`. Packaged resources use USERPROFILE,
+node.exe and python.exe; installed feedback repair remains review-only. Windows WebView certificate
+bypass is explicitly unsupported rather than silently accepted. Private-directory access inherits
+the Windows user directory's NTFS ACL; avoid shared locations.
+
+`.github/workflows/windows.yml` is manual-only and read-only with no push/tag/release trigger.
+It must be committed/pushed with explicit user approval before GitHub can run it. Upload occurs only
+after native smoke validation passes. A Linux/LLVM `cargo check` of the Windows target has passed,
+but no Windows EXE link/install/runtime verification has run locally. See [WINDOWS_BUILD.md](../WINDOWS_BUILD.md).
+
 ## macOS DMG
 
 On Apple Silicon macOS with Node 22, Rust, installed npm dependencies and `uv`, run

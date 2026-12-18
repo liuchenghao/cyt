@@ -1,0 +1,45 @@
+name: Windows EXE (manual)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.20.0
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: 3.11.13
+          architecture: x64
+      - name: Install project dependencies
+        run: npm ci
+      - name: Prepare Windows-only runtime resources
+        run: npm run prepare:windows
+      - name: Validate packaging boundaries
+        run: node --test ai/windows-packaging.test.mjs
+      - name: Native unit tests
+        run: cargo test -p cypress-tauri --lib -- --test-threads=1
+      - name: Build NSIS EXE installer
+        run: npm run build:windows
+      - name: Validate relocated EXE and native WebView2
+        run: npm run test:windows
+      - name: Upload verified installer (no automatic release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cypress-tauri-windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target/app-runtime/RUNTIME-MANIFEST.json
+          if-no-files-found: error
+          retention-days: 7

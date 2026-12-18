@@ -23,7 +23,7 @@ test('DMG selects only production dependencies and carries bundled runtime resou
   const config=JSON.parse(fs.readFileSync(new URL('../src-tauri/tauri.conf.json',import.meta.url),'utf8'))
   assert.equal(config.bundle.active,true)
   assert.deepEqual(config.bundle.targets,['app'])
-  assert.equal(config.bundle.resources['../target/dmg-runtime/'],'runtime/')
+  assert.equal(config.bundle.resources['../target/app-runtime/'],'runtime/')
   assert.equal(config.bundle.macOS.signingIdentity,'-')
   const pkg=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8'))
   assert.ok(pkg.scripts['build:dmg'].includes('create-dmg.mjs'),'DMG creation must not depend on Finder automation')

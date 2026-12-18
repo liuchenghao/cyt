@@ -3,6 +3,8 @@ use probe::*;
 mod certificates;
 use certificates::*;
 mod webview;
+#[cfg(any(windows, test))]
+mod webview_windows;
 mod bridge;
 mod windows;
 mod runtime;
@@ -355,14 +357,7 @@ fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent, run_id: 
 fn stop_browser(state: &AppState) {
     state.stop.store(true, Ordering::Relaxed);
     let pid = state.pid.lock().ok().and_then(|slot| *slot);
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &format!("-{pid}")])
-            .output();
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .output();
-    }
+    if let Some(pid) = pid { cypress_core::stop_browser_process(pid); }
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {

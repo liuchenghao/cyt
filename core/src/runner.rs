@@ -142,11 +142,8 @@ struct StopAt {
 pub fn probe_browser(browser: &Path) -> Result<String, String> {
     if browser == Path::new("webview://tauri") {
         let version = crate::project::webkit_version();
-        return Ok(if version.is_empty() {
-            "WebKit".into()
-        } else {
-            format!("WebKit {version}")
-        });
+        let engine = if cfg!(windows) {"WebView2"} else {"WebKit"};
+        return Ok(if version.is_empty() { engine.into() } else { format!("{engine} {version}") });
     }
     let session = ChromeSession::launch(
         browser,

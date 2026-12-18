@@ -112,7 +112,7 @@ export function guardImports(file, snapshots) {
 function syntaxCheck(target, signal) {
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--check', target], { cwd: path.dirname(target), env: {}, stdio: ['ignore', 'ignore', 'pipe'], signal, timeout: 10000 })
+    const child = spawn(process.execPath, ['--check', target], { cwd: path.dirname(target), env: {}, stdio: ['ignore', 'ignore', 'pipe'], windowsHide:true, signal, timeout: 10000 })
     // Never retain generated code or diagnostics (node's syntax errors echo source).
     child.stderr.resume()
     child.once('error', reject)

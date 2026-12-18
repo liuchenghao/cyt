@@ -3,6 +3,8 @@
 
 mod cdp;
 mod project;
+mod platform;
+pub use platform::stop_browser_process;
 mod runner;
 mod server;
 mod spec;
