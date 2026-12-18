@@ -281,7 +281,18 @@ splicing or acceptance of unfinished code. Spec originals are captured by the ho
 may omit `original`, but a supplied original must still match the snapshot exactly.
 The debug host launches `node` from PATH. The installed macOS app launches its bundled Node 22
 and resources relative to `Contents/Resources/runtime`, independent of the build checkout and shell
-PATH. `CYPRESS_TAURI_NODE` / `CYPRESS_TAURI_PYTHON` can override absolute executables for diagnosis.
+PATH. SDK runtime requires Node >=22.19.0; the packaging scripts pin the supported Node 22.x family.
+`CYPRESS_TAURI_NODE` / `CYPRESS_TAURI_PYTHON` can override absolute executables for diagnosis.
+The GUI gives the Pi child its own stdin/stdout/stderr pipes, so it does not rely on inherited
+console handles. Stderr is drained concurrently using an 8 KiB in-memory classification window;
+only allowlisted error codes, startup/running phase and exit status reach the UI, not raw SDK
+error payloads. Initialization failure cleans up the child; failed requests are not replayed.
+
+For a repeatable startup diagnosis without model requests or user credentials, run
+`npm run diagnose:ai` (staged bundled runtime), add `-- --runtime "<installed runtime directory>"`
+for the actual installed resources, or `-- --source` for development. The shareable JSON contains
+Node version, source identity and held-open protocol results, not settings or raw stdout/stderr.
+An isolated success does not prove the current GUI uses the same resources or user profile.
 
 With `baseUrl`, an OpenAI Chat Completions compatible provider is registered via
 `pi-ai.createProvider` and the coding SDK's `ModelRuntime`. `model` is then required.

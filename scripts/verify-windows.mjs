@@ -48,8 +48,9 @@ async function call(command,args={}) {
 try {
   const environment={...process.env,USERPROFILE:temporary,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai'),PATH:path.join(process.env.SystemRoot,'System32')}
   for(const key of ['CYPRESS_TAURI_NODE','CYPRESS_TAURI_PYTHON','NODE_PATH','NODE_OPTIONS','PYTHONPATH','PYTHONHOME'])delete environment[key]
-  child=spawn(path.join(installation,'cypress-tauri.exe'),[],{cwd:temporary,env:environment,windowsHide:true,stdio:['ignore','pipe','pipe']})
-  child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>output+=data);child.on('error',error=>output+=error.message)
+  // Do not provide console pipes to the GUI parent; Pi must create its own stdio.
+  child=spawn(path.join(installation,'cypress-tauri.exe'),[],{cwd:temporary,env:environment,windowsHide:true,stdio:['ignore','ignore','ignore']})
+  child.on('error',error=>output+=error.message)
   let ready=false
   for(let n=0;n<150;n++){if(child.exitCode!==null)break;try{await call('app_info');ready=true;break}catch{await delay(100)}}
   assert.equal(ready,true,output)

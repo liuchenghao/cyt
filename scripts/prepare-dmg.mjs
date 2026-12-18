@@ -9,7 +9,7 @@ export { runtimeDirectory, runtimePackages } from './runtime-resources.mjs'
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
 export function prepareDmg() {
-  if(process.platform!=='darwin'||process.arch!=='arm64'||process.versions.node.split('.')[0]!=='22')throw new Error('DMG 打包需要 Apple Silicon macOS 和 Node.js 22')
+  if(process.platform!=='darwin'||process.arch!=='arm64'||process.versions.node.split('.')[0]!=='22'||Number(process.versions.node.split('.')[1])<19)throw new Error('DMG 打包需要 Apple Silicon macOS 和 Node.js 22.19+（22.x）')
   const {metadata,packages}=prepareRuntimeSources()
   fs.copyFileSync(process.execPath,path.join(runtimeDirectory,'bin/node'))
   fs.chmodSync(path.join(runtimeDirectory,'bin/node'),0o755)

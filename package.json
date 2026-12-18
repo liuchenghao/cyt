@@ -10,6 +10,7 @@
     "prepare:windows": "node scripts/prepare-windows.mjs",
     "build:windows": "tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis --target x86_64-pc-windows-msvc",
     "test:windows": "node scripts/verify-windows.mjs",
+    "diagnose:ai": "node scripts/diagnose-ai.mjs",
     "build:dmg": "tauri build --bundles app && node scripts/create-dmg.mjs",
     "test:dmg": "node scripts/verify-dmg.mjs",
     "test": "node --test ai/*.test.mjs src/tests/*.test.mjs",

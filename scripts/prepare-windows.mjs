@@ -10,7 +10,7 @@ export function windowsPythonFiles(names) {
 }
 
 export function prepareWindows() {
-  if(process.platform!=='win32'||process.arch!=='x64'||process.versions.node.split('.')[0]!=='22')throw new Error('Windows 安装包需要 Windows x64、Node.js 22、Python 3.11+ 和 MSVC 工具链；不能将 macOS 运行资源改名使用')
+  if(process.platform!=='win32'||process.arch!=='x64'||process.versions.node.split('.')[0]!=='22'||Number(process.versions.node.split('.')[1])<19)throw new Error('Windows 安装包需要 Windows x64、Node.js 22.19+（22.x）、Python 3.11+ 和 MSVC 工具链；不能将 macOS 运行资源改名使用')
   const options={encoding:'utf8',windowsHide:true}
   const pythonInfo=JSON.parse(execFileSync('python',['-I','-c','import sys,json,struct; print(json.dumps({"root":sys.base_prefix,"version":sys.version.split()[0],"major":sys.version_info.major,"minor":sys.version_info.minor,"bits":struct.calcsize("P")*8}))'],options))
   if(pythonInfo.major!==3||pythonInfo.minor<11||pythonInfo.bits!==64)throw new Error('请安装 Windows x64 Python 3.11 或更新版本')

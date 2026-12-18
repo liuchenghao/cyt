@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::AtomicU64;
+#[path = "ai_diagnostics.rs"]
+mod diagnostics;
 
 type Reply = Result<Value, String>;
 type Pending = Arc<Mutex<HashMap<String, Sender<Reply>>>>;
@@ -12,6 +14,23 @@ struct Process {
     stdin: ChildStdin,
     pending: Pending,
     closed: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    diagnostics: diagnostics::Diagnostics,
+}
+impl Process {
+    fn failure(&mut self) -> String {
+        let mut status = self.child.try_wait().ok().flatten();
+        // EOF can arrive just before the OS reports process termination; never wait indefinitely.
+        for _ in 0..20 {
+            if status.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(5));
+            status = self.child.try_wait().ok().flatten();
+        }
+        let category = self.diagnostics.category(status.is_some());
+        let stage = if self.ready.load(Ordering::SeqCst) { "运行阶段" } else { "启动阶段" };
+        let exit = status.map(|value| value.to_string()).unwrap_or_else(|| "输出通道关闭，进程尚未退出".into());
+        format!("Pi AI 服务不可用（{stage}；{exit}；错误标识 {category}）。请运行 npm run diagnose:ai 检查实际运行资源；不要重复提交可能已执行的操作。")
+    }
 }
 impl Drop for Process {
     fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
@@ -22,6 +41,10 @@ pub(super) struct AiService {
     process: Mutex<Option<Process>>,
     sequence: AtomicU64,
     validated: Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    test_command: Mutex<Option<std::process::Command>>,
+    #[cfg(test)]
+    test_home: Option<PathBuf>,
 }
 
 impl AiService {
@@ -31,7 +54,15 @@ impl AiService {
         let pending = self.send(state, json!({"id": id, "command": command, "args": args}), &id, sender)?;
         let result = receiver.recv_timeout(Duration::from_secs(600));
         pending.lock().map_err(|e| e.to_string())?.remove(&id);
-        result.map_err(|_| "AI 服务响应超时或进程已退出".to_string())?
+        let reply = result.map_err(|_| "AI 服务响应超时或进程已退出".to_string())?;
+        if matches!(&reply, Err(error) if error == "Pi AI 服务已退出") {
+            let mut slot = self.process.lock().map_err(|e| e.to_string())?;
+            if let Some(process) = slot.as_mut().filter(|process| Arc::ptr_eq(&process.pending, &pending)) {
+                return Err(process.failure());
+            }
+            return Err("Pi AI 服务不可用（原输出通道关闭，服务已被其他请求重建，原退出状态未取得）。请运行 npm run diagnose:ai；不要自动重放失败请求。".into());
+        }
+        reply
     }
 
     fn send(&self, state: &AppState, message: Value, id: &str, sender: Sender<Reply>) -> Result<Pending, String> {
@@ -39,18 +70,29 @@ impl AiService {
         if let Some(process) = slot.as_mut() {
             if process.closed.load(Ordering::SeqCst) || process.child.try_wait().map_err(|e| e.to_string())?.is_some() { slot.take(); }
         }
-        if slot.is_none() {
+        let started = slot.is_none();
+        if started {
             let app = state.app.lock().ok().and_then(|slot| slot.clone());
-            let mut child = runtime::ai_command(app.as_ref())?
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+            let mut command = runtime::ai_command(app.as_ref())?;
+            #[cfg(test)]
+            if let Some(test_command) = self.test_command.lock().unwrap().take() { command = test_command; }
+            #[cfg(test)]
+            if let Some(home) = &self.test_home {
+                command.env("CYPRESS_TAURI_AI_HOME", home.join("private")).env("HOME", home).env("USERPROFILE", home)
+                    .env_remove("CYPRESS_TAURI_AI_API_KEY").env_remove("OPENAI_API_KEY");
+            }
+            let mut child = command
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
                 .spawn().map_err(|e| format!("无法启动 Pi AI 运行服务，请检查内置资源或 CYPRESS_TAURI_NODE 设置：{e}"))?;
-            let mut stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
-            writeln!(stdin,"{}",json!({"id":"host-busy-bootstrap","command":"ai_workflow_host_state","args":{"busy":state.running.load(Ordering::SeqCst)}})).and_then(|_|stdin.flush()).map_err(|e|e.to_string())?;
+            let diagnostics = diagnostics::Diagnostics::capture(child.stderr.take().ok_or("没有 AI 错误通道")?);
+            let stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
             let stdout = child.stdout.take().ok_or("没有 AI 输出通道")?;
             let process_pending: Pending = Arc::new(Mutex::new(HashMap::new()));
             let pending = Arc::clone(&process_pending);
             let closed = Arc::new(AtomicBool::new(false));
             let reader_closed = Arc::clone(&closed);
+            let ready = Arc::new(AtomicBool::new(false));
+            let reader_ready = Arc::clone(&ready);
             let events = Arc::clone(&state.events);
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines() {
@@ -61,6 +103,7 @@ impl AiService {
                         events.publish(&json!({"event":event,"payload":value["data"]}).to_string());
                         continue;
                     }
+                    if value.get("id").is_some() && value["ok"].is_boolean() { reader_ready.store(true, Ordering::SeqCst); }
                     let id = value["id"].as_str().map(str::to_owned)
                         .unwrap_or_else(|| value["id"].to_string());
                     if let Ok(mut calls) = pending.lock() {
@@ -76,18 +119,26 @@ impl AiService {
                     for (_, sender) in calls.drain() { let _ = sender.send(Err("Pi AI 服务已退出".into())); }
                 }
             });
-            *slot = Some(Process { child, stdin, pending: process_pending, closed });
+            *slot = Some(Process { child, stdin, pending: process_pending, closed, ready, diagnostics });
         }
         let process = slot.as_mut().ok_or("AI 服务未启动")?;
+        if started {
+            if let Err(error) = writeln!(process.stdin,"{}",json!({"id":"host-busy-bootstrap","command":"ai_workflow_host_state","args":{"busy":state.running.load(Ordering::SeqCst)}})).and_then(|_|process.stdin.flush()) {
+                process.closed.store(true, Ordering::SeqCst);
+                let failure = format!("{}；初始化写入错误 {:?}", process.failure(), error.kind());
+                slot.take();
+                return Err(failure);
+            }
+        }
         {
             let mut pending = process.pending.lock().map_err(|e| e.to_string())?;
-            if process.closed.load(Ordering::SeqCst) { return Err("Pi AI 服务已退出，请重试".into()); }
+            if process.closed.load(Ordering::SeqCst) { drop(pending); return Err(process.failure()); }
             pending.insert(id.to_owned(), sender);
         }
         if let Err(error) = writeln!(process.stdin, "{message}").and_then(|_| process.stdin.flush()) {
             process.closed.store(true, Ordering::SeqCst);
             process.pending.lock().map_err(|e| e.to_string())?.remove(id);
-            return Err(error.to_string());
+            return Err(format!("{}；写入错误 {:?}", process.failure(), error.kind()));
         }
         Ok(Arc::clone(&process.pending))
     }
@@ -182,10 +233,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sdk_process_round_trip_does_not_return_credentials() {
+    fn startup_exit_exposes_status_and_safe_category() {
         let state = AppState {
             stop: Arc::new(AtomicBool::new(false)), control: RunControl::default(),
             ai: AiService::default(), running: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(Mutex::new(None)), events: Arc::new(EventBus { listeners: Mutex::new(Vec::new()) }),
+            app: Mutex::new(None), live: Arc::new(LiveSession::new()), page: Mutex::new(None),
+            active_browser: Mutex::new(String::new()), probe_lock: Mutex::new(()),
+        };
+        let mut command = std::process::Command::new("node");
+        command.args(["-e", "require('readline').createInterface({input:process.stdin}).on('line',line=>{if(JSON.parse(line).id==='host-busy-bootstrap')return;process.stderr.write('ERR_MODULE_NOT_FOUND: '+ '__TEST_SOURCE_MARKER__'.repeat(10000),()=>process.exit(23))})"]);
+        *state.ai.test_command.lock().unwrap() = Some(command);
+        let error = ai_dispatch(&state, "ai_feedback_list", json!({})).unwrap_err();
+        assert!(error.contains("23"), "exit code was hidden: {error}");
+        assert!(error.contains("ERR_MODULE_NOT_FOUND"), "startup category was hidden: {error}");
+        assert!(error.contains("启动阶段"), "failure stage was hidden: {error}");
+        assert!(!error.contains("__TEST_SOURCE_MARKER__"), "raw stderr must never reach UI/logs");
+    }
+
+    #[test]
+    fn sdk_process_round_trip_does_not_return_credentials() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("cypress-ai-native-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let state = AppState {
+            stop: Arc::new(AtomicBool::new(false)), control: RunControl::default(),
+            ai: AiService { test_home: Some(home.clone()), ..AiService::default() }, running: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(Mutex::new(None)),
             events: Arc::new(EventBus { listeners: Mutex::new(Vec::new()) }),
             app: Mutex::new(None), live: Arc::new(LiveSession::new()), page: Mutex::new(None),
@@ -194,6 +267,7 @@ mod tests {
         let response = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
         assert!(response.get("apiKey").is_none());
         assert!(response["hasApiKey"].is_boolean());
+        assert_eq!(response["hasApiKey"], json!(false), "native smoke must use an isolated private home");
         let second = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
         assert_eq!(response, second);
         {
@@ -220,6 +294,8 @@ mod tests {
         *state.active_browser.lock().unwrap() = "/browser/chrome".into();
         assert!(page_context(&state).unwrap_err().contains("仅支持系统 WebView"));
         assert!(apply_page(&state, "document.title = 'updated'").unwrap_err().contains("仅支持系统 WebView"));
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }
 

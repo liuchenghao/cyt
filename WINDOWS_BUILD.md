@@ -4,7 +4,7 @@
 
 ## 本机 Windows 构建
 
-需要 Windows 10/11 x64、Rust MSVC 工具链、Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK、官方 Node.js 22、完整的 x64 CPython 3.11+（含 pip）。生成资源时会下载固定的 Pillow 12.0.0。运行验证需要桌面会话及 Microsoft WebView2 Runtime。
+需要 Windows 10/11 x64、Rust MSVC 工具链、Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK、官方 Node.js 22.19+（22.x）、完整的 x64 CPython 3.11+（含 pip）。生成资源时会下载固定的 Pillow 12.0.0。运行验证需要桌面会话及 Microsoft WebView2 Runtime。
 
 ```powershell
 npm ci
@@ -20,13 +20,33 @@ target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
 安装包使用简体中文/英文、当前用户安装，内置 Node、Pi SDK、Skills、Python/Pillow 和示例。缺少 WebView2 时安装器使用内置 bootstrapper 在线安装，因此首次安装可能需要网络。包未做 Windows 代码签名，SmartScreen 可能警告。
 
-准备运行资源时，会用内置 Node 实际启动 Pi 协议并读取设置和分页日志；使用临时用户目录，不读取真实凭据，也不请求模型。进程退出码为 0 但没有协议回复同样会阻止打包。Pi 服务按需启动，查看日志无需配置 API Key；模型生成仍需要有效的模型配置。
+准备运行资源时，会用内置 Node 实际启动 Pi 协议，保持 stdin 打开直到设置和分页日志已回复且进程仍存活，最后才主动关闭输入；仅在 EOF 后回复的进程也会阻止打包。使用临时用户目录，不读取真实凭据，也不请求模型。Pi 服务按需启动，查看日志无需配置 API Key；模型生成仍需要有效的模型配置。
 
 小窗口布局覆盖 640×480 和高 DPI 场景：浏览器/证书与运行操作分组，统计卡片在窄屏紧凑显示；日志区保留最小高度，内容过高时可滚动。路径入口使用真实文件身份比较，避免安装别名、中文/空格路径导致协议静默跳过；输出通道关闭后的下一次请求会重建服务，不自动重放失败请求。
 
 修改源码不会更新已安装的旧 EXE。请在 Windows 工作区重新执行上面的构建与验证命令，再安装新生成的完整安装包。
 
 不要只拷贝编译目录中的 `cypress-tauri.exe`：它需要旁边的 `runtime/`。`test:windows` 会把 EXE 和运行资源复制到临时目录，使用临时用户/设置目录和只含系统目录的 PATH，验证页面探测、两份不同拦截的用例、真实报告、实际 SDK + 本地 mock SSE、PNG/XMind 和脱敏日志；不会运行真实远端业务、修改原规格或自动应用反馈修复。
+
+## Pi 服务仍退出时先诊断
+
+请先在 Windows 工作区运行，不必为了取得诊断结果先重建 EXE：
+
+```powershell
+npm run diagnose:ai
+# 已安装的应用：指定正在使用的 EXE 旁边的 runtime 目录
+npm run diagnose:ai -- --runtime "你的安装目录/runtime"
+# cargo run / tauri dev 使用源码资源时
+npm run diagnose:ai -- --source
+```
+
+默认检查 `target/app-runtime`。输出为可分享的 JSON：实际 Node 版本是否满足 SDK 的 `>=22.19.0`、service SHA256 是否与工作区一致、普通/Windows 扩展路径启动结果、退出码、受限错误类别、白名单内的缺失模块名，以及在输入保持打开时是否取得设置/日志回复。探针使用临时用户目录，不请求模型，不导出原始 stdout/stderr、用户配置、反馈文本、API Key 或环境变量值；只报告 Node override/注入变量是否存在。
+
+诊断成功仅证明指定资源可启动，不证明当前运行的 EXE 使用了它，也不证明真实用户配置和完整业务运行可用。如果仍失败，请保留 JSON 的 `tests`、`nodeVersion`、`matchesSource`，不要删除用户数据或 lockfile、不要通过重复提交反馈试错。
+
+宿主现在为 Pi 的三个 stdio 通道提供自己的管道，并持续读取 stderr，但最多在内存中保留 8 KiB 分类窗口，不写出原始错误内容；失败时区分启动/运行阶段、真实退出状态与仅输出通道关闭。启动初始化写入失败会清理本次创建的子进程；不会自动重放可能已有副作用的请求。Windows smoke 不再给 GUI 主程序提供控制台管道，避免验证只在有可继承 stderr 时才成功。
+
+Windows 原机仍退出的根因尚未确认：项目路径中的 `\\?\` 本身不是故障证据；无控制台 stderr、缺失依赖、实际 Node 版本及旧资源需要以上结果区分。
 
 ## 手动 CI
 
