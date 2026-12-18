@@ -16,7 +16,7 @@ const service=path.join(directory,'ai/service.mjs')
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const report={mode:source?'source':'bundled',platform:process.platform,architecture:process.arch,
   shellOverrides:{node:Boolean(process.env.CYPRESS_TAURI_NODE),nodeOptions:Boolean(process.env.NODE_OPTIONS),nodePath:Boolean(process.env.NODE_PATH)},
-  note:'以 runtime-relative（扩展路径工作目录 + 相对入口）判定宿主启动；normal/namespaced 保留为对照，成功不代表当前 EXE 已使用这份资源',
+  note:'以普通资源工作目录 + runtime-relative 相对入口检查；normal/namespaced 保留为绝对入口对照',
   nodePresent:fs.existsSync(node),servicePresent:fs.existsSync(service),serviceSha256:null,matchesSource:null,nodeVersion:null,nodeSupported:null,tests:[]}
 if(report.servicePresent){report.serviceSha256=hash(service);report.matchesSource=report.serviceSha256===hash(path.join(projectRoot,'ai/service.mjs'))}
 if(report.nodePresent&&report.servicePresent) {

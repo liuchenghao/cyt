@@ -293,14 +293,14 @@ For a repeatable startup diagnosis without model requests or user credentials, r
 for the actual installed resources, or `-- --source` for development. The shareable JSON contains
 Node version, source identity and held-open protocol results, not settings or raw stdout/stderr.
 The host passes `ai/service.mjs` relative to its resource working directory, not an absolute
-Windows namespace path as the Node CLI main entry. This preserves filesystem path identity while
-avoiding the entry form that repeatedly failed in the user's Windows diagnostics. The diagnostic
-runs this `runtime-relative` form first (including a namespace cwd on Windows), retains ordinary
-and raw-namespace absolute forms as controls, and judges success only by the actual host form.
-Each launch records elapsed/first-reply time, with a bounded 30-second first-start allowance and
-no automatic retry. A failing raw namespace control remains visible; it is not hidden or required
-to become supported by Node. An isolated success does not prove the current GUI uses the same
-resources or user profile, and an old EXE still requires rebuilding.
+Windows namespace path as the Node CLI main entry. This preserves resource identity while avoiding
+the absolute entry form that repeatedly failed in the user's Windows diagnostics. The diagnostic
+runs the same relative entry with the ordinary resource-directory cwd used by runtime preparation,
+then retains ordinary and raw-namespace absolute forms as controls. Each launch records elapsed/
+first-reply time, with a bounded 30-second first-start allowance and no automatic retry. A failing
+raw namespace control remains visible; it is not hidden or required to become supported by Node.
+An isolated success does not prove the current GUI uses the same resources or user profile, and an
+old EXE still requires rebuilding.
 
 With `baseUrl`, an OpenAI Chat Completions compatible provider is registered via
 `pi-ai.createProvider` and the coding SDK's `ModelRuntime`. `model` is then required.

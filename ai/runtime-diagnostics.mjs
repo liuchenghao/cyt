@@ -30,7 +30,7 @@ export function diagnosticEnvironment(home) {
 export async function probeRuntime({node,directory,namespaced=false,runtimeRelative=false,timeoutMs=30000}) {
   const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-pi-diagnostic-'))
   const script=path.join(directory,'ai/service.mjs')
-  const launchDirectory=runtimeRelative&&process.platform==='win32'?path.toNamespacedPath(directory):directory
+  const launchDirectory=directory
   const entry=runtimeRelative?'ai/service.mjs':namespaced?path.toNamespacedPath(script):script
   const started=performance.now()
   let child

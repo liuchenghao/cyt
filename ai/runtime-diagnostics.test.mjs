@@ -35,7 +35,7 @@ test('runtime-relative launch uses the desktop entry form from an installation a
   assert.equal(result.entryForm,'relative','the actual spawn arguments must avoid an absolute namespaced entry')
   assert.equal(result.ok,true,JSON.stringify(result))
   assert.equal(result.aliveWithOpenInput,true)
-  assert.equal(result.cwdForm,process.platform==='win32'?'namespaced':'normal')
+  assert.equal(result.cwdForm,'normal','the preparation/desktop launch must keep the ordinary resource directory as cwd')
   assert.ok(Number.isInteger(result.firstReplyMs)&&result.firstReplyMs>=0&&result.firstReplyMs<=result.elapsedMs)
 })
 
