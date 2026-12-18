@@ -41,6 +41,21 @@ print(json.dumps({'width':p.width,'height':p.height,'colors':len(p.getcolors(p.w
   assert.equal(manifest.artifacts,undefined,'manifest must not embed binary payloads')
 })
 
+test('PNG/XMind renderer reads JSON as UTF-8 even when Windows stdin uses a legacy code page',()=>{
+  const previous=process.env.PYTHONIOENCODING
+  const store=new GeneratedProjectStore(),project=draft(store)
+  try {
+    process.env.PYTHONIOENCODING='gbk'
+    const built=store.build({projectId:project.projectId,design},'secret-key')
+    assert.equal(built.artifacts.length,4)
+    assert.ok(Buffer.from(built.artifacts.find(file=>file.path.endsWith('.png')).content,'base64').subarray(0,8)
+      .equals(Buffer.from([137,80,78,71,13,10,26,10])))
+  } finally {
+    if(previous===undefined)delete process.env.PYTHONIOENCODING
+    else process.env.PYTHONIOENCODING=previous
+  }
+})
+
 test('documents retain chain scope and supported options, and XMind XML escapes forbidden noncharacters',t=>{
   const root=directory(t)
   const store=new GeneratedProjectStore()

@@ -64,7 +64,7 @@ export function buildProjectArtifacts(project, design, secret = '') {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cypress-project-artifacts-'))
   try {
     try { execFileSync(process.env.CYPRESS_TAURI_PYTHON || (process.platform==='win32'?'python':'python3'), [renderer, temporary, xmindBuilder], { input: JSON.stringify({ diagram, tree }), timeout: 20000, maxBuffer: 256 * 1024, windowsHide:true }) }
-    catch (error) { throw new Error(`生成 PNG/XMind 失败，请确认 Python 3、Pillow 和中文字体可用：${error.message}`) }
+    catch (error) { throw new Error(`生成 PNG/XMind 失败（请检查 Python 运行时、Pillow、中文字体或 UTF-8 输入）：${error.message}`) }
     const png = fs.readFileSync(path.join(temporary, '项目流程.png'))
     const xmind = fs.readFileSync(path.join(temporary, '业务流程与测试点.xmind'))
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || xmind.subarray(0, 2).toString() !== 'PK') throw new Error('流程图或 XMind 产物格式无效')

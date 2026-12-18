@@ -60,7 +60,7 @@ def render(data, output):
 
 
 if __name__ == '__main__':
-    data = json.load(sys.stdin)
+    data = json.loads(sys.stdin.buffer.read().decode('utf-8'))
     output = Path(sys.argv[1])
     output.mkdir(parents=True, exist_ok=True)
     render(data, output)
