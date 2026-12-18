@@ -27,7 +27,7 @@ jobs:
       - name: Prepare Windows-only runtime resources
         run: npm run prepare:windows
       - name: Validate packaging boundaries
-        run: node --test ai/windows-packaging.test.mjs
+        run: node --test ai/windows-packaging.test.mjs ai/runtime-startup.test.mjs
       - name: Native unit tests
         run: cargo test -p cypress-tauri --lib -- --test-threads=1
       - name: Build NSIS EXE installer

@@ -7,7 +7,7 @@ test('certificate opt-in follows a generated project into its first run and can 
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       const root = document.querySelector('.project-generator');
@@ -28,7 +28,7 @@ test('certificate opt-in follows a generated project into its first run and can 
     assert.equal(await js('[...document.querySelectorAll(".certificate-policy input")].every(input => input.disabled)'), true, 'cannot change the shared policy during a run')
     await js(`__finishRun({passed:1,failed:0,cancelled:false,tests:[]})`)
     await waitFor('!document.querySelector(".bar .certificate-policy input").disabled')
-    await js(`document.querySelector('.bar .certificate-policy input').click(); __click('生成 / 更新')`)
+    await js(`document.querySelector('.bar .certificate-policy input').click(); __click('生成',document.querySelector('.workspace-nav'))`)
     assert.equal(await js('document.querySelector(".project-generator .certificate-policy input").checked'), false, 'turning off applies to probing too')
     assert.equal(await js('document.querySelector(".project-generator .source-review").hidden'), true, 'revoking opt-in invalidates the captured evidence')
     await js(`__click('探测链接页面', document.querySelector('.project-generator'))`)

@@ -9,7 +9,7 @@ test('certificate switches default to verification and share the session opt-in 
   try {
     await waitFor('document.querySelector(".bar select").options.length === 1')
     assert.equal(await js('[...document.querySelectorAll(".certificate-policy input")].every(input => !input.checked)'), true)
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       const root = document.querySelector('.project-generator');

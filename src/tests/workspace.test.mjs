@@ -20,7 +20,7 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
     assert.equal(await js('"apiKey" in __calls.find(call => call.command === "ai_settings_save").args.settings'), false)
     assert.deepEqual(await js('__calls.find(call => call.command === "ai_settings_save").args.settings.skillPaths'), ['/skills'])
 
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     assert.equal(await js('document.querySelector(".generation-skill").value'), '/skills/SKILL.md', 'code-test-design is selected by default')
     await js(`{
@@ -114,7 +114,7 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
     await waitFor('document.querySelector(".status").textContent === "已通过"')
 
     // Invalid parser output remains reviewable but can never be applied from the UI.
-    await js(`__click('生成 / 更新'); document.querySelector('.generation-panel').open = true;
+    await js(`__click('生成',document.querySelector('.workspace-nav')); document.querySelector('.generation-panel').open = true;
       __proposal.validation = {ok: false, error: '不支持的命令'}; __submit(document.querySelector('.project-generator'))`)
     await waitFor('document.querySelector(".project-generator .proposal .bad")?.textContent.includes("不支持的命令")')
     assert.equal(await js(`[...document.querySelectorAll('.project-generator .proposal button')].find(node => node.textContent === '应用用例修改').disabled`), true)
@@ -234,7 +234,7 @@ test('AI cancellation discards the returned proposal', { timeout: 20000 }, async
     await waitFor('document.querySelector(".bar select").options.length === 1')
     await js(`document.querySelector('input[aria-label="项目目录"]').value = '/project'; __click('打开')`)
     await waitFor('document.querySelectorAll(".spec input").length === 1')
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       const root = document.querySelector('.project-generator');

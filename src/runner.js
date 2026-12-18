@@ -14,7 +14,7 @@ let pinGroup = null
 const groups = new Map()
 const pauseBtn = el('button', null, '暂停')
 pauseBtn.disabled = true
-bar.insertBefore(pauseBtn, stopBtn)
+stopBtn.parentElement.insertBefore(pauseBtn, stopBtn)
 pauseBtn.addEventListener('click', () => {
   (state.paused ? resume() : pause()).catch((error) => setError(String(error)))
 })

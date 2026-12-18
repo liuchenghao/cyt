@@ -9,7 +9,7 @@ test('deselecting automation evidence clears its obsolete validation error and p
   try {
     await js(`document.querySelector('input[aria-label="项目目录"]').value = '/project'; __click('打开')`)
     await waitFor('document.querySelectorAll(".spec input").length === 1')
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       const root = document.querySelector('.project-generator');
@@ -43,7 +43,7 @@ test('Skill description follows the selected Skill instead of staying on the def
   const browser = await openBrowser(multipleSkills)
   const { evaluate: js, waitFor } = browser
   try {
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 3')
     assert.equal(await js('document.querySelector(".generation-skill-description").textContent'), '生成测试')
     await js(`{

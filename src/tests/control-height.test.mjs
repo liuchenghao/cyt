@@ -21,7 +21,7 @@ test('all views use 21px buttons/inputs/selects while multiline editors remain u
     await waitFor('document.querySelectorAll(".spec input").length===1')
     await js(`__runEvent('passed'); __commandEvent('passed'); document.querySelector('.case .fold').click()`)
     await checkHeights(browser,'runner and log')
-    await js(`__click('生成 / 更新'); document.querySelector('.generation-source input[value=link]').click();
+    await js(`__click('生成',document.querySelector('.workspace-nav')); document.querySelector('.generation-source input[value=link]').click();
       document.querySelector('.generation-source input[value=requirements]').click(); document.querySelector('input[type=url]').value='https://example.test/'`)
     await waitFor('document.querySelector(".generation-skill").options.length===2')
     await checkHeights(browser,'generation and file upload')

@@ -6,7 +6,7 @@ import { parsePageSnapshot } from '../page-snapshot.js'
 
 async function prepare(browser) {
   const {evaluate:js,waitFor} = browser
-  await js(`document.querySelector('.shell').style.width = '1440px'; __click('生成 / 更新')`)
+  await js(`document.querySelector('.shell').style.width = '1440px'; __click('生成',document.querySelector('.workspace-nav'))`)
   await waitFor('document.querySelector(".generation-skill").options.length === 2')
   await js(`document.querySelector('.generation-source input[value=link]').click(); document.querySelector('.project-generator input[type=url]').value = 'https://example.test/'`)
 }

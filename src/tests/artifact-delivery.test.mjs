@@ -34,7 +34,7 @@ async function prepare(browser){
 test('generated case docs, PNG/Markdown flow and XMind are visibly included with the batch', {timeout:30000},async()=>{
   const browser=await openBrowser(deliveryFixture,{width:1440,height:1000});const {evaluate:js,waitFor}=browser
   try{
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length===2')
     await js(`document.querySelector('.generation-source input[value=link]').click();document.querySelector('input[type=url]').value='https://example.test/';__submit(document.querySelector('.project-generator'))`)
     await waitFor('!document.querySelector(".project-proposal").hidden')

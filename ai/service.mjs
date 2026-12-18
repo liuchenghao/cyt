@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline'
 import { existsSync, realpathSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { AiController } from './controller.mjs'
 
 export async function runProtocol({ input = process.stdin, output = process.stdout, createSession, home } = {}) {
@@ -42,9 +42,9 @@ export async function runProtocol({ input = process.stdin, output = process.stdo
   }
 }
 
-// Node resolves module URLs but preserves argv paths (for example macOS /var -> /private/var).
-const entry = process.argv[1] && existsSync(process.argv[1]) ? realpathSync(process.argv[1]) : null
-if (entry && import.meta.url === pathToFileURL(entry).href) {
+// Compare canonical files, not a resolved module URL against the caller's installation alias.
+const entry = process.argv[1] && existsSync(process.argv[1]) ? realpathSync.native(process.argv[1]) : null
+if (entry && entry === realpathSync.native(fileURLToPath(import.meta.url))) {
   // SDK diagnostics go to stderr; stdout is exclusively JSON Lines.
   for (const method of ['log', 'info', 'debug']) console[method] = (...args) => console.error(...args)
   runProtocol().catch(error => { console.error(error.message); process.exitCode = 1 })

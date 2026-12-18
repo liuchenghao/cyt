@@ -3,7 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { projectRoot, runtimeDirectory, prepareRuntimeSources } from './runtime-resources.mjs'
+import { projectRoot, runtimeDirectory, prepareRuntimeSources, verifyRuntimeService } from './runtime-resources.mjs'
 
 export function windowsPythonFiles(names) {
   return names.filter(name=>['Lib','DLLs','LICENSE.txt'].includes(name)||/^python(?:w|\d+)?\.(?:exe|dll)$|^vcruntime\d+(?:_\d+)?\.dll$/.test(name))
@@ -27,7 +27,7 @@ export function prepareWindows() {
   execFileSync('python',['-I','-m','pip','install','--no-compile','--target',path.join(python,'Lib/site-packages'),'Pillow==12.0.0'],{windowsHide:true,stdio:'inherit'})
   const cleanEnv={PATH:process.env.SystemRoot+'\\System32',SystemRoot:process.env.SystemRoot,USERPROFILE:process.env.USERPROFILE,TEMP:process.env.TEMP,PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1'}
   execFileSync(path.join(python,'python.exe'),['-I','-c','import PIL,struct; assert PIL.__version__=="12.0.0"; assert struct.calcsize("P")==8; print("Bundled Windows Python/Pillow verified")'],{env:cleanEnv,windowsHide:true,stdio:'inherit'})
-  execFileSync(node,['--input-type=module','-e','await import("./ai/controller.mjs"); console.log("Bundled Windows SDK/Rollup verified")'],{cwd:runtimeDirectory,env:cleanEnv,windowsHide:true,stdio:'inherit'})
+  verifyRuntimeService(node,runtimeDirectory,cleanEnv)
   const digest=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
   fs.writeFileSync(path.join(runtimeDirectory,'RUNTIME-MANIFEST.json'),JSON.stringify({application:metadata.version,platform:'win32',architecture:'x64',node:process.versions.node,python:pythonInfo.version,pillow:'12.0.0',nodeSha256:digest(node),pythonSha256:digest(path.join(python,'python.exe')),packages},null,2)+'\n')
   console.log(`Windows runtime prepared: ${runtimeDirectory}; no user settings, credentials or Python site-packages copied`)

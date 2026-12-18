@@ -58,7 +58,11 @@ roundsField.append(el('span', null, '测试轮次'), roundsInput)
 runBtn.disabled = true
 stopBtn.disabled = true
 const certificate = createCertificateSwitch(certificatePolicy)
-bar.append(browserSelect, modeSelect, certificate.root, verifyBtn, roundsField, runBtn, stopBtn, documentsBtn, resetBtn)
+const browserControls = el('div', 'runner-options')
+const runControls = el('div', 'runner-actions')
+browserControls.append(browserSelect, modeSelect, certificate.root, verifyBtn)
+runControls.append(roundsField, runBtn, stopBtn, documentsBtn, resetBtn)
+bar.append(browserControls, runControls)
 const header = el('div', 'runner-header')
 header.append(bar, certificate.warning)
 

@@ -117,6 +117,8 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
   .source-columns { grid-template-columns: 1fr; }
   .panel-head { flex-wrap: wrap; gap: 6px; }
   .hint { margin-left: 0; }
+  .bar, .runner-options, .runner-actions { justify-content: flex-start; }
+  .runner-options, .runner-actions { width: 100%; }
 }
 @media (max-width: 640px) {
   .shell { grid-template-rows: auto minmax(0, 1fr); }

@@ -1,11 +1,31 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 export const projectRoot=fileURLToPath(new URL('../',import.meta.url))
 export const runtimeDirectory=path.join(projectRoot,'target/app-runtime')
 export function runtimePackages(lock) {
   return Object.entries(lock.packages).filter(([name,entry])=>name.startsWith('node_modules/')&&!entry.dev).map(([name])=>name)
+}
+
+export function verifyRuntimeService(node, directory, env = {}) {
+  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-runtime-check-'))
+  try {
+    const requests=[{id:'runtime-settings',command:'ai_settings_get',args:{}},{id:'runtime-logs',command:'ai_operation_list',args:{page:1,pageSize:20}}]
+    const result=spawnSync(node,[path.join(directory,'ai/service.mjs')],{cwd:directory,
+      env:{...env,HOME:temporary,USERPROFILE:temporary,CYPRESS_TAURI_AI_HOME:path.join(temporary,'private'),CYPRESS_TAURI_PACKAGED:'1'},
+      input:requests.map(request=>JSON.stringify(request)).join('\n')+'\n',encoding:'utf8',timeout:15000,maxBuffer:1024*1024,windowsHide:true})
+    if(result.error||result.status!==0)throw new Error(`内置 Pi 服务启动失败（${result.error?.code || result.status}）；请检查平台匹配的 Node 和运行依赖`)
+    let replies
+    try {replies=result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line))}
+    catch {throw new Error('内置 Pi 服务输出不是有效 JSON Lines')}
+    const settings=replies.find(reply=>reply.id==='runtime-settings'&&reply.ok)
+    const logs=replies.find(reply=>reply.id==='runtime-logs'&&reply.ok)
+    if(!settings||settings.data?.hasApiKey!==false||Object.hasOwn(settings.data,'apiKey')||!logs||!Array.isArray(logs.data?.operations)||!Number.isInteger(logs.data.total))throw new Error('内置 Pi 服务未响应设置/日志协议；不能仅凭模块导入成功交付安装包')
+    console.log('Bundled Pi service/settings/logs verified (isolated home, no API key)')
+  } finally {fs.rmSync(temporary,{recursive:true,force:true})}
 }
 
 export function prepareRuntimeSources() {

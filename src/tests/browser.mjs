@@ -79,10 +79,13 @@ export async function openBrowser(fixture, viewport) {
     }
     await send('Page.enable')
     await send('Runtime.enable')
+    const setViewport = ({width, height, deviceScaleFactor = 1}) => send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor, mobile: false})
+    if (viewport) await setViewport(viewport)
     await send('Page.addScriptToEvaluateOnNewDocument', { source: fixture })
     const url = `http://127.0.0.1:${vite.httpServer.address().port}`
     await send('Page.navigate', { url })
     await waitFor('Boolean(document.querySelector(".workspace-nav"))')
-    return { evaluate, waitFor, exceptions, close: async () => { ws.close(); await close() } }
+    return { evaluate, waitFor, setViewport, captureScreenshot: async () => (await send('Page.captureScreenshot', {format:'png'})).data,
+      exceptions, close: async () => { ws.close(); await close() } }
   } catch (error) { await close(); throw error }
 }

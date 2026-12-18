@@ -7,7 +7,7 @@ test('failed probes never leave an ongoing status or stale snapshot in either en
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       const root = document.querySelector('.project-generator');

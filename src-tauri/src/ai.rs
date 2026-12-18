@@ -37,7 +37,7 @@ impl AiService {
     fn send(&self, state: &AppState, message: Value, id: &str, sender: Sender<Reply>) -> Result<Pending, String> {
         let mut slot = self.process.lock().map_err(|e| e.to_string())?;
         if let Some(process) = slot.as_mut() {
-            if process.child.try_wait().map_err(|e| e.to_string())?.is_some() { slot.take(); }
+            if process.closed.load(Ordering::SeqCst) || process.child.try_wait().map_err(|e| e.to_string())?.is_some() { slot.take(); }
         }
         if slot.is_none() {
             let app = state.app.lock().ok().and_then(|slot| slot.clone());
@@ -85,6 +85,7 @@ impl AiService {
             pending.insert(id.to_owned(), sender);
         }
         if let Err(error) = writeln!(process.stdin, "{message}").and_then(|_| process.stdin.flush()) {
+            process.closed.store(true, Ordering::SeqCst);
             process.pending.lock().map_err(|e| e.to_string())?.remove(id);
             return Err(error.to_string());
         }
@@ -203,6 +204,15 @@ mod tests {
         }
         let restarted = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
         assert_eq!(response, restarted);
+        let previous_pid = {
+            let slot = state.ai.process.lock().unwrap();
+            let process = slot.as_ref().unwrap();
+            process.closed.store(true, Ordering::SeqCst);
+            process.child.id()
+        };
+        let reopened = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
+        assert_eq!(response, reopened);
+        assert_ne!(state.ai.process.lock().unwrap().as_ref().unwrap().child.id(), previous_pid);
         assert!(ai_dispatch(&state, "ai_apply", json!({"proposalId":"unvalidated"})).is_err());
         for command in ["ai_run_report","ai_project_get","ai_project_build","ai_saved_project_get","ai_saved_project_build"] {
             assert!(ai_dispatch(&state,command,json!({})).unwrap_err().contains("内部"));

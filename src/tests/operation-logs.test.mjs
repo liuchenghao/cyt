@@ -94,7 +94,7 @@ async function openLogs(browser) {
 test('feedback and logs have independent tabs; switching preserves feedback inputs and never reads logs on the feedback page',{timeout:20000},async()=>{
   const browser=await openBrowser(fixture);const {evaluate:js,waitFor}=browser
   try {
-    assert.deepEqual(await js('[...document.querySelectorAll(".workspace-nav button")].map(node=>node.textContent)'),['运行','生成 / 更新','反馈','日志','设置'])
+    assert.deepEqual(await js('[...document.querySelectorAll(".workspace-nav button")].map(node=>node.textContent)'),['运行','生成','反馈','日志','设置'])
     await js(`__click('反馈')`)
     await waitFor('__calls.some(c=>c.command==="ai_feedback_list")')
     assert.equal(await js('__calls.some(c=>c.command==="ai_operation_list")'),false)

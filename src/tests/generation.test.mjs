@@ -7,7 +7,7 @@ test('link generation probes without a runner session and saves each batch as a 
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     assert.equal(await js('document.querySelector(".generation-skill").value'), '/skills/SKILL.md')
     await js(`{
@@ -37,7 +37,7 @@ test('code mode includes source, reports probe failures, blocks invalid saves an
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       const root = document.querySelector('.project-generator');

@@ -7,7 +7,7 @@ test('a parser-invalid batch can be repaired and then saved', { timeout: 20000 }
   const browser = await openBrowser(fixture)
   const { evaluate: js, waitFor } = browser
   try {
-    await js(`__click('生成 / 更新', document.querySelector('.workspace-nav'))`)
+    await js(`__click('生成', document.querySelector('.workspace-nav'))`)
     await waitFor('document.querySelector(".generation-skill").options.length === 2')
     await js(`{
       __invalidProject = true;

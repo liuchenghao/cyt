@@ -19,7 +19,7 @@ async function prepare(browser, skillCount = 2) {
   const { evaluate: js, waitFor } = browser
   await js(`document.querySelector('[aria-label=项目目录]').value='/project'; __click('打开')`)
   await waitFor('document.querySelectorAll(".spec input").length===1')
-  await js(`__runEvent('failed'); __commandEvent('failed'); __click('生成 / 更新')`)
+  await js(`__runEvent('failed'); __commandEvent('failed'); __click('生成',document.querySelector('.workspace-nav'))`)
   await waitFor(`document.querySelector('.generation-skill').options.length===${skillCount}`)
 }
 
@@ -185,14 +185,14 @@ test('generation reset cannot change inputs during a test run or href navigation
     await prepare(browser)
     await js(`document.querySelector('.generation-source input[value=link]').click();document.querySelector('.project-generator input[type=url]').value='https://keep.test/';__click('运行',document.querySelector('.workspace-nav'));__click('运行',document.querySelector('.bar'))`)
     await waitFor('Boolean(window.__finishRun)')
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await blockedReset(browser)
     assert.equal(await js('document.querySelector(".project-generator input[type=url]").value'), 'https://keep.test/')
     await js('__finishRun({passed:1,failed:0,cancelled:false,tests:[]})')
     await waitFor(`!${reset}.disabled`)
     await js(`__click('运行',document.querySelector('.workspace-nav'));__runEvent('passed');__commandEvent('passed','href-step','should "have.attr", "href", "/next"');__holdNavigation=true;document.querySelector('.case[data-spec="cypress/e2e/home.cy.js"] .case-target').click()`)
     await waitFor('Boolean(window.__finishNavigation)')
-    await js(`__click('生成 / 更新')`)
+    await js(`__click('生成',document.querySelector('.workspace-nav'))`)
     await blockedReset(browser)
     assert.equal(await js('document.querySelector(".project-generator input[type=url]").value'), 'https://keep.test/')
     await js('__finishNavigation()')

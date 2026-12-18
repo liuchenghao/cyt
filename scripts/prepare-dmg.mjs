@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 
-import { projectRoot as root, runtimeDirectory, prepareRuntimeSources } from './runtime-resources.mjs'
+import { projectRoot as root, runtimeDirectory, prepareRuntimeSources, verifyRuntimeService } from './runtime-resources.mjs'
 export { runtimeDirectory, runtimePackages } from './runtime-resources.mjs'
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
@@ -29,7 +29,7 @@ export function prepareDmg() {
   execFileSync('uv',['pip','install','--python',python,'--target',path.join(runtimeDirectory,'python/lib/python3.11/site-packages'),'Pillow==12.0.0','--no-config'],{stdio:'inherit'})
   const cleanEnv={PATH:'/usr/bin:/bin',HOME:process.env.HOME,PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1'}
   execFileSync(python,['-c','import sys, platform, PIL; assert sys.version_info[:3]==(3,11,13); assert platform.machine()=="arm64"; assert PIL.__version__=="12.0.0"; print("Bundled Python/Pillow verified")'],{env:cleanEnv,stdio:'inherit'})
-  execFileSync(path.join(runtimeDirectory,'bin/node'),['--input-type=module','-e','await import("./ai/controller.mjs"); console.log("Bundled SDK and Rollup imports verified")'],{cwd:runtimeDirectory,env:cleanEnv,stdio:'inherit'})
+  verifyRuntimeService(path.join(runtimeDirectory,'bin/node'),runtimeDirectory,cleanEnv)
   const manifest={application:metadata.version,architecture:'arm64',node:process.versions.node,python:'3.11.13',pillow:'12.0.0',nodeSha256:hash(path.join(runtimeDirectory,'bin/node')),pythonSha256:hash(fs.realpathSync(python)),packages}
   fs.writeFileSync(path.join(runtimeDirectory,'RUNTIME-MANIFEST.json'),JSON.stringify(manifest,null,2)+'\n')
   execFileSync(process.execPath,[path.join(root,'node_modules/@tauri-apps/cli/tauri.js'),'icon',path.join(root,'src-tauri/icons/icon.png'),'--output',path.join(root,'target/dmg-icons')],{cwd:root,stdio:'inherit'})
