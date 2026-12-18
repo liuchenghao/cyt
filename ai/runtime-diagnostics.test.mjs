@@ -26,6 +26,19 @@ test('held-open probe gets settings/logs, remains alive before EOF and never ret
   assert.equal(Object.hasOwn(result,'stderr'),false)
 })
 
+test('runtime-relative launch uses the desktop entry form from an installation alias',async t=>{
+  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'pi-relative-entry-'))
+  t.after(()=>fs.rmSync(temporary,{recursive:true,force:true}))
+  const alias=path.join(temporary,'安装目录 with spaces')
+  fs.symlinkSync(root,alias,process.platform==='win32'?'junction':'dir')
+  const result=await probeRuntime({node:process.execPath,directory:alias,runtimeRelative:true})
+  assert.equal(result.entryForm,'relative','the actual spawn arguments must avoid an absolute namespaced entry')
+  assert.equal(result.ok,true,JSON.stringify(result))
+  assert.equal(result.aliveWithOpenInput,true)
+  assert.equal(result.cwdForm,process.platform==='win32'?'namespaced':'normal')
+  assert.ok(Number.isInteger(result.firstReplyMs)&&result.firstReplyMs>=0&&result.firstReplyMs<=result.elapsedMs)
+})
+
 test('startup failure reports exit code and allowlisted stderr category, not the payload',async t=>{
   const directory=temporaryService(t,"process.stderr.write('ERR_MODULE_NOT_FOUND: __TEST_SOURCE_MARKER__',()=>process.exit(23))\n")
   const result=await probeRuntime({node:process.execPath,directory})
@@ -49,13 +62,37 @@ test('preparation rejects EOF-only services even if exit 0 and both one-shot rep
   assert.throws(()=>verifyRuntimeService(process.execPath,directory),/未响应设置\/日志协议/)
 })
 
+test('diagnostic success follows the real desktop launch but retains failing absolute-path controls',
+  {skip:process.platform==='win32'},t=>{
+    const directory=temporaryService(t,'// Runtime identity fixture; only the executable wrapper handles requests.\n')
+    fs.mkdirSync(path.join(directory,'bin'))
+    fs.writeFileSync(path.join(directory,'bin/node'),`#!${process.execPath}
+if(process.argv[2]==='--version')console.log('v22.20.0');
+else if(process.argv[2]!=='ai/service.mjs')process.exitCode=1;
+else require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const request=JSON.parse(line);const data=request.command==='ai_operation_list'?{operations:[],total:0}:{hasApiKey:false};
+  process.stdout.write(JSON.stringify({id:request.id,ok:true,data})+'\\n');
+});
+`,{mode:0o700})
+    const result=spawnSync(process.execPath,['scripts/diagnose-ai.mjs','--runtime',directory],{cwd:root,encoding:'utf8',timeout:15000})
+    assert.equal(result.status,0,result.stderr)
+    const report=JSON.parse(result.stdout)
+    assert.equal(report.tests[0].pathMode,'runtime-relative')
+    assert.equal(report.tests[0].ok,true)
+    assert.equal(report.tests.find(item=>item.pathMode==='normal').ok,false,'the incompatible control must remain visible')
+    assert.equal(report.ok,true,'a failure of the old entry form is not a failure of the repaired desktop launch')
+  })
+
 test('standalone diagnosis produces a shareable JSON report without settings or credentials',()=>{
-  const result=spawnSync(process.execPath,['scripts/diagnose-ai.mjs','--source'],{cwd:root,encoding:'utf8',timeout:15000})
+  const result=spawnSync(process.execPath,['scripts/diagnose-ai.mjs','--source'],{cwd:root,encoding:'utf8',timeout:100000})
   assert.equal(result.status,0,result.stderr)
   const report=JSON.parse(result.stdout)
   assert.equal(report.ok,true)
   assert.equal(report.matchesSource,true)
   assert.equal(report.mode,'source')
+  assert.equal(report.tests[0].pathMode,'runtime-relative','test the repaired host mode before warming the file cache')
+  assert.equal(report.tests[0].entryForm,'relative')
+  assert.equal(report.tests[0].ok,true)
   assert.match(report.nodeVersion,/^v\d+\.\d+\.\d+$/)
   assert.equal(Object.hasOwn(report,'settings'),false)
 })

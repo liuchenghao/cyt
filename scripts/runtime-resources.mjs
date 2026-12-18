@@ -11,10 +11,10 @@ export function runtimePackages(lock) {
 
 export function verifyRuntimeService(node, directory, env = {}) {
   const moduleUrl=pathToFileURL(path.join(projectRoot,'ai/runtime-diagnostics.mjs')).href
-  const program=`const {probeRuntime}=await import(${JSON.stringify(moduleUrl)}); console.log(JSON.stringify(await probeRuntime({node:process.argv[1],directory:process.argv[2]})))`
+  const program=`const {probeRuntime}=await import(${JSON.stringify(moduleUrl)}); console.log(JSON.stringify(await probeRuntime({node:process.argv[1],directory:process.argv[2],runtimeRelative:true})))`
   const result=spawnSync(process.execPath,['--input-type=module','-e',program,node,directory],{cwd:projectRoot,
     env:{...env,SystemRoot:env.SystemRoot || process.env.SystemRoot,TEMP:process.env.TEMP,TMP:process.env.TMP},
-    encoding:'utf8',timeout:20000,maxBuffer:1024*1024,windowsHide:true})
+    encoding:'utf8',timeout:40000,maxBuffer:1024*1024,windowsHide:true})
   if(result.error||result.status!==0)throw new Error(`内置 Pi 服务诊断启动失败（${result.error?.code || result.status}）`)
   let reply
   try {reply=JSON.parse(result.stdout)} catch {throw new Error('内置 Pi 服务诊断输出不是有效 JSON')}

@@ -40,13 +40,17 @@ npm run diagnose:ai -- --runtime "你的安装目录/runtime"
 npm run diagnose:ai -- --source
 ```
 
-默认检查 `target/app-runtime`。输出为可分享的 JSON：实际 Node 版本是否满足 SDK 的 `>=22.19.0`、service SHA256 是否与工作区一致、普通/Windows 扩展路径启动结果、退出码、受限错误类别、白名单内的缺失模块名，以及在输入保持打开时是否取得设置/日志回复。探针使用临时用户目录，不请求模型，不导出原始 stdout/stderr、用户配置、反馈文本、API Key 或环境变量值；只报告 Node override/注入变量是否存在。
+默认检查 `target/app-runtime`。诊断首先执行 `runtime-relative`：保留 Windows 扩展路径工作目录，只把 `ai/service.mjs` 相对入口交给 Node；之后保留 `normal` 普通绝对入口与 `namespaced` 原始扩展绝对入口作为对照。总 `ok` 只表示实际宿主启动形式通过：它必须取得设置和日志、在 stdin 仍打开时保持存活，主动关闭输入后正常退出。旧 `namespaced` 项失败仍会显示，不要求修改 Node 去支持这一已知不兼容的命令行入口。
+
+每项输出实际入口/工作目录形式、退出码、受限错误类别、首次协议回复及总耗时；首次启动最多等待 30 秒，不自动重试。另包含实际 Node 版本、service SHA256 与工作区一致性、白名单内的缺失模块名。探针使用临时用户目录，不请求模型，不导出原始 stdout/stderr、用户配置、反馈文本、API Key 或环境变量值；只报告 Node override/注入变量是否存在。
 
 诊断成功仅证明指定资源可启动，不证明当前运行的 EXE 使用了它，也不证明真实用户配置和完整业务运行可用。如果仍失败，请保留 JSON 的 `tests`、`nodeVersion`、`matchesSource`，不要删除用户数据或 lockfile、不要通过重复提交反馈试错。
 
 宿主现在为 Pi 的三个 stdio 通道提供自己的管道，并持续读取 stderr，但最多在内存中保留 8 KiB 分类窗口，不写出原始错误内容；失败时区分启动/运行阶段、真实退出状态与仅输出通道关闭。启动初始化写入失败会清理本次创建的子进程；不会自动重放可能已有副作用的请求。Windows smoke 不再给 GUI 主程序提供控制台管道，避免验证只在有可继承 stderr 时才成功。
 
-Windows 原机仍退出的根因尚未确认：项目路径中的 `\\?\` 本身不是故障证据；无控制台 stderr、缺失依赖、实际 Node 版本及旧资源需要以上结果区分。
+用户的两次 Windows 源码诊断已确认：同一 Node 22.20.0/同一源码，普通绝对入口可以读到设置和日志，原始 `\\?\` 扩展绝对入口连续失败。宿主因此改用相对入口，但保留工作目录和文件系统路径的原始形式，不全局剥离前缀、不修改 NODE_PATH 或源码审批规则。尚未确认故障位于 Node CLI 加载还是原入口判断内部；第一次普通入口超时也未被解释，需要新的计时结果。代码参数回归、持久协议和安装目录别名已在本机验证，Windows 仍需确认 `runtime-relative` 的 `ok`、`gotSettings`、`gotLogs` 和 `aliveWithOpenInput` 均为 true。
+
+先运行新的源码诊断；通过后执行 `npm run build:windows` 和 `npm run test:windows`，关闭旧应用后重装完整包。JS 诊断成功不代表已安装的旧 EXE 自动改为相对入口。
 
 ## 手动 CI
 

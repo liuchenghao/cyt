@@ -27,16 +27,19 @@ export function diagnosticEnvironment(home) {
 }
 
 // Keep stdin open until settings and logs have replied; spawnSync/EOF does not test the desktop lifecycle.
-export async function probeRuntime({node,directory,namespaced=false,timeoutMs=10000}) {
+export async function probeRuntime({node,directory,namespaced=false,runtimeRelative=false,timeoutMs=30000}) {
   const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-pi-diagnostic-'))
   const script=path.join(directory,'ai/service.mjs')
+  const launchDirectory=runtimeRelative&&process.platform==='win32'?path.toNamespacedPath(directory):directory
+  const entry=runtimeRelative?'ai/service.mjs':namespaced?path.toNamespacedPath(script):script
+  const started=performance.now()
   let child
   try {
     return await new Promise(resolve=>{
-      let buffer='',tail='',bytes=0,settings=false,logs=false,aliveWithOpenInput=false,code=null,missingModule=null,idleTimer
+      let buffer='',tail='',bytes=0,settings=false,logs=false,aliveWithOpenInput=false,code=null,missingModule=null,firstReplyMs=null,idleTimer
       const timeout=setTimeout(()=>{code='DIAGNOSTIC_TIMEOUT';child?.kill('SIGKILL')},timeoutMs)
-      child=spawn(node,[namespaced?path.toNamespacedPath(script):script],{
-        cwd:directory,env:diagnosticEnvironment(temporary),windowsHide:true,stdio:['pipe','pipe','pipe']})
+      child=spawn(node,[entry],{
+        cwd:launchDirectory,env:diagnosticEnvironment(temporary),windowsHide:true,stdio:['pipe','pipe','pipe']})
       child.on('error',error=>{code=error.code==='ENOENT'?'NODE_NOT_FOUND':'SPAWN_FAILED'})
       child.stdin.on('error',()=>{code ||= 'INPUT_PIPE_CLOSED'})
       child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8')
@@ -50,6 +53,7 @@ export async function probeRuntime({node,directory,namespaced=false,timeoutMs=10
           const line=buffer.slice(0,end);buffer=buffer.slice(end+1)
           let reply
           try {reply=JSON.parse(line)} catch {code ||= 'INVALID_PROTOCOL';continue}
+          if(firstReplyMs===null&&['diagnostic-bootstrap','diagnostic-settings','diagnostic-logs'].includes(reply.id)&&typeof reply.ok==='boolean')firstReplyMs=Math.round(performance.now()-started)
           if(reply.id==='diagnostic-settings')settings=reply.ok===true&&reply.data?.hasApiKey===false&&!Object.hasOwn(reply.data,'apiKey')
           if(reply.id==='diagnostic-logs')logs=reply.ok===true&&Array.isArray(reply.data?.operations)&&Number.isInteger(reply.data.total)
           if(['diagnostic-settings','diagnostic-logs'].includes(reply.id)&&reply.ok!==true)code=classifyRuntimeError(reply.error) || 'PROTOCOL_REQUEST_FAILED'
@@ -65,7 +69,10 @@ export async function probeRuntime({node,directory,namespaced=false,timeoutMs=10
         // Report classifications only, never stdout, stderr, settings, feedback or credentials.
         resolve({ok,stage:settings||logs?'protocol':'startup',exitCode,signal:signal || null,
           errorCode:ok?null:code || (!settings||!logs?'EXIT_WITHOUT_REPLY':!aliveWithOpenInput?'EARLY_EXIT_WITH_OPEN_INPUT':'ABNORMAL_EXIT'),
-          missingModule,gotSettings:settings,gotLogs:logs,aliveWithOpenInput})
+          missingModule,gotSettings:settings,gotLogs:logs,aliveWithOpenInput,
+          elapsedMs:Math.round(performance.now()-started),firstReplyMs,
+          cwdForm:launchDirectory.startsWith('\\\\?\\')?'namespaced':'normal',
+          entryForm:child.spawnargs[1].startsWith('\\\\?\\')?'namespaced':path.isAbsolute(child.spawnargs[1])?'absolute':'relative'})
       })
       child.stdin.write([
         {id:'diagnostic-bootstrap',command:'ai_workflow_host_state',args:{busy:false}},

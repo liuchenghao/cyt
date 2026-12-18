@@ -17,7 +17,10 @@ pub(super) fn root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
 }
 
 pub(super) fn ai_command(app: Option<&AppHandle>) -> Result<Command, String> {
-    let root = root(app)?;
+    Ok(ai_command_in(root(app)?))
+}
+
+fn ai_command_in(root: PathBuf) -> Command {
     let node = std::env::var_os("CYPRESS_TAURI_NODE").map(PathBuf::from)
         .unwrap_or_else(|| if cfg!(debug_assertions) { PathBuf::from("node") } else { root.join(if cfg!(windows) {"bin/node.exe"} else {"bin/node"}) });
     let mut command = Command::new(node);
@@ -25,14 +28,15 @@ pub(super) fn ai_command(app: Option<&AppHandle>) -> Result<Command, String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    command.arg(root.join("ai/service.mjs")).current_dir(&root);
+    // Windows namespace paths are valid for filesystem access but unreliable as Node CLI main entries.
+    command.arg("ai/service.mjs").current_dir(&root);
     if !cfg!(debug_assertions) {
         command.env("CYPRESS_TAURI_PACKAGED", "1")
             .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1")
             .env_remove("PYTHONHOME").env_remove("PYTHONPATH");
         if std::env::var_os("CYPRESS_TAURI_PYTHON").is_none() { command.env("CYPRESS_TAURI_PYTHON", root.join(if cfg!(windows) {"python/python.exe"} else {"python/bin/python3"})); }
     }
-    Ok(command)
+    command
 }
 
 fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
@@ -70,6 +74,21 @@ pub(super) fn example(app: Option<&AppHandle>) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn node_entry_is_relative_even_when_the_runtime_directory_is_namespaced() {
+        let roots = [r"C:\Program Files\Cypress Tauri\runtime".to_owned(),
+            r"\\?\C:\Program Files\Cypress Tauri\runtime".to_owned(),
+            r"\\?\UNC\server\share\Cypress Tauri\runtime".to_owned(),
+            format!(r"\\?\C:\{}\runtime", "中文目录\\".repeat(50))];
+        for root in roots {
+            let root = PathBuf::from(root);
+            let command = ai_command_in(root.clone());
+            assert_eq!(command.get_args().next().unwrap(), std::ffi::OsStr::new("ai/service.mjs"),
+                "the Node CLI must not receive an absolute namespaced main entry");
+            assert_eq!(command.get_current_dir(), Some(root.as_path()), "filesystem path identity must be preserved");
+        }
+    }
+
     #[test]
     fn packaged_runtime_is_relative_to_the_app_not_the_build_checkout() {
         if cfg!(target_os = "macos") {

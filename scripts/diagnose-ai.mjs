@@ -16,7 +16,7 @@ const service=path.join(directory,'ai/service.mjs')
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const report={mode:source?'source':'bundled',platform:process.platform,architecture:process.arch,
   shellOverrides:{node:Boolean(process.env.CYPRESS_TAURI_NODE),nodeOptions:Boolean(process.env.NODE_OPTIONS),nodePath:Boolean(process.env.NODE_PATH)},
-  note:'使用指定的 Node 和隔离用户目录验证，不读取真实认证；成功不代表正在运行的 EXE 已使用这份资源',
+  note:'以 runtime-relative（扩展路径工作目录 + 相对入口）判定宿主启动；normal/namespaced 保留为对照，成功不代表当前 EXE 已使用这份资源',
   nodePresent:fs.existsSync(node),servicePresent:fs.existsSync(service),serviceSha256:null,matchesSource:null,nodeVersion:null,nodeSupported:null,tests:[]}
 if(report.servicePresent){report.serviceSha256=hash(service);report.matchesSource=report.serviceSha256===hash(path.join(projectRoot,'ai/service.mjs'))}
 if(report.nodePresent&&report.servicePresent) {
@@ -29,9 +29,11 @@ if(report.nodePresent&&report.servicePresent) {
       report.nodeSupported=major>22||major===22&&minor>=19
     }
   } finally {fs.rmSync(temporary,{recursive:true,force:true})}
+  // Test the repaired desktop launch first, before the control launches warm the file cache.
+  report.tests.push({pathMode:'runtime-relative',...await probeRuntime({node,directory,runtimeRelative:true})})
   report.tests.push({pathMode:'normal',...await probeRuntime({node,directory})})
   if(process.platform==='win32')report.tests.push({pathMode:'namespaced',...await probeRuntime({node,directory,namespaced:true})})
 }
-report.ok=report.nodeSupported===true&&report.nodePresent&&report.servicePresent&&report.tests.length>0&&report.tests.every(result=>result.ok)
+report.ok=report.nodeSupported===true&&report.nodePresent&&report.servicePresent&&report.tests.some(result=>result.pathMode==='runtime-relative'&&result.ok)
 console.log(JSON.stringify(report,null,2))
 process.exitCode=report.ok?0:1
