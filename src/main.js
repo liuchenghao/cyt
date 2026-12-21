@@ -104,7 +104,7 @@ feedbackView = createFeedbackView({runner,getSource:()=>{
   const selected=document.querySelector('.case-target[aria-pressed="true"]')?.closest('.case')
   return `页面:${currentView}; 项目:${projectRoot}; 规格:${selected?.dataset.spec || ''}; 用例:${selected?.dataset.test || ''}`
 }})
-const operationLogs=createOperationLogs()
+const operationLogs=createOperationLogs({onReview:repairId=>navigate('feedback',repairId)})
 workspace.append(generationRoot, settings.root, feedbackView.root, operationLogs.root)
 
 const nav = el('nav', 'workspace-nav')
@@ -118,7 +118,7 @@ for (const [id, label] of [['run', '运行'], ['generate', '生成'], ['feedback
 }
 side.insertBefore(nav, side.children[1])
 
-function navigate(id) {
+function navigate(id,repairId) {
   currentView = id
   if (id !== 'run') drawer.hidden = true
   for (const [key, root] of Object.entries(views)) root.hidden = id !== key
@@ -129,7 +129,10 @@ function navigate(id) {
   }
   if (id === 'settings') settings.load()
   if (id === 'generate') generator.loadSkills()
-  if (id === 'feedback') feedbackView.load()
+  if (id === 'feedback') {
+    if(repairId)feedbackView.openRepair(repairId)
+    else feedbackView.load()
+  }
   if (id === 'logs') operationLogs.load()
 }
 

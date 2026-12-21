@@ -2,7 +2,8 @@ use super::*;
 
 const COMMANDS: &[&str] = &[
     "ai_feedback_create", "ai_feedback_list", "ai_feedback_config", "ai_feedback_run",
-    "ai_feedback_cancel", "ai_feedback_apply", "ai_feedback_rollback", "ai_feedback_history",
+    "ai_feedback_cancel", "ai_feedback_apply", "ai_feedback_rollback", "ai_feedback_history", "ai_feedback_source_set",
+    "ai_feedback_style_get", "ai_feedback_style_apply", "ai_feedback_style_rollback",
     "ai_operation_record", "ai_operation_list",
 ];
 

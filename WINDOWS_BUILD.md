@@ -64,6 +64,6 @@ npm run diagnose:ai -- --source
 - 浏览器发现覆盖 Program Files、Program Files (x86)、LOCALAPPDATA；停止只针对运行器持有的浏览器 PID，使用 `taskkill /T`，不终止用户普通浏览器。
 - 安装资源定位为 EXE 同目录的 `runtime/`，采用 `USERPROFILE`、`node.exe`、`python.exe`，隐藏后台控制台。用户反馈和操作日志仍保存在用户目录，Windows 权限继承其 NTFS ACL；应避免把私有目录设到共享盘。
 - Windows 系统 WebView 默认严格校验证书；“忽略证书错误”暂不支持，开启时明确拒绝并建议 Chrome/Firefox，不静默放行。
-- 安装版反馈修复仍只能生成和审阅方案，不能直接修改应用源码；原有路径、原文、解析和人工应用门禁不放宽。
+- 安装版反馈方案可将与内置 CSS 基线匹配的样式写入用户本机覆盖并回滚；选定可信源码项目后可确认写入白名单 JS/Rust/runner 文件。JS/Rust 修改仍需原生重建并安装新版；原文、解析、哈希检查和人工确认门禁不放宽。
 - 在 macOS 的隔离 Linux 容器中，已使用真实 LLVM 资源编译器完成 `cargo check --locked -p ttt --target x86_64-pc-windows-msvc`。这是 Windows 目标类型/资源检查，不是 EXE 链接、安装或 Windows 运行验证。
 - 尚未在 Windows 原生环境执行 `build:windows` / `test:windows`，当前没有已验证的 Windows EXE。已有 macOS DMG 未被覆盖。

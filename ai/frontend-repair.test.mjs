@@ -20,7 +20,7 @@ test('frontend-repair proposes from CURRENT edits with tools off, isolated synta
   assert.equal(entry.validation.build, 'not-run')
   assert.equal(entry.validation.businessRegression, 'not-run')
   assert.equal(context.calls[0].includeProject, false)
-  assert.match(context.calls[0].systemPromptOverride, /frontend only/)
+  assert.match(context.calls[0].systemPromptOverride, /selected ttt source workspace/)
   assert.deepEqual(context.sessions[0].tools, [])
   assert.equal(context.sessions[0].agent.beforeToolCall().block, true)
   assert.equal(context.sessions[0].disposed, 1)
@@ -48,7 +48,7 @@ test('frontend-repair proposes from CURRENT edits with tools off, isolated synta
 test('frontend-repair denies non-whitelist paths, model original echoes and client apply injection', async t => {
   const context = fixture(t)
   const snapshots = captureSources(context.root)
-  for (const relative of ['src/api.js', 'src/settings.js', 'src/certificate-switch.js', 'src/runner.js', 'src/tests/a.test.js', 'ai/controller.mjs', 'src-tauri/src/main.rs', 'package.json', '../src/ui.js', 'src/../src/ui.js', '/src/ui.js', '.agents/skills/frontend-feedback-fix/SKILL.md']) {
+  for (const relative of ['src/api.js', 'src/settings.js', 'src/certificate-switch.js', 'src/tests/a.test.js', 'src-tauri/src/ai.rs', 'src-tauri/src/bridge.rs', 'core/src/cdp.rs', 'core/src/spec.rs', 'ai/controller.mjs', 'src-tauri/src/main.rs', 'package.json', '../src/ui.js', 'src/../src/ui.js', '/src/ui.js', '.agents/skills/frontend-feedback-fix/SKILL.md']) {
     assert.throws(() => parseChanges(JSON.stringify({ summary: 'Fix', changes: [{ path: relative, updated: updatedUI }] }), snapshots), /Denied/)
   }
   assert.throws(() => parseChanges(JSON.stringify({ summary: 'Fix', changes: [{ path: 'src/ui.js', updated: updatedUI, original: originalUI }] }), snapshots), /unsupported/)

@@ -57,7 +57,7 @@ test('actual SDK uses a frontend repair system prompt with no tools, keeps sourc
   assert.equal(requests.length,1)
   assert.equal(requests[0].max_tokens,16384)
   assert.ok(!requests[0].tools?.length)
-  assert.match(requests[0].messages[0].content,/frontend only/)
+  assert.match(requests[0].messages[0].content,/selected ttt source workspace/)
   assert.match(JSON.stringify(requests[0].messages.find(item=>item.role==='user').content),/ai_adjust/)
   assert.equal(JSON.stringify(requests[0].messages).includes('local-feedback-key'),false)
   assert.equal(JSON.stringify(requests[0].messages).includes('multi word password'),false)

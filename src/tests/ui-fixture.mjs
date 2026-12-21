@@ -2,7 +2,7 @@ export const fixture = `
 (() => {
   window.__calls = [];
   window.__operations = [];
-  window.__feedbackData = {feedback:[],repairs:[],schedule:{enabled:true,hour:20,minute:0,lastRunDay:null}};
+  window.__feedbackData = {feedback:[],repairs:[],schedule:{enabled:true,hour:20,minute:0,lastRunDay:null},sourceWorkspace:null,sourceReadOnly:false,installed:false,installedStyleRepairId:null,styleCss:''};
   window.confirm = () => true;
   window.__settings = { provider: 'openai', model: 'test-model', baseUrl: '', hasApiKey: true, skillPaths: ['/skills'], projectsDirectory: '/generated' };
   window.__proposal = { proposalId: 'proposal-1', summary: '更新断言', specPath: 'cypress/e2e/home.cy.js',
@@ -52,6 +52,10 @@ export const fixture = `
     }
     else if (command === 'ai_feedback_create') { data={id:'feedback-'+(__feedbackData.feedback.length+1),state:'pending',createdAt:new Date().toISOString(),...args};__feedbackData.feedback.push(data); }
     else if (command === 'ai_feedback_list') data=__feedbackData;
+    else if (command === 'ai_feedback_source_set') {__feedbackData.sourceWorkspace=args.path;__feedbackData.sourceReadOnly=__feedbackData.installed&&!args.path;data={path:args.path,canApply:!__feedbackData.sourceReadOnly};}
+    else if (command === 'ai_feedback_style_get') data={repairId:__feedbackData.installedStyleRepairId,css:__feedbackData.styleCss};
+    else if (command === 'ai_feedback_style_apply') {const entry=__feedbackData.repairs.find(item=>item.id===args.repairId);__feedbackData.installedStyleRepairId=entry.id;__feedbackData.styleCss=entry.files.filter(file=>['src/styles.css','src/workspace.css'].includes(file.path)).map(file=>file.updated).join('\\n');data={repairId:entry.id};}
+    else if (command === 'ai_feedback_style_rollback') {__feedbackData.installedStyleRepairId=null;__feedbackData.styleCss='';data={repairId:null};}
     else if (command === 'ai_feedback_config') { __feedbackData.schedule.enabled=args.enabled;data=__feedbackData.schedule; }
     else if (command === 'ai_feedback_run') { data={id:'repair-1',state:'queued',feedbackIds:__feedbackData.feedback.filter(f=>f.state==='pending').map(f=>f.id),files:[],validation:{syntax:'not-run'},trigger:'manual',createdAt:new Date().toISOString()};__feedbackData.repairs.push(data); }
     else if (command === 'ai_feedback_cancel') { __feedbackData.repairs.filter(r=>['queued','running'].includes(r.state)).forEach(r=>r.state='cancelled');data={cancelled:['repair-1']}; }

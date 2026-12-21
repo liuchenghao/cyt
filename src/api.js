@@ -29,7 +29,7 @@ async function send(command, args) {
 const tracked = new Set(['open_project','run_specs','pause_run','resume_run','stop_run','probe_page_url','navigate_test_page',
   'generate_project_documents','ai_settings_save','ai_generate','ai_adjust','ai_apply','ai_page_apply','ai_cancel',
   'ai_project_generate','ai_project_update','ai_project_save','ai_project_prepare','ai_feedback_create','ai_feedback_config',
-  'ai_feedback_run','ai_feedback_cancel','ai_feedback_apply','ai_feedback_rollback'])
+  'ai_feedback_run','ai_feedback_cancel','ai_feedback_apply','ai_feedback_rollback','ai_feedback_source_set','ai_feedback_style_apply','ai_feedback_style_rollback'])
 let auditQueue=Promise.resolve()
 let queued=0
 let lastAuditWarning=0
@@ -73,7 +73,8 @@ export async function call(command,args) {
   }
   const pageDescription=page && typeof page==='object' && typeof page.description==='string'?`页面说明: ${page.description}`:''
   const metadata={action:command,jobId:request.id || request.runId || request.repairId || args?.id,
-    spec:request.spec || request.untilSpec,test:request.test || request.untilTest,source:request.project || args?.path || 'desktop',
+    spec:request.spec || request.untilSpec,test:request.test || request.untilTest,
+    source:command==='ai_feedback_source_set'?'desktop':request.project || args?.path || 'desktop',
     instructionSummary:[request.instruction || request.caseDescription || '',pageDescription,pageUrl,...stepDescriptions].filter(Boolean).map(value=>summary(value)).join('；'),
     summary:[request.sources?.join?.('+') || '',request.round?`第 ${request.round} 轮`:''].filter(Boolean).join('；')}
   void recordOperation({...metadata,status:'started'})

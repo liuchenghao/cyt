@@ -223,6 +223,10 @@ desktop app to verify actual repeated execution, correlated events and stop-at-b
 “更新日志” tabs. Each tab independently pages through retained records, newest first, 20 per page,
 with first/previous/next/last navigation and refresh. Update history shows actual AI repair states,
 changed file paths and validation metadata, not fabricated release notes or source/backup payloads.
+Each update record opens its matching repair in the feedback view, expanded, scrolled into view and
+focused, without starting a job or applying changes. Missing retained proposals report an error
+rather than selecting another repair. Pending records say that source has not changed. Unsubmitted
+feedback survives review navigation.
 Operation history includes selected-case AI requests, model/read/finalization/repair phases,
 application and cancellation. Switching tabs preserves unsubmitted feedback, and log refresh does
 not depend on feedback loading. Metadata summaries are bounded and redact saved/environment credentials; source/DOM-bearing values
@@ -233,7 +237,7 @@ result. State and exclusive backups live in
 with private directory/file permissions. Limits are 500 feedback items, 1000 operation entries,
 30 repair records and 1000 retained backup files. Logs are operational evidence, not test results.
 
-`ai_feedback_create/list/config/run/cancel/apply/rollback/history` and `ai_operation_record/list` are
+`ai_feedback_create/list/config/run/cancel/apply/rollback/history/source_set/style_get/style_apply/style_rollback` and `ai_operation_record/list` are
 public commands. Paged `ai_operation_list({page,pageSize})` returns operations with total/page/totalPages,
 while legacy `{limit}` preserves its original ordering. `ai_feedback_history({kind:"feedback"|"updates",
 page,pageSize})` returns masked metadata only, never source snapshots or backup manifests; invalid
@@ -242,22 +246,20 @@ record; inspect or subscribe to `ai-feedback-event` for progress.
 Manual run and the enabled-by-default local 20:00 timer use the same worker. The service must be
 running; there is no OS wake/background launcher. Startup checks today's due work, model/test busy
 state defers execution, and a persisted daily claim prevents duplicate daily runs after restart.
-Manual processing is independent of the daily claim. Failed/cancelled/unapplied jobs retain feedback.
+Installed apps can still propose CSS changes against their bundled frontend; a selected source
+workspace adds the native JavaScript/Rust/runner snapshots needed for broader repairs. Manual
+processing is independent of the daily claim. Failed/cancelled/unapplied jobs retain feedback.
 
-Frontend source repair reads current source and the fixed Skill, but refuses outbound processing if
+AI source repair reads current source and the fixed Skill, but refuses outbound processing if
 known saved/environment credentials occur in them. Waiting proposals are not regenerated nightly;
 explicitly selected pending feedback may be reprocessed. Production retry after an initialization
 failure restarts the idempotent timer, and native subprocess restart restores current test-busy state.
 
-Frontend source repair is a separate purpose from test-spec adjustment. It reads CURRENT trusted
-frontend snapshots and `.agents/skills/frontend-feedback-fix/SKILL.md`, with all model tools disabled.
-Only whitelisted existing UI JS/CSS files may change; API transport, credentials, certificates,
-runner/tests, Rust, package/config/lock files and the Skill cannot be changed by this worker.
-Generated code is never executed during automatic processing. Validation is isolated `node --check`
-and conservative static AST/import/stylesheet-URL guards, **not a build or business regression**.
-Review the diff and approve application separately. Apply/rollback recheck original/applied hashes,
-reject stale edits, and retain exclusive recovery backups. Development-mode application may trigger
-Vite page refresh; installed-binary updating and automatic publishing are not included.
+Frontend and native source repair uses current snapshots from the active ttt source workspace and keeps model tools disabled. Existing whitelisted UI JavaScript/CSS, Tauri application modules, and Cypress runner modules can be proposed and manually applied with SHA256 preflight and exclusive backups. The host does not run generated code. JavaScript gets isolated syntax/static import checks; Rust remains `not-run` until the user reviews and builds the selected checkout. Tests, Cargo manifests, dependencies, credentials/settings, the local command bridge, certificate policy, runtime AI transport and other non-whitelisted files stay protected. New files and dependencies require a normal developer change.
+
+Installed apps cannot replace their embedded JavaScript or Rust at runtime. The user can select a trusted source checkout; confirmed changes are written there and require a platform-native rebuild and installation. The selection is stored privately and can be cleared. Installing a source change into that checkout does not change the currently running app.
+
+Reviewed `src/styles.css` / `src/workspace.css` proposals can also be applied as a persistent user-data CSS overlay in the installed app when their original stylesheet hashes match its bundled source. The overlay rejects `@import`, `url()`, escaped rules and code-loading constructs, does not change application files, and can be rolled back. It applies only the CSS files in that proposal; any JavaScript or Rust changes still require rebuilding. A source checkout must be selected before generating proposals so Rust and runner snapshots are available.
 
 ## Settings and authentication
 
@@ -365,7 +367,8 @@ may require network access on first installation. Windows code signing is not co
 The WebView2 evaluation path preserves JSON values and reports exceptions explicitly; document-created
 route scripts replace only the runner's owned script. Windows browser discovery uses Program Files
 and LOCALAPPDATA, and owned browser processes use `taskkill /T`. Packaged resources use USERPROFILE,
-node.exe and python.exe; installed feedback repair remains review-only. Windows WebView certificate
+node.exe and python.exe; installed apps can persist safe stylesheet overlays and can apply reviewed
+source proposals to a selected ttt checkout; JavaScript/Rust changes still require a rebuild. Windows WebView certificate
 bypass is explicitly unsupported rather than silently accepted. Private-directory access inherits
 the Windows user directory's NTFS ACL; avoid shared locations.
 

@@ -7,13 +7,31 @@ test('installed app visibly keeps feedback repair proposals read-only',{timeout:
   try {
     await browser.evaluate(`__click('反馈')`)
     await browser.waitFor('document.querySelector(".feedback-view .feedback-repair")')
-    assert.match(await browser.evaluate('document.querySelector(".feedback-view").textContent'),/安装版只能审阅修复方案/)
+    assert.match(await browser.evaluate('document.querySelector(".feedback-view").textContent'),/安装版可将匹配版本的 CSS 方案应用为本机样式覆盖/)
     assert.equal(await browser.evaluate('[...document.querySelectorAll(".feedback-view .feedback-repairs button")].every(button=>button.disabled)'),true)
     assert.equal(await browser.evaluate('__calls.some(c=>["ai_feedback_apply","ai_feedback_rollback"].includes(c.command))'),false)
     assert.deepEqual(browser.exceptions,[])
   }finally{await browser.close()}
 })
 
+
+test('installed app applies reviewed safe CSS locally and rolls it back without applying JavaScript or Rust',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.sourceReadOnly=true;__feedbackData.sourceWorkspace=null;__feedbackData.repairs=[{id:'repair-theme',state:'proposed',feedbackIds:[],summary:'Change the accent color.',files:[{path:'src/styles.css',original:':root { --run: #aeb8f0; }',updated:':root { --run: #dc6262; }'}],validation:{syntax:'not-run'},trigger:'manual'}];`)
+  const {evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    assert.equal(await js('document.querySelector(".feedback-view").textContent.includes("安装版目前只能查看方案")'),false)
+    await js(`__click('仅应用样式到本机',document.querySelector('.feedback-repair'))`)
+    await waitFor('document.querySelector("#ttt-installed-style-overrides")?.textContent.includes("#dc6262")')
+    assert.equal(await js('__feedbackData.installedStyleRepairId'),'repair-theme')
+    assert.equal(await js('__feedbackData.repairs[0].state'),'proposed')
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    await js(`__click('撤销本机样式',document.querySelector('.feedback-repair'))`)
+    await waitFor('!document.querySelector("#ttt-installed-style-overrides")')
+    assert.equal(await js('__feedbackData.installedStyleRepairId'),null)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
 
 async function openFeedback(browser) {
   await browser.evaluate(`__click('反馈')`)
@@ -39,11 +57,11 @@ test('feedback submission, local 20:00 switch, manual repair, reviewed apply and
     await waitFor('document.querySelector(".feedback-repairs").textContent.includes("待审阅")')
     assert.equal(await js('document.querySelector(".feedback-repairs img")===null'),true)
     assert.equal(await js('Boolean(window.__executed)'),false)
-    await js(`__click('应用前端修复（需确认）',document.querySelector('.feedback-view'))`)
+    await js(`__click('应用到当前源码项目（需确认）',document.querySelector('.feedback-view'))`)
     await waitFor('__calls.some(c=>c.command==="ai_feedback_apply")')
     assert.deepEqual(await js('__calls.find(c=>c.command==="ai_feedback_apply").args'),{repairId:'repair-1'})
     await waitFor('document.querySelector(".feedback-repairs").textContent.includes("已应用")')
-    await js(`__click('回滚前端修复',document.querySelector('.feedback-view'))`)
+    await js(`__click('回滚源码修改',document.querySelector('.feedback-view'))`)
     await waitFor('document.querySelector(".feedback-repairs").textContent.includes("已回滚")')
     assert.equal(await js('Boolean(window.__executed)'),false)
     assert.deepEqual(browser.exceptions,[])

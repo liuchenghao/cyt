@@ -86,6 +86,64 @@ test('loading locks log tabs and pagination so late responses cannot replace ano
 })
 
 
+test('pending update log opens the matching repair for review without applying it or losing feedback input',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.repairs=['repair-older','repair-latest'].map(id=>({id,state:'proposed',feedbackIds:[],summary:'主题颜色修改',files:[{path:'src/styles.css',original:'old',updated:'new'}],trigger:'manual',validation:{syntax:'not-run'}}));`)
+  const {evaluate:js,waitFor}=browser
+  try {
+    await js(`__click('反馈');document.querySelector('[aria-label=用户反馈内容]').value='保留未提交反馈'`)
+    await waitFor('document.querySelectorAll(".feedback-repair").length===2')
+    await js(`document.querySelectorAll('.feedback-repair').forEach(row=>row.open=false)`)
+    await openLogs(browser)
+    await js(`__click('更新日志',document.querySelector('.log-tabs'))`)
+    await waitFor('document.querySelector(".log-tabs [aria-selected=true]").textContent==="更新日志" && !document.querySelector(".log-tabs button").disabled')
+    assert.match(await js('document.querySelector("[aria-label=更新日志]").textContent'),/尚未修改源码，页面不会变化/)
+    await js(`document.querySelector('[aria-label="审阅修复方案 repair-older"]').click()`)
+    await waitFor('!document.querySelector(".feedback-view").hidden && document.activeElement?.dataset.repairId==="repair-older"')
+    assert.equal(await js('document.querySelector(".feedback-repair[data-repair-id=repair-older]").open'),true)
+    assert.equal(await js('document.querySelector(".workspace-nav [aria-current=page]").textContent'),'反馈')
+    assert.equal(await js('document.querySelector("[aria-label=用户反馈内容]").value'),'保留未提交反馈')
+    assert.match(await js('document.querySelector(".feedback-repair[data-repair-id=repair-older]").textContent'),/尚未修改源码，页面不会变化/)
+    await js(`window.confirm=()=>false;__click('应用到当前源码项目（需确认）',document.querySelector('.feedback-repair[data-repair-id=repair-older]'))`)
+    assert.equal(await js('__feedbackData.repairs.find(item=>item.id==="repair-older").state'),'proposed')
+    assert.equal(await js('__calls.some(c=>["ai_feedback_run","ai_feedback_apply","ai_feedback_rollback"].includes(c.command))'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('installed update log can open review but explains why the theme cannot change until a rebuilt app is installed',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.sourceReadOnly=true;__feedbackData.repairs=[{id:'repair-installed',state:'proposed',feedbackIds:[],summary:'红色主题方案',files:[],validation:{syntax:'not-run'},trigger:'manual'}];`)
+  const {evaluate:js,waitFor}=browser
+  try {
+    await openLogs(browser)
+    await js(`__click('更新日志',document.querySelector('.log-tabs'))`)
+    await waitFor('document.querySelector(".log-tabs [aria-selected=true]").textContent==="更新日志" && !document.querySelector(".log-tabs button").disabled')
+    await js(`document.querySelector('[aria-label="审阅修复方案 repair-installed"]').click()`)
+    await waitFor('document.activeElement?.dataset.repairId==="repair-installed"')
+    const row=await js('document.querySelector(".feedback-repair").textContent')
+    assert.match(row,/安装版.*CSS.*源码项目.*重建.*安装/)
+    assert.match(row,/页面不会变化/)
+    assert.equal(await js('[...document.querySelectorAll(".feedback-repair button")].find(node=>node.textContent==="应用到当前源码项目（需确认）").disabled'),true)
+    assert.equal(await js('__calls.some(c=>["ai_feedback_apply","ai_feedback_rollback"].includes(c.command))'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('review navigation reports a pruned repair without opening or applying another proposal',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.repairs=[{id:'repair-gone',state:'proposed',feedbackIds:[],summary:'过期方案',files:[],validation:{syntax:'not-run'},trigger:'manual'}];`)
+  const {evaluate:js,waitFor}=browser
+  try {
+    await openLogs(browser)
+    await js(`__click('更新日志',document.querySelector('.log-tabs'))`)
+    await waitFor('Boolean(document.querySelector(\'[aria-label="审阅修复方案 repair-gone"]\')) && !document.querySelector(".log-tabs button").disabled')
+    await js(`__feedbackData.repairs=[];document.querySelector('[aria-label="审阅修复方案 repair-gone"]').click()`)
+    await waitFor('document.querySelector(".feedback-view .bad")?.textContent.includes("已不在保留记录中")')
+    assert.equal(await js('document.querySelector(".feedback-view").hidden'),false)
+    assert.equal(await js('document.querySelectorAll(".feedback-repair").length'),0)
+    assert.equal(await js('__calls.some(c=>["ai_feedback_apply","ai_feedback_rollback"].includes(c.command))'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
 async function openLogs(browser) {
   await browser.evaluate(`__click('日志',document.querySelector('.workspace-nav'))`)
   await browser.waitFor('document.querySelector(".operation-logs-view [aria-label=用户操作日志]").textContent.length>0 && !document.querySelector(".operation-logs-view button").disabled')

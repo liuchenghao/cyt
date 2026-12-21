@@ -1,6 +1,9 @@
+import path from 'node:path'
 import { FeedbackStore } from './feedback-store.mjs'
 import { FrontendRepair } from './frontend-repair.mjs'
-import { object, identifier, credentialSecrets } from './feedback-safety.mjs'
+import { object, identifier, credentialSecrets, checkedPath, privateRead, atomicPrivateWrite } from './feedback-safety.mjs'
+import { captureSources } from './frontend-validation.mjs'
+import { InstalledStyles } from './installed-styles.mjs'
 
 export class FeedbackRuntime {
   constructor({ home, settings, createSession, emit = () => {}, root, isBusy = () => false, timeoutMs = 180000, sourceReadOnly = false } = {}) {
@@ -10,14 +13,52 @@ export class FeedbackRuntime {
     this.isBusy = isBusy
     this.timeoutMs = timeoutMs
     this.sourceReadOnly = Boolean(sourceReadOnly)
+    this.createSession = createSession
+    this.store = new FeedbackStore(home, { secret: () => credentialSecrets(this.settings.read()) })
     this.hostBusy = false
     this.active = new Map()
     this.closed = false
     this.timer = null
-    this.store = new FeedbackStore(home, { secret: () => credentialSecrets(this.settings.read()) })
-    this.repair = new FrontendRepair({ root, store: this.store, settings, createSession, isBusy: () => this.busy() })
+    this.defaultRoot = checkedPath(root, { directory: true })
+    this.workspaceFile = path.join(this.store.directory, 'source-workspace.json')
+    this.styles = new InstalledStyles(this.store.directory, this.defaultRoot)
+    this.sourceWorkspace = null
+    this.sourceWorkspaceError = null
+    this.repair = new FrontendRepair({ root: this.defaultRoot, store: this.store, settings, createSession, isBusy: () => this.busy() })
+    let storedWorkspace
+    try { storedWorkspace=privateRead(this.workspaceFile, 4096) }
+    catch(error) { if(error.code!=='ENOENT')this.sourceWorkspaceError='上次选择的源码项目不可用，请重新选择。' }
+    if(storedWorkspace!==undefined) {
+      try {
+        const saved=JSON.parse(storedWorkspace)
+        if (!saved || typeof saved !== 'object' || !Object.hasOwn(saved,'path') || (saved.path !== null && typeof saved.path !== 'string')) throw new Error('Invalid source workspace record')
+        if(saved.path)this.setSourceWorkspace(saved.path, false)
+      } catch { this.sourceWorkspaceError='上次选择的源码项目不可用，请重新选择。' }
+    }
     this.store.recoverInterrupted()
   }
+  setSourceWorkspace(input, persist = true) {
+    if (this.busy()) throw new Error('当前测试或 AI 操作正在进行，暂不能切换源码项目')
+    if (input === null) {
+      if (persist) atomicPrivateWrite(this.workspaceFile, JSON.stringify({ path: null }))
+      const repair = new FrontendRepair({ root: this.defaultRoot, store: this.store, settings: this.settings, createSession: this.createSession, isBusy: () => this.busy() })
+      this.sourceWorkspace = null
+      this.sourceWorkspaceError = null
+      this.repair = repair
+      return { path: null, canApply: !this.sourceReadOnly }
+    }
+    if (typeof input !== 'string' || !input.trim() || input.length > 4096) throw new Error('请选择有效的源码目录')
+    const root = checkedPath(input, { directory: true })
+    for (const relative of ['package.json', 'core/Cargo.toml', 'src-tauri/Cargo.toml', 'src-tauri/src/lib.rs', 'core/src/runner.rs', '.agents/skills/frontend-feedback-fix/SKILL.md']) checkedPath(path.join(root, relative))
+    const repair = new FrontendRepair({ root, store: this.store, settings: this.settings, createSession: this.createSession, isBusy: () => this.busy() })
+    captureSources(root)
+    if (persist) atomicPrivateWrite(this.workspaceFile, JSON.stringify({ path: root }))
+    this.repair = repair
+    this.sourceWorkspace = root
+    this.sourceWorkspaceError = null
+    return { path: root, canApply: true }
+  }
+  canApply() { return !this.sourceReadOnly || Boolean(this.sourceWorkspace) }
   busy() { return this.hostBusy || this.active.size > 0 || Boolean(this.isBusy()) }
   setHostBusy(value) {
     if (typeof value !== 'boolean') throw new Error('Host busy must be boolean')
@@ -37,14 +78,38 @@ export class FeedbackRuntime {
     object(args, Object.keys(args))
     switch (name) {
       case 'ai_feedback_create': return this.store.create(args)
-      case 'ai_feedback_list': object(args, []); return {...this.store.list(),sourceReadOnly:this.sourceReadOnly}
+      case 'ai_feedback_list': {
+        object(args, [])
+        const value = this.store.list()
+        const styleState=this.styles.get()
+        return {...value,repairs:value.repairs.map(item=>({...item,sourceMatchesWorkspace:item.rootHash===this.repair.rootHash,localStyleApplied:styleState.repairId===item.id})),sourceReadOnly:!this.canApply(),sourceWorkspace:this.sourceWorkspace,installed:this.sourceReadOnly,installedStyleRepairId:styleState.repairId,installedStyleStale:styleState.stale,sourceWorkspaceError:this.sourceWorkspaceError}
+      }
+      case 'ai_feedback_source_set': object(args, ['path']); return this.setSourceWorkspace(args.path ?? null)
+      case 'ai_feedback_style_get': object(args, []); return this.styles.get()
+      case 'ai_feedback_style_apply': {
+        object(args, ['repairId']); identifier(args.repairId, 'repairId')
+        if (!this.sourceReadOnly) throw new Error('本机样式覆盖只适用于安装版。')
+        if (this.busy()) throw new Error('当前测试或 AI 操作正在进行，暂不能应用样式。')
+        const entry = this.store.getRepair(args.repairId)
+        this.repair.assertManual(entry); this.repair.preflight(entry, 'apply')
+        const result = this.styles.apply(entry)
+        this.operation(entry, 'applied')
+        return result
+      }
+      case 'ai_feedback_style_rollback': {
+        object(args, ['repairId']); identifier(args.repairId, 'repairId')
+        if (this.busy()) throw new Error('当前测试或 AI 操作正在进行，暂不能回滚样式。')
+        const result = this.styles.rollback(args.repairId)
+        this.operation({id:args.repairId}, 'rolled-back')
+        return result
+      }
       case 'ai_feedback_config': return this.store.config(args)
       case 'ai_feedback_run': return this.run(args)
       case 'ai_feedback_cancel': return this.cancel(args)
       case 'ai_feedback_apply': case 'ai_feedback_rollback': {
         object(args, ['repairId'])
         identifier(args.repairId, 'repairId')
-        if (this.sourceReadOnly) throw new Error('安装版不能直接修改应用源码；请在开发项目中审阅应用后重新打包。')
+        if (!this.canApply()) throw new Error('安装版不能直接修改应用源码；请选择可信源码项目后应用方案，再原生重建并安装新版。')
         const entry = name.endsWith('_apply') ? this.repair.apply(args.repairId) : this.repair.rollback(args.repairId)
         this.event(entry)
         this.operation(entry, entry.state)

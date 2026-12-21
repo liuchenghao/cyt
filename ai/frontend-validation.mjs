@@ -5,17 +5,26 @@ import { spawn } from 'node:child_process'
 import { parseAst } from 'rollup/parseAst'
 import { checkedPath, privateRead, sha256, object } from './feedback-safety.mjs'
 
-export const FRONTEND_FILES = Object.freeze([
+export const REPAIR_FILES = Object.freeze([
   'src/main.js', 'src/project-generator.js', 'src/project-review.js', 'src/source-editor.js',
   'src/ui.js', 'src/step-list.js', 'src/proposal.js', 'src/styles.css', 'src/workspace.css',
-  'src/artifacts-view.js', 'src/feedback-view.js', 'src/operation-logs.js',
+  'src/artifacts-view.js', 'src/feedback-view.js', 'src/operation-logs.js', 'src/ai-workbench.js',
+  'src/runner.js', 'src/runner-view.js', 'src/runner-overrides.js', 'src/runner-rounds.js',
+  'src/run-reporting.js', 'src/proposal-diff.js', 'src/page-snapshot.js',
+  'src-tauri/src/lib.rs', 'src-tauri/src/artifacts.rs', 'src-tauri/src/control.rs',
+  'src-tauri/src/navigation.rs', 'src-tauri/src/probe.rs', 'src-tauri/src/reporting.rs',
+  'src-tauri/src/runtime.rs', 'src-tauri/src/webview.rs', 'src-tauri/src/webview_windows.rs',
+  'core/src/lib.rs', 'core/src/design.rs', 'core/src/project.rs', 'core/src/runner.rs',
+  'core/src/runner/assertions.rs', 'core/src/runner/cases.rs', 'core/src/runner/commands.rs',
+  'core/src/runner/support.rs', 'core/src/server.rs',
 ])
+export const FRONTEND_FILES = REPAIR_FILES
 export const FRONTEND_SKILL = '.agents/skills/frontend-feedback-fix/SKILL.md'
 export const MAX_SOURCE_BYTES = 128 * 1024
 const MAX_TOTAL = 1024 * 1024
 
 export function sourcePath(root, relative) {
-  if (typeof relative !== 'string' || !FRONTEND_FILES.includes(relative)) throw new Error('Denied frontend source path')
+  if (typeof relative !== 'string' || !REPAIR_FILES.includes(relative)) throw new Error('Denied frontend source path')
   checkedPath(root, { directory: true })
   return checkedPath(path.join(root, relative))
 }
@@ -52,7 +61,7 @@ export function parseChanges(output, snapshots) {
   let proposal
   try { proposal = JSON.parse(output) } catch { throw new Error('Frontend proposal is not valid JSON') }
   object(proposal, ['summary', 'changes'], 'Frontend proposal')
-  if (typeof proposal.summary !== 'string' || !proposal.summary.trim() || proposal.summary.length > 4000 || !Array.isArray(proposal.changes) || !proposal.changes.length || proposal.changes.length > FRONTEND_FILES.length) throw new Error('Invalid frontend proposal schema')
+  if (typeof proposal.summary !== 'string' || !proposal.summary.trim() || proposal.summary.length > 4000 || !Array.isArray(proposal.changes) || !proposal.changes.length || proposal.changes.length > REPAIR_FILES.length) throw new Error('Invalid frontend proposal schema')
   const seen = new Set()
   let total = 0
   const files = proposal.changes.map(change => {
@@ -102,6 +111,7 @@ export function guardImports(file, snapshots) {
     if (directives(file.updated).some(item => !original.has(item)) || /\\|@\s*import/i.test(file.updated.replace(/@import\b[^;]*;/gi, ''))) throw new Error('New/obfuscated CSS imports or URLs are forbidden')
     return
   }
+  if (file.path.endsWith('.rs')) return
   const original = new Set(imports(file.original))
   for (const specifier of imports(file.updated)) {
     if (!/^(?:\.\/[a-zA-Z0-9_-]+\.(?:js|css)|@tauri-apps\/(?:api(?:\/[a-z-]+)?|plugin-dialog))$/.test(specifier)) throw new Error('Unsafe import path')
@@ -131,6 +141,6 @@ export async function validateChanges(files, snapshots, signal) {
         await syntaxCheck(target, signal)
       }
     }
-    return { syntax: files.some(file => file.path.endsWith('.js')) ? 'passed' : 'not-run', build: 'not-run', businessRegression: 'not-run', details: 'Isolated node --check for JavaScript and conservative static import/URL guards only. CSS is not compiler-validated. No build or business regression tests executed.' }
+    return { syntax: files.some(file => file.path.endsWith('.js')) ? 'passed' : 'not-run', build: 'not-run', businessRegression: 'not-run', details: 'JavaScript changes receive isolated node --check and static import/URL guards. Rust changes require reviewed cargo checks in the selected source workspace. CSS changes receive static import/URL guards. No build or business regression tests executed.' }
   } finally { fs.rmSync(temporary, { recursive: true, force: true }) }
 }

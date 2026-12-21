@@ -12,7 +12,7 @@ function formatEntry(item,kind) {
   return `${time(item.updatedAt || item.createdAt)} [${statuses[item.state] || item.state}] ${item.id} · ${item.trigger==='daily'?'定时':'手动'}\n${[item.summary,item.error].filter(Boolean).join('\n')}\n关联反馈：${item.feedbackIds?.join('、') || '无'}\n修改文件：${item.files?.join('、') || '无'}\n验证：语法 ${item.validation?.syntax || 'not-run'}；构建 ${item.validation?.build || 'not-run'}；业务回归 ${item.validation?.businessRegression || 'not-run'}`
 }
 
-export function createOperationLogs() {
+export function createOperationLogs({onReview=()=>{}}={}) {
   const root=el('section','workspace-view operation-logs-view');root.hidden=true
   const heading=el('header','view-heading')
   heading.append(el('h1',null,'日志'),el('p','muted','分类查看本机保留的操作、反馈和 AI 修复记录，每页 20 条，最新记录在前。更新日志仅记录真实修复任务，不代表安装包发布；待审阅方案尚未应用。'))
@@ -30,7 +30,7 @@ export function createOperationLogs() {
   const feedback=notice();toolbar.append(refresh,feedback.node)
   const history=el('section','card');history.id='log-records';history.setAttribute('role','tabpanel')
   const logPath=el('p','muted')
-  const logText=el('pre','stream-output')
+  const logText=el('div','log-entries')
   const pager=el('nav','actions log-pagination');pager.setAttribute('aria-label','日志分页')
   const first=button('首页',()=>load(1)),previous=button('上一页',()=>load(pages.get(active).page-1))
   const next=button('下一页',()=>load(pages.get(active).page+1)),last=button('末页',()=>load(pages.get(active).totalPages))
@@ -48,6 +48,7 @@ export function createOperationLogs() {
     history.setAttribute('aria-labelledby',`log-tab-${active}`)
     history.setAttribute('aria-busy',String(loading))
     refresh.disabled=loading
+    for(const node of logText.querySelectorAll('button'))node.disabled=loading
     first.disabled=previous.disabled=loading || current.page<=1
     next.disabled=last.disabled=loading || current.page>=current.totalPages
     count.textContent=`共 ${current.total} 条 · 第 ${current.page} / ${current.totalPages} 页 · 每页 20 条`
@@ -56,7 +57,19 @@ export function createOperationLogs() {
     const current=pages.get(active)
     logPath.textContent=`本机日志目录：${current.directory || '未知'}`
     logText.setAttribute('aria-label',active==='operations'?'用户操作日志':labels[active])
-    logText.textContent=current.entries.map(item=>formatEntry(item,active)).join('\n\n') || `尚无${labels[active]}。`
+    logText.replaceChildren()
+    for(const item of current.entries) {
+      const row=el('article');row.append(el('pre','stream-output',formatEntry(item,active)))
+      if(active==='updates') {
+        if(item.state==='proposed')row.append(el('p','form-notice','仅生成待审阅方案，尚未修改源码，页面不会变化。请前往反馈页审阅；安装版需在开发项目应用后重新打包并安装。'))
+        const review=button(item.state==='proposed'?'审阅修复方案':'查看修复详情',()=>onReview(item.id))
+        review.setAttribute('aria-label',`${review.textContent} ${item.id}`);review.disabled=loading
+        row.append(review)
+      }
+      if(logText.childNodes.length)logText.append('\n\n')
+      logText.append(row)
+    }
+    if(!current.entries.length)logText.append(el('p','muted',`尚无${labels[active]}。`))
     sync()
   }
   function select(kind) {

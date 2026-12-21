@@ -72,6 +72,7 @@ try {
   assert.equal(fs.readFileSync(path.join(saved.projectPath,'docs/业务流程与测试点.xmind')).subarray(0,2).toString(),'PK')
   await call('ai_feedback_create',{text:'Windows smoke feedback'})
   assert.equal((await call('ai_feedback_list')).sourceReadOnly,true)
+  assert.equal((await call('ai_feedback_style_get')).css,'')
   await call('ai_operation_record',{action:'ai_adjust',status:'completed',summary:'password="private words" windows-local-test-key'})
   const logs=await call('ai_operation_list',{page:1,pageSize:20});assert.ok(logs.total>0);assert.equal(JSON.stringify(logs).includes('private words'),false);assert.equal(JSON.stringify(logs).includes('windows-local-test-key'),false)
   assert.equal(requests,1,'exactly one local mock SDK request')
