@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn cli_report(project: &Path, summary: &cypress_core::RunSummary, browser: &str, duration_ms: u64, started_at: u64) -> Result<Value,String> {
+pub(super) fn cli_report(project: &Path, summary: &ttt_core::RunSummary, browser: &str, duration_ms: u64, started_at: u64) -> Result<Value,String> {
     let state=AppState {
         stop:Arc::new(AtomicBool::new(false)),control:RunControl::default(),ai:AiService::default(),running:Arc::new(AtomicBool::new(false)),
         pid:Arc::new(Mutex::new(None)),events:Arc::new(EventBus{listeners:Mutex::new(Vec::new())}),app:Mutex::new(None),

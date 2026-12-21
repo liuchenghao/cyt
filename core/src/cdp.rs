@@ -213,7 +213,7 @@ impl ChromeSession {
             return Err(format!("找不到浏览器 {}", browser.display()));
         }
         let port = crate::free_port()?;
-        let profile = std::env::temp_dir().join(format!("cypress-tauri-{}-{}", std::process::id(), port));
+        let profile = std::env::temp_dir().join(format!("ttt-{}-{}", std::process::id(), port));
         fs::create_dir_all(&profile).map_err(|err| err.to_string())?;
         let log_path = profile.join("chrome.log");
         let log_file = File::create(&log_path).map_err(|err| err.to_string())?;
@@ -782,7 +782,7 @@ impl ChromeSession {
 
     fn absorb_hits(&mut self) -> Result<(), String> {
         let value = self.eval(
-            "(function(){ var list = window.__cypressTauriHits || []; window.__cypressTauriHits = []; return list; })()",
+            "(function(){ var list = window.__tttHits || []; window.__tttHits = []; return list; })()",
         )?;
         let Some(list) = value.as_array() else {
             return Ok(());

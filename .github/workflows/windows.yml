@@ -29,7 +29,7 @@ jobs:
       - name: Validate packaging boundaries
         run: node --test ai/windows-packaging.test.mjs ai/runtime-startup.test.mjs ai/runtime-diagnostics.test.mjs
       - name: Native unit tests
-        run: cargo test -p cypress-tauri --lib -- --test-threads=1
+        run: cargo test -p ttt --lib -- --test-threads=1
       - name: Build NSIS EXE installer
         run: npm run build:windows
       - name: Validate relocated EXE and native WebView2
@@ -37,7 +37,7 @@ jobs:
       - name: Upload verified installer (no automatic release)
         uses: actions/upload-artifact@v4
         with:
-          name: cypress-tauri-windows-x64
+          name: ttt-windows-x64
           path: |
             target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             target/app-runtime/RUNTIME-MANIFEST.json

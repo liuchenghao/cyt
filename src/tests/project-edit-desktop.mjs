@@ -7,10 +7,10 @@ import path from 'node:path'
 import http from 'node:http'
 import net from 'node:net'
 
-// Requires built debug binary and Vite :14720, or CYPRESS_TAURI_TEST_BINARY pointing to a packaged app.
+// Requires built debug binary and Vite :14720, or TTT_TEST_BINARY pointing to a packaged app.
 // Both modes require an unused bridge :14721 and use temporary AI settings.
-const packagedBinary = process.env.CYPRESS_TAURI_TEST_BINARY
-const binary = path.resolve(packagedBinary || 'target/debug/cypress-tauri')
+const packagedBinary = process.env.TTT_TEST_BINARY || process.env.CYPRESS_TAURI_TEST_BINARY
+const binary = path.resolve(packagedBinary || 'target/debug/ttt')
 const check = net.createServer()
 await new Promise((resolve, reject) => { check.once('error', reject); check.listen(14721, '127.0.0.1', resolve) })
 await new Promise(resolve => check.close(resolve))
@@ -55,10 +55,10 @@ async function call(command, request = {}) {
   return result.data
 }
 try {
-  const environment={...process.env,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai')}
+  const environment={...process.env,TTT_AI_HOME:path.join(temporary,'ai')}
   if(packagedBinary) {
     environment.HOME=temporary;environment.PATH='/usr/bin:/bin'
-    for(const key of ['CYPRESS_TAURI_NODE','CYPRESS_TAURI_PYTHON','NODE_PATH','NODE_OPTIONS','PYTHONHOME','PYTHONPATH'])delete environment[key]
+    for(const key of ['TTT_NODE','TTT_PYTHON','CYPRESS_TAURI_NODE','CYPRESS_TAURI_PYTHON','NODE_PATH','NODE_OPTIONS','PYTHONHOME','PYTHONPATH'])delete environment[key]
   }
   child = spawn(binary, [], {cwd:packagedBinary?temporary:process.cwd(),env:environment,stdio:['ignore','pipe','pipe']})
   child.stdout.on('data',data=>{output+=data})
@@ -134,7 +134,7 @@ try {
   await assert.rejects(call('ai_project_build',{projectId:corrected.projectId,design:[]}),/内部/)
   await assert.rejects(call('ai_run_report',{project:saved.projectPath,summary:{passed:999,failed:0,cancelled:false,tests:[]}}),/内部/)
   // Legacy Chrome's macOS helper needs the real user HOME; AI credentials still use an isolated home.
-  const cli=await promisify(execFile)(binary,['run','--project',saved.projectPath],{cwd:packagedBinary?temporary:process.cwd(),env:{...environment,HOME:process.env.HOME,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai-cli')},timeout:90000,maxBuffer:1024*1024})
+  const cli=await promisify(execFile)(binary,['run','--project',saved.projectPath],{cwd:packagedBinary?temporary:process.cwd(),env:{...environment,HOME:process.env.HOME,TTT_AI_HOME:path.join(temporary,'ai-cli')},timeout:90000,maxBuffer:1024*1024})
   assert.match(cli.stdout,/通过 1\s+失败 0/)
   assert.match(cli.stdout,/测试报告：/)
   const frontendOriginal=await readFile(path.resolve('src/styles.css'),'utf8')

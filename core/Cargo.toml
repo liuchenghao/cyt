@@ -1,9 +1,9 @@
 [package]
-name = "cypress-core"
+name = "ttt-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Cypress open/run loop rewritten around Chrome DevTools"
+description = "ttt open/run loop around Chrome DevTools"
 
 [dependencies]
 regex = "1"

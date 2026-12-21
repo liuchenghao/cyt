@@ -16,7 +16,7 @@ export function identifier(value, label = 'id') {
   if (typeof value !== 'string' || !/^[a-z]+-\d{8}$/.test(value)) throw new Error(`Invalid ${label}`)
   return value
 }
-export const credentialSecrets = settings => [...new Set([settings?.apiKey,process.env.CYPRESS_TAURI_AI_API_KEY,process.env.OPENAI_API_KEY].filter(value=>typeof value==='string'&&value))]
+export const credentialSecrets = settings => [...new Set([settings?.apiKey,process.env.TTT_AI_API_KEY,process.env.CYPRESS_TAURI_AI_API_KEY,process.env.OPENAI_API_KEY].filter(value=>typeof value==='string'&&value))]
 export function mask(value, secret = '') {
   let text=String(value ?? '')
   for(const key of Array.isArray(secret)?secret:[secret])if(key)text=text.replaceAll(key,'<REDACTED>')

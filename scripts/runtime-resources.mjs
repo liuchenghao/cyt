@@ -35,7 +35,7 @@ export function prepareRuntimeSources() {
     }
   }
   copy('.agents/skills');copy('examples/kitchen')
-  fs.writeFileSync(path.join(runtimeDirectory,'package.json'),JSON.stringify({name:'cypress-tauri-runtime',version:metadata.version,type:'module',dependencies:metadata.dependencies},null,2))
+  fs.writeFileSync(path.join(runtimeDirectory,'package.json'),JSON.stringify({name:'ttt-runtime',version:metadata.version,type:'module',dependencies:metadata.dependencies},null,2))
   const packages=[]
   for(const relative of runtimePackages(lock)) {
     const source=path.join(projectRoot,relative)

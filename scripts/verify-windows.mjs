@@ -8,15 +8,15 @@ import { spawn, execFileSync } from 'node:child_process'
 import { projectRoot, runtimeDirectory } from './runtime-resources.mjs'
 
 if(process.platform!=='win32')throw new Error('Windows smoke validation must run on Windows with WebView2 installed')
-const binary=path.join(projectRoot,'target/x86_64-pc-windows-msvc/release/cypress-tauri.exe')
+const binary=path.join(projectRoot,'target/x86_64-pc-windows-msvc/release/ttt.exe')
 assert.equal(fs.readFileSync(binary).subarray(0,2).toString(),'MZ','build must produce a real Windows PE executable')
 const port=net.createServer()
 await new Promise((resolve,reject)=>{port.once('error',reject);port.listen(14721,'127.0.0.1',resolve)})
 await new Promise(resolve=>port.close(resolve))
-const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-windows-smoke-'))
+const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'ttt-windows-smoke-'))
 const installation=path.join(temporary,'relocated')
 fs.mkdirSync(installation)
-fs.copyFileSync(binary,path.join(installation,'cypress-tauri.exe'))
+fs.copyFileSync(binary,path.join(installation,'ttt.exe'))
 fs.cpSync(runtimeDirectory,path.join(installation,'runtime'),{recursive:true})
 const project=path.join(temporary,'project'),spec='cypress/e2e/windows.cy.js'
 fs.mkdirSync(path.join(project,'cypress/e2e'),{recursive:true})
@@ -46,10 +46,10 @@ async function call(command,args={}) {
   const value=await response.json();if(!value.ok)throw new Error(value.error);return value.data
 }
 try {
-  const environment={...process.env,USERPROFILE:temporary,CYPRESS_TAURI_AI_HOME:path.join(temporary,'ai'),PATH:path.join(process.env.SystemRoot,'System32'),PYTHONIOENCODING:'gbk'}
-  for(const key of ['CYPRESS_TAURI_NODE','CYPRESS_TAURI_PYTHON','NODE_PATH','NODE_OPTIONS','PYTHONPATH','PYTHONHOME'])delete environment[key]
+  const environment={...process.env,USERPROFILE:temporary,TTT_AI_HOME:path.join(temporary,'ai'),PATH:path.join(process.env.SystemRoot,'System32'),PYTHONIOENCODING:'gbk'}
+  for(const key of ['TTT_NODE','TTT_PYTHON','CYPRESS_TAURI_NODE','CYPRESS_TAURI_PYTHON','NODE_PATH','NODE_OPTIONS','PYTHONPATH','PYTHONHOME'])delete environment[key]
   // Do not provide console pipes to the GUI parent; Pi must create its own stdio.
-  child=spawn(path.join(installation,'cypress-tauri.exe'),[],{cwd:temporary,env:environment,windowsHide:true,stdio:['ignore','ignore','ignore']})
+  child=spawn(path.join(installation,'ttt.exe'),[],{cwd:temporary,env:environment,windowsHide:true,stdio:['ignore','ignore','ignore']})
   child.on('error',error=>output+=error.message)
   let ready=false
   for(let n=0;n<150;n++){if(child.exitCode!==null)break;try{await call('app_info');ready=true;break}catch{await delay(100)}}

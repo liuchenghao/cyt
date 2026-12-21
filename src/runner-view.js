@@ -2,11 +2,15 @@ import { el } from './ui.js'
 import { desktop } from './api.js'
 import { createCertificateSwitch } from './certificate-switch.js'
 import { createArtifactsView } from './artifacts-view.js'
+import metadata from '../package.json'
 
 export function createRunnerView(side, main, certificatePolicy) {
 const brand = el('div', 'brand')
-brand.append(el('div', 'mark', 'C'), el('div', 'brand-name', 'Cypress'))
-const ver = el('span', 'ver', '16.3.0')
+const mark = el('img', 'mark')
+mark.src = new URL('./assets/ttt-icon.png', import.meta.url).href
+mark.alt = 'ttt'
+brand.append(mark, el('div', 'brand-name', 'ttt'))
+const ver = el('span', 'ver', metadata.version)
 brand.append(ver)
 
 const projectHead = el('div', 'side-label')

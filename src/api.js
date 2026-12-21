@@ -19,7 +19,7 @@ async function send(command, args) {
       body: JSON.stringify({ command, args: args ?? {} }),
     })
   } catch {
-    throw new Error('命令通道没有就绪。请等 Cypress Tauri 窗口启动后再刷新。')
+    throw new Error('命令通道没有就绪。请等 ttt 窗口启动后再刷新。')
   }
   const body = await response.json()
   if (!response.ok || !body.ok) throw new Error(body.error || `命令通道响应失败 (${response.status})`)

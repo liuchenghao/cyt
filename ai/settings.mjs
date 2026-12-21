@@ -2,14 +2,21 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { randomUUID } from 'node:crypto'
+import { runtimeEnv } from './runtime-env.mjs'
+
+function dataDirectory() {
+  const current = path.join(os.homedir(), '.ttt')
+  const legacy = path.join(os.homedir(), '.cypress-tauri')
+  return !fs.existsSync(path.join(current, 'ai')) && fs.existsSync(path.join(legacy, 'ai')) ? legacy : current
+}
 
 export const defaultSettings = Object.freeze({
   provider: '', model: '', baseUrl: '', skillPaths: [], apiKey: '', maxOutputTokens: 16384, maxTokensField: 'auto',
-  projectsDirectory: path.join(os.homedir(), '.cypress-tauri', 'projects'),
+  projectsDirectory: path.join(dataDirectory(), 'projects'),
 })
 
 export function aiHome() {
-  return path.resolve(process.env.CYPRESS_TAURI_AI_HOME || path.join(os.homedir(), '.cypress-tauri', 'ai'))
+  return path.resolve(runtimeEnv('AI_HOME') || path.join(dataDirectory(), 'ai'))
 }
 
 export class SettingsStore {

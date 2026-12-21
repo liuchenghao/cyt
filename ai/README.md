@@ -150,7 +150,7 @@ otherwise unused desktop bridge to verify invalid edit rejection, correction, sa
 
 `ai_project_save` consumes a reviewed, validated draft and creates a new directory under
 `destination` (or the settings default). Existing directories are never overwritten. Every
-batch has its own configuration, grouped specification files, and `.cypress-tauri-project.json`
+batch has its own configuration, grouped specification files, and `.ttt-project.json`
 with creation time and source metadata. Project drafts are limited to 50 input files and
 2 MiB of specification content. Unsaved drafts expire on service restart. The UI offers
 opening a saved batch in the runner and preserves the original single-file generation flow
@@ -192,7 +192,7 @@ project, never aggregate IDs or client-supplied summaries; original round ordina
 Missing exports produce a warning and no misleading full aggregate. The report registry retains the
 latest 200 entries; persisted report files remain even when an ID expires or the service restarts.
 
-Generated projects contain self-contained `cypress-tauri/reporting.mjs`, `report-format.mjs` and
+Generated projects contain self-contained `ttt/reporting.mjs`, `report-format.mjs` and
 `output-files.mjs`; config enables official Cypress after:spec/after:run hooks (including interactive
 events) without importing the runner checkout. Older projects can get desktop reports immediately,
 but official Cypress automatic hooks require regenerating a project or integrating the new helper.
@@ -229,7 +229,7 @@ not depend on feedback loading. Metadata summaries are bounded and redact saved/
 are omitted entirely, and passwords, full specifications, overrides and DOM are not logged.
 Audit failures or five-second audit timeouts warn without rewriting/blocking the original command
 result. State and exclusive backups live in
-`$CYPRESS_TAURI_AI_HOME/frontend-feedback/` (default `~/.cypress-tauri/ai/frontend-feedback/`),
+`$TTT_AI_HOME/frontend-feedback/` (default `~/.ttt/ai/frontend-feedback/`),
 with private directory/file permissions. Limits are 500 feedback items, 1000 operation entries,
 30 repair records and 1000 retained backup files. Logs are operational evidence, not test results.
 
@@ -261,13 +261,13 @@ Vite page refresh; installed-binary updating and automatic publishing are not in
 
 ## Settings and authentication
 
-Settings live in `$CYPRESS_TAURI_AI_HOME/settings.json`, defaulting to
-`~/.cypress-tauri/ai/settings.json`; backups live below the same directory. Settings
+Settings live in `$TTT_AI_HOME/settings.json`, defaulting to
+`~/.ttt/ai/settings.json`; backups live below the same directory. Settings
 writes use mode 0600 and atomic rename. The API never returns the stored `apiKey`.
 Fields are `provider`, `model`, `baseUrl`, `apiKey`, `skillPaths` (absolute path array),
 `maxOutputTokens` (custom models, 256–65536, default 16384), `maxTokensField`
 (`auto`, `max_tokens`, `max_completion_tokens`), and
-`projectsDirectory` (default `~/.cypress-tauri/projects`). The settings page supports a directory
+`projectsDirectory` (default `~/.ttt/projects`). The settings page supports a directory
 picker; each batch can override the destination at review time.
 An omitted or blank API key preserves the saved key; set `clearApiKey: true` to remove it.
 Auto token-field compatibility follows the installed Pi provider/URL detection; explicitly select
@@ -282,7 +282,13 @@ may omit `original`, but a supplied original must still match the snapshot exact
 The debug host launches `node` from PATH. The installed macOS app launches its bundled Node 22
 and resources relative to `Contents/Resources/runtime`, independent of the build checkout and shell
 PATH. SDK runtime requires Node >=22.19.0; the packaging scripts pin the supported Node 22.x family.
-`CYPRESS_TAURI_NODE` / `CYPRESS_TAURI_PYTHON` can override absolute executables for diagnosis.
+`TTT_NODE` / `TTT_PYTHON` can override absolute executables for diagnosis.
+The `TTT_*` namespace takes precedence over legacy `CYPRESS_TAURI_*` overrides.
+Fresh installs use `~/.ttt`; an existing `~/.cypress-tauri/ai` data directory remains in use
+when `~/.ttt/ai` does not exist, so settings, credentials and history are not lost.
+Saved projects accept both `.ttt-project.json` and the legacy batch manifest; new projects
+write only the ttt manifest. Official Cypress config/spec paths and `window.Cypress` remain
+unchanged for interoperability.
 The GUI gives the Pi child its own stdin/stdout/stderr pipes, so it does not rely on inherited
 console handles. Stderr is drained concurrently using an 8 KiB in-memory classification window;
 only allowlisted error codes, startup/running phase and exit status reach the UI, not raw SDK
@@ -305,8 +311,8 @@ old EXE still requires rebuilding.
 With `baseUrl`, an OpenAI Chat Completions compatible provider is registered via
 `pi-ai.createProvider` and the coding SDK's `ModelRuntime`. `model` is then required.
 A saved key wins, then existing Pi credentials for the provider or
-`CYPRESS_TAURI_AI_API_KEY` / `OPENAI_API_KEY`. A keyless compatible server receives the
-non-secret placeholder token `cypress-tauri-keyless` required by the OpenAI client.
+`TTT_AI_API_KEY` / `OPENAI_API_KEY`. A keyless compatible server receives the
+non-secret placeholder token `ttt-keyless` required by the OpenAI client.
 Without `baseUrl`, the standard Pi model catalog, auth file/OAuth and environment auth
 are used, with saved provider/model overrides or Pi's default selection. No login UI
 or credential copying is performed by this service.
@@ -338,7 +344,7 @@ plus mock sessions for cancellation/concurrency, stale-source and path protectio
 backup writes, secret handling, discovery and protocol behavior.
 
 For the full desktop bridge + WebView smoke check, build the debug binary, start Vite
-on port 14720, close other Cypress Tauri instances so port 14721 is free, then run
+on port 14720, close other ttt instances so port 14721 is free, then run
 `npm run test:desktop` from a macOS desktop session. This check launches its own app,
 uses a temporary project/settings directory and local model endpoint, verifies
 pause/context/adjust/parser, incremental memory overlays without source writes, restoration,
@@ -378,13 +384,13 @@ runtime and a relocatable Python 3.11.13/Pillow 12.0.0 runtime. It retains third
 files and emits `RUNTIME-MANIFEST.json`; no user settings, credentials, feedback or logs are
 included. Build outputs are ignored under `target/release/bundle/`.
 
-The DMG contains `Cypress Tauri.app` and an Applications shortcut. Drag the application to
+The DMG contains `ttt.app` and an Applications shortcut. Drag the application to
 Applications before launching. This build is arm64, macOS 12+, locally ad-hoc signed and not
 notarized; it does not use a corporate certificate or upload to Apple. Gatekeeper acceptance
 and Intel Macs are not validated. AI endpoints/credentials must be configured separately;
 Chrome/Firefox and official Cypress remain external tools if selected.
 
-Installed examples are copied to `~/.cypress-tauri/examples/kitchen` only when missing; existing
+Installed examples are copied to `~/.ttt/examples/kitchen` only when missing; existing
 projects are not overwritten. Feedback persistence, daily proposals and diff review remain
 available, but installed app source application/rollback is explicitly disabled: changing
 bundle source cannot update the embedded frontend and would invalidate its signature. Apply
@@ -393,7 +399,7 @@ reviewed fixes in the development checkout and rebuild instead.
 For DMG integration verification, close the running test tool after verifying process ownership
 and run `npm run test:dmg`. It mounts the image read-only, verifies its Applications shortcut and
 signature, copies the app to a temporary installation location, then runs the shared integration
-check via `CYPRESS_TAURI_TEST_BINARY`. The app uses temporary HOME/settings, system-only PATH,
+check via `TTT_TEST_BINARY`. The app uses temporary HOME/settings, system-only PATH,
 no Node/Python overrides, a real Pi SDK against local mock SSE, native WebView and actual
 PNG/XMind/report output. The external-browser CLI check retains the real macOS HOME required
 by legacy Chrome helpers, while AI settings remain isolated. It does not claim a real remote

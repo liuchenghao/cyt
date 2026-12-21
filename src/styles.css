@@ -93,15 +93,11 @@ button.text:hover:not(:disabled) { color: var(--ink); background: var(--hover); 
 }
 
 .mark {
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border-radius: 6px;
-  background: #ececec;
-  color: #161616;
-  font-size: 12px;
-  font-weight: 650;
+  width: 32px;
+  height: 32px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
 }
 
 .brand-name { font-size: 14px; font-weight: 560; }

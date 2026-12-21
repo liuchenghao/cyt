@@ -55,8 +55,8 @@ try {
   await writeFile(path.join(project, 'cypress.config.js'), `export default {e2e:{baseUrl:'${endpoint}'}}`)
   await writeFile(path.join(project, spec), original)
   await writeFile(path.join(project, '.agents/skills/smoke/SKILL.md'), '---\nname: smoke\ndescription: 桌面集成测试\n---\n检查页面标题。\n')
-  child = spawn(path.resolve('target/debug/cypress-tauri'), [], {
-    env: { ...process.env, CYPRESS_TAURI_AI_HOME: path.join(temporary, 'ai') }, stdio: ['ignore', 'pipe', 'pipe'],
+  child = spawn(path.resolve('target/debug/ttt'), [], {
+    env: { ...process.env, TTT_AI_HOME: path.join(temporary, 'ai') }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   child.stdout.on('data', data => { output += data })
   child.stderr.on('data', data => { output += data })
@@ -84,7 +84,7 @@ try {
   const savedInfo = await call('open_project', {path:savedBatch.projectPath})
   assert.deepEqual(savedInfo.specs, ['cypress/e2e/page.cy.js'])
   assert.equal(savedInfo.baseUrl, endpoint + '/')
-  assert.equal(JSON.parse(await readFile(path.join(savedBatch.projectPath,'.cypress-tauri-project.json'),'utf8')).source, 'url')
+  assert.equal(JSON.parse(await readFile(path.join(savedBatch.projectPath,'.ttt-project.json'),'utf8')).source, 'url')
   const batchRun = await call('run_specs', {request:{project:savedBatch.projectPath,specs:savedInfo.specs,browser:'webview://tauri',headless:false,keepOpen:true}})
   assert.equal(batchRun.passed, 1, JSON.stringify(batchRun))
   assert.equal(batchRun.failed, 0, JSON.stringify(batchRun))

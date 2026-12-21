@@ -7,11 +7,15 @@ import { outputDirectory, writeNewOutput } from './output-files.mjs'
 
 export function loadSavedProject(project) {
   const root = projectRoot(project)
-  const manifestPath = path.join(root,'.cypress-tauri-project.json')
-  const stat = fs.lstatSync(manifestPath)
+  let manifestPath = path.join(root,'.ttt-project.json')
+  let stat = fs.lstatSync(manifestPath, {throwIfNoEntry:false})
+  if (!stat) {
+    manifestPath = path.join(root,'.cypress-tauri-project.json')
+    stat = fs.lstatSync(manifestPath)
+  }
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 1024*1024) throw new Error('生成项目的批次信息文件无效')
   const manifest = JSON.parse(fs.readFileSync(manifestPath,'utf8'))
-  if (manifest.type !== 'cypress-tauri-generated-project' || !Array.isArray(manifest.files)) throw new Error('当前目录不是本工具生成的批次项目')
+  if (!['ttt-generated-project','cypress-tauri-generated-project'].includes(manifest.type) || !Array.isArray(manifest.files)) throw new Error('当前目录不是本工具生成的批次项目')
   const specs = manifest.files.filter(file=>typeof file==='string' && file.includes('.cy.'))
   if (!specs.length || specs.length>50 || new Set(specs).size!==specs.length) throw new Error('生成项目的规格清单无效')
   const files=specs.map(input=>{const file=readSpec(root,input,true);return {path:file.relative,content:file.original}})

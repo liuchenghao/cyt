@@ -23,12 +23,12 @@ export function missingRuntimeModule(text) {
 export function diagnosticEnvironment(home) {
   return {PATH:process.platform==='win32'?path.join(process.env.SystemRoot || 'C:\\Windows','System32'):'/usr/bin:/bin',
     SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR,TEMP:home,TMP:home,HOME:home,USERPROFILE:home,
-    CYPRESS_TAURI_AI_HOME:path.join(home,'private'),CYPRESS_TAURI_PACKAGED:'1',PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1'}
+    TTT_AI_HOME:path.join(home,'private'),TTT_PACKAGED:'1',PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1'}
 }
 
 // Keep stdin open until settings and logs have replied; spawnSync/EOF does not test the desktop lifecycle.
 export async function probeRuntime({node,directory,namespaced=false,runtimeRelative=false,timeoutMs=30000}) {
-  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-pi-diagnostic-'))
+  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'ttt-pi-diagnostic-'))
   const script=path.join(directory,'ai/service.mjs')
   const launchDirectory=directory
   const entry=runtimeRelative?'ai/service.mjs':namespaced?path.toNamespacedPath(script):script

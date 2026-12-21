@@ -7,7 +7,7 @@ fn analyze(project: &Value) -> Result<(Vec<Value>, Value), String> {
     for file in files {
         let path = file["path"].as_str().ok_or("项目文件路径无效")?;
         if !path.contains(".cy.") { continue; }
-        let cases = cypress_core::describe_spec(file["content"].as_str().ok_or("规格内容无效")?)
+        let cases = ttt_core::describe_spec(file["content"].as_str().ok_or("规格内容无效")?)
             .map_err(|error| format!("{path}: {error}"))?;
         let tests: Vec<String> = cases.iter().map(|case|case.title.clone()).collect();
         checks.push(json!({"path":path,"ok":true,"tests":tests}));

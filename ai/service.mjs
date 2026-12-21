@@ -2,10 +2,11 @@ import { createInterface } from 'node:readline'
 import { existsSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { AiController } from './controller.mjs'
+import { runtimeEnv } from './runtime-env.mjs'
 
 export async function runProtocol({ input = process.stdin, output = process.stdout, createSession, home } = {}) {
   const send = message => output.write(`${JSON.stringify(message)}\n`)
-  const controller = new AiController({ createSession, home, emit: send, scheduleFeedback: !createSession, sourceReadOnly: process.env.CYPRESS_TAURI_PACKAGED === '1' })
+  const controller = new AiController({ createSession, home, emit: send, scheduleFeedback: !createSession, sourceReadOnly: runtimeEnv('PACKAGED') === '1' })
   if (!createSession) { try {controller.getFeedback().start()} catch {console.error('反馈/日志服务启动失败，原有 AI 功能保持可用；请在反馈页重试。')} }
   const pending = new Map()
   const lines = createInterface({ input, crlfDelay: Infinity, terminal: false })

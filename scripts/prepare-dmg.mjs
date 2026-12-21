@@ -32,7 +32,6 @@ export function prepareDmg() {
   verifyRuntimeService(path.join(runtimeDirectory,'bin/node'),runtimeDirectory,cleanEnv)
   const manifest={application:metadata.version,architecture:'arm64',node:process.versions.node,python:'3.11.13',pillow:'12.0.0',nodeSha256:hash(path.join(runtimeDirectory,'bin/node')),pythonSha256:hash(fs.realpathSync(python)),packages}
   fs.writeFileSync(path.join(runtimeDirectory,'RUNTIME-MANIFEST.json'),JSON.stringify(manifest,null,2)+'\n')
-  execFileSync(process.execPath,[path.join(root,'node_modules/@tauri-apps/cli/tauri.js'),'icon',path.join(root,'src-tauri/icons/icon.png'),'--output',path.join(root,'target/dmg-icons')],{cwd:root,stdio:'inherit'})
   console.log(`DMG resources prepared: ${runtimeDirectory}; ${packages.length} runtime packages, no user settings/feedback/logs included`)
 }
 

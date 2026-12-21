@@ -130,8 +130,8 @@ pub(super) fn route_hook(payload: &str) -> String {
   // WKWebView 在后台/非聚焦窗口会节流 CSS 动画帧，element-ui 的淡入过渡
   // （表单校验提示、tooltip popper）会卡在 opacity:0，`be.visible` 判负。
   // 测试环境下禁用过渡/动画，让元素立即到达最终态（真实 Cypress 也默认关动画）。
-  if (!window.__cypressTauriNoAnim) {{
-    window.__cypressTauriNoAnim = true;
+  if (!window.__tttNoAnim) {{
+    window.__tttNoAnim = true;
     var noAnim = document.createElement('style');
     // WKWebView 后台窗口冻结动画时钟：transitionend 永不派发，Vue 过渡类
     // （el-zoom-in-top-enter / el-fade-in-linear-enter 的 opacity:0）卡死。
@@ -149,23 +149,23 @@ pub(super) fn route_hook(payload: &str) -> String {
     ].join('\n');
     (document.head || document.documentElement).appendChild(noAnim);
   }}
-  window.__cypressTauriStubs = {payload};
-  if (window.__cypressTauriHooked) return;
-  window.__cypressTauriHooked = true;
+  window.__tttStubs = {payload};
+  if (window.__tttHooked) return;
+  window.__tttHooked = true;
   function matches(pattern, url) {{
     pattern = String(pattern || '').trim().replace(/^\*\*\/?/, '').replace(/^\*/, '').replace(/\*$/, '');
     return pattern.length > 0 && String(url).indexOf(pattern) !== -1;
   }}
   function take(method, url, body) {{
-    var stubs = window.__cypressTauriStubs || [];
+    var stubs = window.__tttStubs || [];
     method = String(method || 'GET').toUpperCase();
     for (var i = stubs.length - 1; i >= 0; i--) {{
       var stub = stubs[i];
       if (String(stub.method || 'GET').toUpperCase() === method && matches(stub.pattern, url)) {{
         if (stub.alias) {{
           var text = typeof body === 'string' ? body : '';
-          window.__cypressTauriHits = window.__cypressTauriHits || [];
-          window.__cypressTauriHits.push({{ alias: stub.alias, url: String(url || ''), body: text }});
+          window.__tttHits = window.__tttHits || [];
+          window.__tttHits.push({{ alias: stub.alias, url: String(url || ''), body: text }});
         }}
         // query 条件分支：按请求 URL 的 query 参数选分支（与 Chrome CDP 路径一致）。
         // 无分支或无匹配时用 stub 自身的默认 status/body。

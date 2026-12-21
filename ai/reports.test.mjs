@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { ReportStore } from './reports.mjs'
 import { redactReportText } from './report-format.mjs'
-import { writeCypressReport, cypressSummary } from './cypress-report.mjs'
+import { writeTttReport, tttSummary } from './ttt-report.mjs'
 
 function directory(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-reports-test-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return root}
 const result=(status,error=null)=>({spec:'cypress/e2e/test.cy.js',name:'case',status,error})
@@ -124,12 +124,12 @@ test('official Cypress result adapters keep failed/pending tests and produce Mar
     {title:['suite','fail'],state:'failed',attempts:[{error:{message:'actual error <script>'}}]},
     {title:['suite','pending'],state:'pending',attempts:[]},
   ]}
-  const summary=cypressSummary(data,{relative:'cypress/e2e/official.cy.js'})
+  const summary=tttSummary(data,{relative:'cypress/e2e/official.cy.js'})
   assert.equal(summary.passed,1)
   assert.equal(summary.failed,1)
   assert.deepEqual(summary.tests.map(test=>test.status),['passed','failed','pending'])
   assert.equal(summary.tests[0].error,'','successful retry must not be shown as a final error')
-  const output=writeCypressReport(project,data,{relative:'cypress/e2e/official.cy.js'})
+  const output=writeTttReport(project,data,{relative:'cypress/e2e/official.cy.js'})
   assert.ok(fs.existsSync(path.join(output,'report.md')))
   assert.match(fs.readFileSync(path.join(output,'report.html'),'utf8'),/actual error &lt;script&gt;/)
 })

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { projectRoot, runtimeDirectory } from './runtime-resources.mjs'
 import { diagnosticEnvironment, probeRuntime } from '../ai/runtime-diagnostics.mjs'
+import { runtimeEnv } from '../ai/runtime-env.mjs'
 
 const args=process.argv.slice(2)
 const source=args.length===1&&args[0]==='--source'
@@ -15,12 +16,12 @@ const node=source?process.execPath:path.join(directory,process.platform==='win32
 const service=path.join(directory,'ai/service.mjs')
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const report={mode:source?'source':'bundled',platform:process.platform,architecture:process.arch,
-  shellOverrides:{node:Boolean(process.env.CYPRESS_TAURI_NODE),nodeOptions:Boolean(process.env.NODE_OPTIONS),nodePath:Boolean(process.env.NODE_PATH)},
+  shellOverrides:{node:Boolean(runtimeEnv('NODE')),nodeOptions:Boolean(process.env.NODE_OPTIONS),nodePath:Boolean(process.env.NODE_PATH)},
   note:'以普通资源工作目录 + runtime-relative 相对入口检查；normal/namespaced 保留为绝对入口对照',
   nodePresent:fs.existsSync(node),servicePresent:fs.existsSync(service),serviceSha256:null,matchesSource:null,nodeVersion:null,nodeSupported:null,tests:[]}
 if(report.servicePresent){report.serviceSha256=hash(service);report.matchesSource=report.serviceSha256===hash(path.join(projectRoot,'ai/service.mjs'))}
 if(report.nodePresent&&report.servicePresent) {
-  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-node-diagnostic-'))
+  const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'ttt-node-diagnostic-'))
   try {
     const result=spawnSync(node,['--version'],{env:diagnosticEnvironment(temporary),encoding:'utf8',windowsHide:true,timeout:5000,maxBuffer:16384})
     if(/^v\d{1,3}\.\d{1,3}\.\d{1,3}\s*$/.test(result.stdout || '')) {

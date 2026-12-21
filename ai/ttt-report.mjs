@@ -3,7 +3,7 @@ import path from 'node:path'
 import { formatReport } from './report-format.mjs'
 import { outputDirectory, writeNewOutput } from './output-files.mjs'
 
-export function cypressSummary(result, spec) {
+export function tttSummary(result, spec) {
   const runs = Array.isArray(result?.runs) ? result.runs : [{...result,spec}]
   const tests = runs.flatMap(run => (run.tests || []).map(test => {
     const state = test.state || test.attempts?.[test.attempts.length-1]?.state || 'pending'
@@ -18,8 +18,8 @@ export function cypressSummary(result, spec) {
     failed:result?.totalFailed ?? stats.failures ?? tests.filter(test=>test.status==='failed').length,cancelled:false,tests}
 }
 
-export function writeCypressReport(project, result, spec) {
-  const summary = cypressSummary(result,spec)
+export function writeTttReport(project, result, spec) {
+  const summary = tttSummary(result,spec)
   const data = formatReport({project,summary,runId:spec?.relative || 'cypress-run',browser:result?.browserName || 'Cypress',
     durationMs:result?.totalDuration || result?.stats?.duration || 0})
   if (Buffer.byteLength(data.markdown)+Buffer.byteLength(data.document)>4*1024*1024) throw new Error('测试报告超过 4 MiB')
@@ -31,7 +31,7 @@ export function writeCypressReport(project, result, spec) {
 export function attachReports(on, config) {
   const save = (result,spec) => {
     if (!result) return
-    try { writeCypressReport(config.projectRoot,result,spec) }
+    try { writeTttReport(config.projectRoot,result,spec) }
     catch(error) { console.error(`测试结果保持原样，报告生成失败：${error.message}`) }
   }
   on('after:spec',(spec,result)=>{save(result,spec)})

@@ -1,19 +1,19 @@
 [package]
-name = "cypress-tauri"
+name = "ttt"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Tauri shell for the Cypress open/run rewrite"
+description = "ttt desktop test runner"
 
 [lib]
-name = "cypress_tauri"
+name = "ttt"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-cypress-core = { path = "../core" }
+ttt-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2.12", features = [] }

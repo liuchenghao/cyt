@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Cypress Tauri",
+  "productName": "ttt",
   "version": "0.1.0",
-  "identifier": "local.cypress.tauri",
+  "identifier": "local.ttt",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:14720",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Cypress Tauri",
+        "title": "ttt",
         "x": 48,
         "y": 40,
         "width": 960,
@@ -30,7 +30,7 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
-    "icon": ["../target/dmg-icons/icon.icns", "icons/icon.png"],
+    "icon": ["icons/icon.icns", "icons/icon.png"],
     "resources": { "../target/app-runtime/": "runtime/" },
     "macOS": {
       "minimumSystemVersion": "12.0",

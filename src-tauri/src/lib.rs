@@ -33,7 +33,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cypress_core::{
+use ttt_core::{
     browsers, example_project, load_project, probe_browser, run_project, Browser, LiveSession,
     ProjectInfo, RunEvent, RunOptions, Until,
 };
@@ -357,12 +357,12 @@ fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent, run_id: 
 fn stop_browser(state: &AppState) {
     state.stop.store(true, Ordering::Relaxed);
     let pid = state.pid.lock().ok().and_then(|slot| *slot);
-    if let Some(pid) = pid { cypress_core::stop_browser_process(pid); }
+    if let Some(pid) = pid { ttt_core::stop_browser_process(pid); }
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("run") {
-        return Err("用法: cypress-tauri run [--project 目录] [--headed]".into());
+        return Err("用法: ttt run [--project 目录] [--headed]".into());
     }
     let mut project = None;
     let mut headless = true;
@@ -472,5 +472,5 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("启动 Cypress Tauri 失败");
+        .expect("启动 ttt 失败");
 }

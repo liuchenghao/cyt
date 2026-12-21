@@ -382,7 +382,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       if (selectedProject !== project()) throw new Error('项目已改变，请重新生成。')
       activeId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
       sync()
-      const userInstruction = instruction.input.value.trim() || requirementsText || (requestMode === 'update' ? '根据所选依据更新这条用例。' : '根据所选依据生成 Cypress 测试用例。')
+      const userInstruction = instruction.input.value.trim() || requirementsText || (requestMode === 'update' ? '根据所选依据更新这条用例。' : '根据所选依据生成 ttt 测试用例。')
       const common = { id: activeId, sources, project: selectedProject,
         url: sources.includes('link') ? url.input.value.trim() : '', pageContext,
         requirementsText, automationSpecs: automationSelection, instruction: userInstruction }

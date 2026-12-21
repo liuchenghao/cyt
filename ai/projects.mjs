@@ -5,8 +5,8 @@ import { artifactBytes, buildProjectArtifacts } from './project-artifacts.mjs'
 import { fileURLToPath } from 'node:url'
 
 function reportingFiles() {
-  return [['cypress-report.mjs','reporting.mjs'],['report-format.mjs','report-format.mjs'],['output-files.mjs','output-files.mjs']]
-    .map(([input,output])=>({path:`cypress-tauri/${output}`,content:fs.readFileSync(fileURLToPath(new URL(`./${input}`,import.meta.url)),'utf8')}))
+  return [['ttt-report.mjs','reporting.mjs'],['report-format.mjs','report-format.mjs'],['output-files.mjs','output-files.mjs']]
+    .map(([input,output])=>({path:`ttt/${output}`,content:fs.readFileSync(fileURLToPath(new URL(`./${input}`,import.meta.url)),'utf8')}))
 }
 
 const specPath = /^cypress\/e2e\/(?:[^/]+\/)*[^/]+\.cy\.(?:js|jsx|ts|tsx)$/
@@ -56,7 +56,7 @@ export class GeneratedProjectStore {
     const data = {
       projectId, projectName: typeof parsed.projectName === 'string' ? parsed.projectName.trim() : '', summary: parsed.summary,
       baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url,
-      files: [{ path: 'cypress.config.js', content: `import { attachReports } from './cypress-tauri/reporting.mjs'\nexport default { experimentalInteractiveRunEvents: true, e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}', setupNodeEvents(on, config) { attachReports(on, config); return config } } }\n` }, ...specs, ...reportingFiles()],
+      files: [{ path: 'cypress.config.js', content: `import { attachReports } from './ttt/reporting.mjs'\nexport default { experimentalInteractiveRunEvents: true, e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}', setupNodeEvents(on, config) { attachReports(on, config); return config } } }\n` }, ...specs, ...reportingFiles()],
     }
     this.projects.set(projectId, data)
     while (this.projects.size > 100) this.projects.delete(this.projects.keys().next().value)
@@ -123,8 +123,8 @@ export class GeneratedProjectStore {
         fs.writeFileSync(output, artifactBytes(file), { flag: 'wx' })
       }
       const { files, artifacts = [], ...metadata } = project
-      const manifest = { type: 'cypress-tauri-generated-project', ...metadata, projectName: name, files: [...files, ...artifacts].map(file => file.path), createdAt: new Date().toISOString() }
-      fs.writeFileSync(path.join(target, '.cypress-tauri-project.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' })
+      const manifest = { type: 'ttt-generated-project', ...metadata, projectName: name, files: [...files, ...artifacts].map(file => file.path), createdAt: new Date().toISOString() }
+      fs.writeFileSync(path.join(target, '.ttt-project.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' })
     } catch (error) {
       fs.rmSync(target, { recursive: true, force: true })
       throw new Error(`保存生成项目失败：${error.message}`)

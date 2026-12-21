@@ -36,7 +36,7 @@ print(json.dumps({'width':p.width,'height':p.height,'colors':len(p.getcolors(p.w
   assert.ok(result.height>=320&&result.colors>3)
   assert.deepEqual(result.sheets,['操作流程','测试用例'])
   for(const name of ['content.json','content.xml','metadata.json','manifest.json','meta.xml','META-INF/manifest.xml'])assert.ok(result.files.includes(name))
-  const manifest=JSON.parse(fs.readFileSync(path.join(saved.projectPath,'.cypress-tauri-project.json')))
+  const manifest=JSON.parse(fs.readFileSync(path.join(saved.projectPath,'.ttt-project.json')))
   assert.ok(manifest.files.includes('docs/项目流程.png'))
   assert.equal(manifest.artifacts,undefined,'manifest must not embed binary payloads')
 })

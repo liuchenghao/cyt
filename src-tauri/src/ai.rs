@@ -78,12 +78,12 @@ impl AiService {
             if let Some(test_command) = self.test_command.lock().unwrap().take() { command = test_command; }
             #[cfg(test)]
             if let Some(home) = &self.test_home {
-                command.env("CYPRESS_TAURI_AI_HOME", home.join("private")).env("HOME", home).env("USERPROFILE", home)
-                    .env_remove("CYPRESS_TAURI_AI_API_KEY").env_remove("OPENAI_API_KEY");
+                command.env("TTT_AI_HOME", home.join("private")).env("HOME", home).env("USERPROFILE", home)
+                    .env_remove("TTT_AI_API_KEY").env_remove("CYPRESS_TAURI_AI_API_KEY").env_remove("OPENAI_API_KEY");
             }
             let mut child = command
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-                .spawn().map_err(|e| format!("无法启动 Pi AI 运行服务，请检查内置资源或 CYPRESS_TAURI_NODE 设置：{e}"))?;
+                .spawn().map_err(|e| format!("无法启动 Pi AI 运行服务，请检查内置资源或 TTT_NODE 设置：{e}"))?;
             let diagnostics = diagnostics::Diagnostics::capture(child.stderr.take().ok_or("没有 AI 错误通道")?);
             let stdin = child.stdin.take().ok_or("没有 AI 输入通道")?;
             let stdout = child.stdout.take().ok_or("没有 AI 输出通道")?;
@@ -185,7 +185,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
     }
     if matches!(command, "ai_generate" | "ai_adjust") {
         let source = result["updated"].as_str().ok_or("AI 没有返回规格内容")?;
-        let validation = cypress_core::validate_spec(source);
+        let validation = ttt_core::validate_spec(source);
         match validation {
             Ok(tests) => {
                 if command == "ai_generate" {
@@ -205,7 +205,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         for file in files {
             let path = file["path"].as_str().unwrap_or("");
             if path.contains(".cy.") {
-                match cypress_core::validate_spec(file["content"].as_str().unwrap_or("")) {
+                match ttt_core::validate_spec(file["content"].as_str().unwrap_or("")) {
                     Ok(tests) => checks.push(json!({"path":path,"ok":true,"tests":tests})),
                     Err(error) => { ok = false; checks.push(json!({"path":path,"ok":false,"error":error})); }
                 }
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn sdk_process_round_trip_does_not_return_credentials() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let home = std::env::temp_dir().join(format!("cypress-ai-native-{}-{nonce}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("ttt-ai-native-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&home).unwrap();
         let state = AppState {
             stop: Arc::new(AtomicBool::new(false)), control: RunControl::default(),
