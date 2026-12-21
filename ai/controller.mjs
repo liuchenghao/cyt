@@ -9,6 +9,8 @@ import { GeneratedProjectStore, pageUrl } from './projects.mjs'
 import { ReportStore } from './reports.mjs'
 import { loadSavedProject, buildSavedDocuments } from './saved-project-documents.mjs'
 import { modelResponse, outputLimitError } from './model-response.mjs'
+import { ConfigPackageStore } from './config-packages.mjs'
+import { credentialSecrets } from './feedback-safety.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
@@ -78,6 +80,8 @@ function abortable(promise, signal) {
 export class AiController {
   constructor({ home, createSession = createPiSession, emit = () => {}, timeoutMs = 180000, feedbackRoot = fileURLToPath(new URL('..', import.meta.url)), scheduleFeedback = false, sourceReadOnly = false } = {}) {
     this.settings = new SettingsStore(home)
+    fs.mkdirSync(this.settings.home,{recursive:true,mode:0o700})
+    this.configPackages = new ConfigPackageStore(fs.realpathSync(this.settings.home), {settings:()=>this.settings.read(),secrets:()=>credentialSecrets(this.settings.read())})
     this.proposals = new ProposalStore(this.settings.home)
     this.projects = new GeneratedProjectStore()
     this.reports = new ReportStore()
@@ -99,10 +103,18 @@ export class AiController {
     this.sourceReadOnly = sourceReadOnly
   }
 
+  runtimeSettings() {
+    const base=this.settings.read(),profile=this.configPackages.runtime()
+    return {...base,...profile.settings,skillPaths:[...new Set([...base.skillPaths,...profile.skillPaths])],configPrompts:profile.prompts,configRunnerRules:profile.runnerRules}
+  }
+  publicSettings() {
+    const base=this.settings.public(),profile=this.configPackages.runtime()
+    return {...base,...profile.settings,skillPaths:base.skillPaths,configSettingsKeys:Object.keys(profile.settings),configPackage:this.configPackages.list().active,configPackageError:profile.error || ''}
+  }
   getFeedback() {
     if (!this.feedback) {
       fs.mkdirSync(this.settings.home,{recursive:true,mode:0o700})
-      this.feedback = new FeedbackRuntime({home:fs.realpathSync(this.settings.home),settings:this.settings,root:this.feedbackRoot,
+      this.feedback = new FeedbackRuntime({home:fs.realpathSync(this.settings.home),settings:{read:()=>this.runtimeSettings()},root:this.feedbackRoot,
         createSession:this.createSession,emit:this.emit,timeoutMs:this.timeoutMs,isBusy:()=>this.active.size>0,sourceReadOnly:this.sourceReadOnly})
     }
     if(this.scheduleFeedback)this.feedback.start()
@@ -114,11 +126,20 @@ export class AiController {
     const name = command.startsWith('ai_') ? command : `ai_${command}`
     if (name.startsWith('ai_feedback_') || name.startsWith('ai_operation_')) return this.getFeedback().dispatch(name,args)
     if (name === 'ai_workflow_host_state') { this.getFeedback().setHostBusy(args.busy); return {busy:args.busy} }
+    if (['ai_settings_save','ai_config_package_install','ai_config_package_disable','ai_config_package_rollback','ai_config_plugin_toggle'].includes(name) && (this.active.size || this.feedback?.active.size || this.feedback?.hostBusy)) throw new Error('测试或 AI 正在运行，请结束后再更改设置、配置包或插件')
     if (this.feedback?.active.size && ['ai_generate','ai_adjust','ai_project_generate'].includes(name)) throw new Error('前端反馈修复正在进行，请完成或取消后再生成用例')
     switch (name) {
-      case 'ai_settings_get': return this.settings.public()
-      case 'ai_settings_save': return this.settings.save(args.settings || args)
-      case 'ai_skills': return discoverSkills(args.project || process.cwd(), this.settings.read().skillPaths)
+      case 'ai_settings_get': return this.publicSettings()
+      case 'ai_settings_save': this.settings.save(args.settings || args); return this.publicSettings()
+      case 'ai_config_package_list': return this.configPackages.list()
+      case 'ai_config_package_preview': return this.configPackages.preview(args.path)
+      case 'ai_config_package_review': return this.configPackages.reviewInstalled(args.id,args.version)
+      case 'ai_config_package_install': return this.configPackages.install(args.reviewId,args.sha256,args.allowCredentialRouting)
+      case 'ai_config_package_disable': return this.configPackages.disable()
+      case 'ai_config_package_rollback': return this.configPackages.rollback()
+      case 'ai_config_plugin_toggle': return this.configPackages.togglePlugin(args.pluginId,args.enabled)
+      case 'ai_config_package_export': return {content:this.configPackages.exportActive(this.settings.read())}
+      case 'ai_skills': return discoverSkills(args.project || process.cwd(), this.runtimeSettings().skillPaths)
       case 'ai_project_save': return this.projects.save({ ...args, destination: args.destination || this.settings.read().projectsDirectory })
       case 'ai_project_generate': return this.projectGenerate(args, args.id ?? transportId)
       case 'ai_project_update': return this.projects.update(args)
@@ -158,7 +179,7 @@ export class AiController {
     const repairIssues = validateRepairIssues(args)
     if (JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
     const url = evidence.sources.includes('link') ? pageUrl(args.url) : ''
-    const settings = this.settings.read()
+    const settings = this.runtimeSettings()
     const skills = discoverSkills(project, settings.skillPaths)
     const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
       : skills.find(item => item.name === 'code-test-design')
@@ -185,7 +206,7 @@ export class AiController {
         if (value.type === 'message_update' && value.assistantMessageEvent?.type === 'text_delta') event({ type: 'text_delta', text: value.assistantMessageEvent.delta })
         else if (value.type === 'tool_execution_start' || value.type === 'tool_execution_end') event({ type: value.type, toolName: value.toolName, path: value.args?.path, isError: value.isError || false })
       })
-      await abortable(job.session.prompt(projectPrompt({ ...args, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill)), signal)
+      await abortable(job.session.prompt(projectPrompt({ ...args, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill, settings)), signal)
       signal.throwIfAborted()
       const checkFinal = () => modelResponse(job.session, event)
       if (checkFinal()?.stopReason === 'toolUse') {
@@ -248,7 +269,7 @@ export class AiController {
     const sourceOverride = command === 'ai_adjust' && typeof args.sourceOverride === 'string' ? args.sourceOverride : null
     if (sourceOverride !== null && (!sourceOverride.trim() || Buffer.byteLength(sourceOverride) > 1024 * 1024)) throw new Error('当前用例覆盖内容为空或超过 1 MiB')
     const snapshot = sourceOverride === null ? diskSnapshot : { ...diskSnapshot, original: sourceOverride }
-    const settings = this.settings.read()
+    const settings = this.runtimeSettings()
     const skills = discoverSkills(project, settings.skillPaths)
     const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
       : args.skillPath === null ? null : skills.find(item => item.name === 'code-test-design')
@@ -278,7 +299,7 @@ export class AiController {
           event({ type: value.type, toolName: value.toolName, path: value.args?.path, isError: value.isError || false })
         }
       })
-      await abortable(job.session.prompt(proposalPrompt(command, args, snapshot, skill)), signal)
+      await abortable(job.session.prompt(proposalPrompt(command, args, snapshot, skill, settings)), signal)
       signal.throwIfAborted()
       let final = modelResponse(job.session, event)
       // A tool-only turn can end when every pending tool call hits the read guard.

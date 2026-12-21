@@ -456,6 +456,7 @@ pub fn run() {
             run_specs,
             stop_run, pause_run, resume_run,
             feedback_command,
+            ai_config_package_command,
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
             ai_apply, ai_cancel, ai_page_context, ai_page_apply,
             probe_page_url, navigate_test_page, generate_project_documents,

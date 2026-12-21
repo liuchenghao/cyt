@@ -45,6 +45,20 @@ test('frontend-repair proposes from CURRENT edits with tools off, isolated synta
   assert.equal(fs.readdirSync(backupDirectory).length, 2)
 })
 
+test('feedback repair receives package guidance as data without changing tools or source', async t => {
+  const context = fixture(t)
+  const read = context.settings.read
+  context.settings.read = () => ({ ...read(), configPrompts: {system:['PACKAGE_SYSTEM'],feedback:['PACKAGE_FEEDBACK'],generation:['NOT_FOR_FEEDBACK']},configRunnerRules:['STATIC_RULE'] })
+  const entry = await proposal(context)
+  assert.equal(entry.state, 'proposed')
+  const task = JSON.parse(context.sessions[0].prompts[0])
+  assert.deepEqual(task.configuration, {system:['PACKAGE_SYSTEM'],prompt:['PACKAGE_FEEDBACK'],runnerRules:['STATIC_RULE']})
+  assert.equal(context.calls[0].systemPromptOverride.includes('PACKAGE_SYSTEM'), false)
+  assert.deepEqual(context.sessions[0].tools, [])
+  assert.equal(context.sessions[0].agent.beforeToolCall().block, true)
+  assert.equal(fs.readFileSync(source(context), 'utf8'), originalUI)
+})
+
 test('frontend-repair denies non-whitelist paths, model original echoes and client apply injection', async t => {
   const context = fixture(t)
   const snapshots = captureSources(context.root)

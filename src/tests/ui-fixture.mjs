@@ -60,6 +60,7 @@ export const fixture = `
     else if (command === 'ai_feedback_run') { data={id:'repair-1',state:'queued',feedbackIds:__feedbackData.feedback.filter(f=>f.state==='pending').map(f=>f.id),files:[],validation:{syntax:'not-run'},trigger:'manual',createdAt:new Date().toISOString()};__feedbackData.repairs.push(data); }
     else if (command === 'ai_feedback_cancel') { __feedbackData.repairs.filter(r=>['queued','running'].includes(r.state)).forEach(r=>r.state='cancelled');data={cancelled:['repair-1']}; }
     else if (command === 'ai_feedback_apply' || command === 'ai_feedback_rollback') { data=__feedbackData.repairs.find(r=>r.id===args.repairId);data.state=command==='ai_feedback_apply'?'applied':'rolled-back'; }
+    else if (command === 'ai_config_package_list') data={active:null,previous:null,canRollback:false,installed:[]};
     else if (command === 'ai_settings_get') data = window.__settings;
     else if (command === 'ai_settings_save') data = {...window.__settings, ...args.settings, hasApiKey: true};
     else if (command === 'ai_skills') data = [{name: 'code-test-design', path: '/skills/SKILL.md', description: '生成测试'}];

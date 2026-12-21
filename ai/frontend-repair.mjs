@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { sha256, checkedPath, privateDirectory, atomicPrivateWrite, privateRead, abortable, credentialSecrets } from './feedback-safety.mjs'
+import { configurationGuidance } from './pi-session.mjs'
 import { captureSources, readSource, readSkill, sourcePath, boundedSource, parseChanges, validateChanges } from './frontend-validation.mjs'
 
 export const FRONTEND_SYSTEM_PROMPT = `You propose a minimal reviewable repair to the selected ttt source workspace. Return exactly one JSON object {"summary":"bounded review summary","changes":[{"path":"an existing supplied whitelist path","updated":"complete updated file"}]}.
@@ -38,7 +39,7 @@ export class FrontendRepair {
       if (typeof job.session.setActiveToolsByName !== 'function') throw new Error('Session cannot disable model tools')
       job.session.setActiveToolsByName([])
       if (job.session.agent) job.session.agent.beforeToolCall = () => ({ block: true, reason: 'Frontend repair tools are disabled', terminate: true })
-      await abortable(job.session.prompt(JSON.stringify({ task: 'reviewable ttt application repair proposal', operations: this.store.listOperations({limit:100}).operations, feedback: feedback.map(({ id, title, text, source }) => ({ id, title, text, source })), skill: { path: '.agents/skills/frontend-feedback-fix/SKILL.md', content: skill }, sources: snapshots.map(({ path, original }) => ({ path, content: original })) })), signal)
+      await abortable(job.session.prompt(JSON.stringify({ task: 'reviewable ttt application repair proposal', configuration: configurationGuidance(settings, 'feedback'), operations: this.store.listOperations({limit:100}).operations, feedback: feedback.map(({ id, title, text, source }) => ({ id, title, text, source })), skill: { path: '.agents/skills/frontend-feedback-fix/SKILL.md', content: skill }, sources: snapshots.map(({ path, original }) => ({ path, content: original })) })), signal)
       signal.throwIfAborted()
       let final = [...(job.session.messages || [])].reverse().find(item => item.role === 'assistant')
       if (final && ['error', 'aborted', 'toolUse'].includes(final.stopReason)) throw new Error('Frontend model did not finish a valid text proposal')

@@ -1,0 +1,45 @@
+{
+  "format": "ttt.config-package",
+  "schemaVersion": 1,
+  "id": "team-smoke",
+  "version": "1.0.0",
+  "name": "团队冒烟规则",
+  "description": "本地声明式配置包示例。只改变后续 AI 草案设计，不执行包内代码或自动运行测试。",
+  "settings": {
+    "maxOutputTokens": 8192,
+    "maxTokensField": "auto"
+  },
+  "prompts": {
+    "system": "使用简洁中文；证据不足时明确列出待确认项。",
+    "generation": "先覆盖主要业务路径，再补充失败、空数据和权限边界。",
+    "feedback": "说明最小修改及人工验收步骤，不改变审批与安全边界。"
+  },
+  "runnerRules": [
+    "生成静态 Cypress 子集，不使用运行器未支持的回调或插件命令。",
+    "保留明确的业务断言，不能通过跳过测试或削弱预期掩盖失败。"
+  ],
+  "skills": [
+    {
+      "id": "team-test-design",
+      "content": "---\nname: team-test-design\ndescription: 根据已选证据设计团队测试草案\n---\n# 团队测试设计\n仅使用已选证据。输出可审阅的测试草案，包含正常、失败与边界场景。证据不足时说明限制；不要执行代码或直接写入项目。遵循宿主约定的 JSON 输出格式。"
+    }
+  ],
+  "plugins": [
+    {
+      "id": "smoke-design",
+      "version": "1.0.0",
+      "name": "冒烟设计插件",
+      "description": "可独立停用。为 AI 草案补充冒烟设计提示和可选 Skill；不扩展实际 runner 命令。",
+      "prompts": {
+        "generation": "优先设计少量、稳定、能发现核心业务故障的冒烟用例。"
+      },
+      "runnerRules": ["每条冒烟用例包含可验证的业务结果，不只访问页面。"],
+      "skills": [
+        {
+          "id": "smoke-checklist",
+          "content": "---\nname: smoke-checklist\ndescription: 核心流程的冒烟测试设计\n---\n# 冒烟测试\n从已确认的业务证据中选择关键流程，为每条流程保留稳定且明确的断言。按宿主格式返回供审阅的草案，不执行代码。"
+        }
+      ]
+    }
+  ]
+}

@@ -149,6 +149,9 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
     if matches!(command,"ai_feedback_run"|"ai_feedback_apply"|"ai_feedback_rollback") && state.running.load(Ordering::SeqCst) {
         return Err("测试正在运行，请结束后再处理或应用前端反馈修复".into());
     }
+    if matches!(command,"ai_settings_save"|"ai_config_package_install"|"ai_config_package_disable"|"ai_config_package_rollback"|"ai_config_plugin_toggle") && state.running.load(Ordering::SeqCst) {
+        return Err("测试正在运行，请结束后再更改设置、配置包或插件".into());
+    }
     if command == "ai_project_prepare" {
         let id=args["projectId"].as_str().ok_or("缺少项目提案 ID")?;
         let result=prepare_project(state,id)?;
@@ -223,6 +226,13 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
     Ok(result)
 }
 
+#[tauri::command]
+pub(super) async fn ai_config_package_command(state: State<'_, Arc<AppState>>, command: String, request: Value) -> Reply {
+    if !matches!(command.as_str(),"ai_config_package_list"|"ai_config_package_preview"|"ai_config_package_review"|"ai_config_package_install"|"ai_config_package_disable"|"ai_config_package_rollback"|"ai_config_plugin_toggle"|"ai_config_package_export") {return Err("未知配置包命令".into());}
+    let state=Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || ai_dispatch(&state,&command,request)).await.map_err(|e|e.to_string())?
+}
+
 async fn request(state: Arc<AppState>, command: &'static str, args: Value) -> Reply {
     tauri::async_runtime::spawn_blocking(move || ai_dispatch(&state, command, args))
         .await.map_err(|e| e.to_string())?
@@ -270,6 +280,14 @@ mod tests {
         assert_eq!(response["hasApiKey"], json!(false), "native smoke must use an isolated private home");
         let second = ai_dispatch(&state, "ai_settings_get", json!({})).unwrap();
         assert_eq!(response, second);
+        let config = ai_dispatch(&state, "ai_config_package_list", json!({})).unwrap();
+        assert!(config["active"].is_null());
+        assert_eq!(config["installed"], json!([]));
+        state.running.store(true, Ordering::SeqCst);
+        for command in ["ai_settings_save", "ai_config_package_install", "ai_config_package_disable", "ai_config_package_rollback", "ai_config_plugin_toggle"] {
+            assert!(ai_dispatch(&state, command, json!({})).unwrap_err().contains("测试正在运行"));
+        }
+        state.running.store(false, Ordering::SeqCst);
         {
             let mut slot = state.ai.process.lock().unwrap();
             let process = slot.as_mut().unwrap();

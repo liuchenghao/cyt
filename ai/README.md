@@ -261,6 +261,38 @@ Installed apps cannot replace their embedded JavaScript or Rust at runtime. The 
 
 Reviewed `src/styles.css` / `src/workspace.css` proposals can also be applied as a persistent user-data CSS overlay in the installed app when their original stylesheet hashes match its bundled source. The overlay rejects `@import`, `url()`, escaped rules and code-loading constructs, does not change application files, and can be rolled back. It applies only the CSS files in that proposal; any JavaScript or Rust changes still require rebuilding. A source checkout must be selected before generating proposals so Rust and runner snapshots are available.
 
+## Versioned configuration packages and declarative plugins
+
+The settings page imports local `ttt.config-package` schema-1 JSON. Preview returns a bounded
+in-memory review ID, SHA256, exact contents and the prior package/diff. Only explicit confirmation
+activates that stored snapshot. Changing provider/base URL needs a separate credential-routing
+acknowledgment. Same id/version cannot be overwritten by different content; old versions must be
+reviewed again before activation. Plugin toggles, disable and stepwise rollback retain up to 20 prior
+states, including the initial default. Test/model busy states reject settings and package mutations.
+The settings form is locked throughout package changes and settings refresh.
+
+Packages add only allowlisted non-sensitive settings, declared Skill files, and prompt/generation-rule
+data. Enabled plugins append the same kinds of data in declaration order. They do not execute JS,
+load Pi extensions, grant model tools or bypass runner parsing, source approvals or assertions.
+The immutable system boundary remains authoritative. Unlisted on-disk Skill files are not discovered.
+Base settings/keys/private paths remain intact; package overrides are shown as disabled fields.
+Exports omit API Key/path fields and reject known credentials even when JSON escaping is required.
+Author-supplied private text still needs manual review before sharing. Export preserves package
+content, not local plugin-toggle history. No active package exports only safe base-setting fields.
+
+Records live under `$TTT_AI_HOME/config-packages/`, with private permissions, symlink guards,
+SHA256 record checks, at most 100 valid versions, a 1 MiB package limit and bounded context/Skills.
+Invalid active records stop loading and show a warning; explicit disable can restore base settings.
+These are integrity checks, not publisher signatures or a plugin market/automatic app updater.
+The current source must be rebuilt to add this entry to an installed app.
+
+Public commands are `ai_config_package_list`, `ai_config_package_preview({path})`,
+`ai_config_package_review({id,version})`, `ai_config_package_install({reviewId,sha256,allowCredentialRouting})`,
+`ai_config_package_disable`, `ai_config_package_rollback`, `ai_config_plugin_toggle({pluginId,enabled})`
+and `ai_config_package_export`. Desktop calls go through the allowlisted
+`ai_config_package_command` Tauri bridge. See [CONFIG_PACKAGES.md](../CONFIG_PACKAGES.md) and
+[team-smoke.json](../examples/config-packages/team-smoke.json) for the complete authoring contract.
+
 ## Settings and authentication
 
 Settings live in `$TTT_AI_HOME/settings.json`, defaulting to

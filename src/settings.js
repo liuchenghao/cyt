@@ -1,6 +1,7 @@
 import { call, desktop } from './api.js'
 import { open } from '@tauri-apps/plugin-dialog'
 import { el, button, field, notice, option } from './ui.js'
+import { createConfigPackages } from './config-packages.js'
 
 export function createSettings({ onSaved }) {
   const root = el('section', 'workspace-view settings-view')
@@ -38,14 +39,34 @@ export function createSettings({ onSaved }) {
   const save = button('保存设置', null, 'primary')
   save.type = 'submit'
   const feedback = notice()
-  form.append(provider.wrapper, model.wrapper, baseUrl.wrapper, maxOutput.wrapper, tokenWrapper, apiKey.wrapper, keyHint,
+  const overrideHint = el('p', 'muted')
+  form.append(overrideHint, provider.wrapper, model.wrapper, baseUrl.wrapper, maxOutput.wrapper, tokenWrapper, apiKey.wrapper, keyHint,
     clearLabel, skills.wrapper, directory.wrapper, pick, save, feedback.node)
   root.append(heading, form)
   let dirty = false
   let loaded = false
+  let managedKeys = new Set()
+  let settingsBusy = false, configBusy = false
+  const packages = createConfigPackages({ canChange: () => !dirty && !settingsBusy, onBusyChange(value) { configBusy = value; syncDisabled() }, async onChanged() {
+    loaded = false
+    try {
+      const value = await call('ai_settings_get')
+      if (dirty) feedback.set('配置状态已切换；填写中的设置已保留，请核对后保存。')
+      else { render(value); loaded = true }
+      onSaved()
+    } catch (error) { feedback.set(`配置状态已切换，但设置刷新失败：${error}。请刷新或重新打开设置页。`, 'bad') }
+  } })
+  root.append(packages.root)
   form.addEventListener('input', () => { dirty = true })
 
+  function syncDisabled() {
+    for (const input of form.querySelectorAll('input, select, textarea, button')) input.disabled = settingsBusy || configBusy
+    for (const [key, input] of [['provider',provider.input],['model',model.input],['baseUrl',baseUrl.input],['maxOutputTokens',maxOutput.input],['maxTokensField',tokenField]]) if (managedKeys.has(key)) input.disabled = true
+  }
   function render(settings) {
+    managedKeys = new Set(settings.configSettingsKeys || [])
+    syncDisabled()
+    overrideHint.textContent = settings.configPackageError || (managedKeys.size ? `配置包覆盖：${[...managedKeys].join('、')}。这些字段由包管理；停用配置包后可编辑本机基础值。密钥和私有路径不由包管理。` : '')
     provider.input.value = settings.provider || ''
     model.input.value = settings.model || ''
     baseUrl.input.value = settings.baseUrl || ''
@@ -62,20 +83,22 @@ export function createSettings({ onSaved }) {
   }
 
   async function load() {
+    await packages.load()
     if (loaded || dirty) return
-    save.disabled = true
+    settingsBusy = true; syncDisabled()
     feedback.set('正在读取设置…')
     try {
       render(await call('ai_settings_get'))
       loaded = true
       feedback.set()
     } catch (error) { feedback.set(error, 'bad') }
-    finally { save.disabled = false }
+    finally { settingsBusy = false; syncDisabled() }
   }
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
-    save.disabled = true
+    if (settingsBusy || configBusy) return
+    settingsBusy = true; syncDisabled()
     feedback.set('正在保存…')
     const settings = {
       provider: provider.input.value.trim(),
@@ -87,6 +110,7 @@ export function createSettings({ onSaved }) {
       clearApiKey: clearKey.checked,
       projectsDirectory: directory.input.value.trim(),
     }
+    for (const key of managedKeys) delete settings[key]
     if (apiKey.input.value.trim()) settings.apiKey = apiKey.input.value.trim()
     try {
       render(await call('ai_settings_save', { settings }))
@@ -94,7 +118,7 @@ export function createSettings({ onSaved }) {
       feedback.set('设置已保存', 'ok')
       onSaved()
     } catch (error) { feedback.set(error, 'bad') }
-    finally { save.disabled = false }
+    finally { settingsBusy = false; syncDisabled() }
   })
 
   return { root, load }
