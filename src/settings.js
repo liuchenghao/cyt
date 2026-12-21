@@ -8,8 +8,19 @@ export function createSettings({ onSaved }) {
   root.hidden = true
   const heading = el('header', 'view-heading')
   heading.append(el('h1', null, '设置'), el('p', 'muted', '配置 Pi 模型、兼容接口和 Skill 搜索目录。'))
+  const cards = el('div', 'settings-cards')
   const form = el('form', 'settings-form card')
-  const provider = field('Provider', { placeholder: '例如 openai、anthropic' })
+  const provider = { wrapper: el('div', 'form-field settings-provider'), input: el('select', 'settings-provider-select') }
+  provider.input.id = 'settings-provider'
+  provider.input.setAttribute('aria-label', '模型提供商')
+  const providerLabel = el('label', null, '模型提供商')
+  providerLabel.htmlFor = provider.input.id
+  const providerChoices = [
+    ['', '自动（使用 Pi 默认提供商）'], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['google', 'Google Gemini'],
+    ['deepseek', 'DeepSeek'], ['moonshotai', 'Moonshot AI（Kimi）'], ['kimi-coding', 'Kimi Coding'], ['openai-codex', 'OpenAI Codex'],
+    ['qwen-token-plan-cn', '通义千问（中国区编程套餐）'], ['minimax-cn', 'MiniMax（中国区）'], ['zai-coding-cn', '智谱（中国区编程套餐）'],
+    ['openrouter', 'OpenRouter'], ['azure', 'Azure OpenAI'], ['xai', 'xAI'], ['ttt-custom', '自定义 OpenAI 兼容接口'],
+  ]
   const model = field('模型', { placeholder: '模型 ID' })
   const baseUrl = field('API Base URL（可选）', { type: 'url', placeholder: 'https://api.example.com/v1' })
   const maxOutput = field('模型输出 Token 上限（兼容接口）', { type: 'number', placeholder: '16384' })
@@ -38,11 +49,17 @@ export function createSettings({ onSaved }) {
   })
   const save = button('保存设置', null, 'primary')
   save.type = 'submit'
+  const providerHeading = el('div', 'settings-field-heading')
+  providerHeading.append(providerLabel, save)
+  provider.wrapper.append(providerHeading, provider.input)
+  const directoryRow = el('div', 'settings-directory-row')
+  directoryRow.append(directory.wrapper, pick)
   const feedback = notice()
   const overrideHint = el('p', 'muted')
   form.append(overrideHint, provider.wrapper, model.wrapper, baseUrl.wrapper, maxOutput.wrapper, tokenWrapper, apiKey.wrapper, keyHint,
-    clearLabel, skills.wrapper, directory.wrapper, pick, save, feedback.node)
-  root.append(heading, form)
+    clearLabel, skills.wrapper, directoryRow, feedback.node)
+  cards.append(form)
+  root.append(heading, cards)
   let dirty = false
   let loaded = false
   let managedKeys = new Set()
@@ -56,7 +73,7 @@ export function createSettings({ onSaved }) {
       onSaved()
     } catch (error) { feedback.set(`配置状态已切换，但设置刷新失败：${error}。请刷新或重新打开设置页。`, 'bad') }
   } })
-  root.append(packages.root)
+  cards.append(packages.root)
   form.addEventListener('input', () => { dirty = true })
 
   function syncDisabled() {
@@ -67,7 +84,10 @@ export function createSettings({ onSaved }) {
     managedKeys = new Set(settings.configSettingsKeys || [])
     syncDisabled()
     overrideHint.textContent = settings.configPackageError || (managedKeys.size ? `配置包覆盖：${[...managedKeys].join('、')}。这些字段由包管理；停用配置包后可编辑本机基础值。密钥和私有路径不由包管理。` : '')
-    provider.input.value = settings.provider || ''
+    const selectedProvider = settings.provider || ''
+    provider.input.replaceChildren(...providerChoices.map(([id, label]) => option(id, label)))
+    if (!providerChoices.some(([id]) => id === selectedProvider)) provider.input.append(option(selectedProvider, `已保存的提供商（${selectedProvider}）`))
+    provider.input.value = selectedProvider
     model.input.value = settings.model || ''
     baseUrl.input.value = settings.baseUrl || ''
     maxOutput.input.value = String(settings.maxOutputTokens || 16384)
