@@ -57,10 +57,20 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .feedback-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
 .feedback-repair { padding: 10px 0; border-top: 1px solid var(--line); }
 .feedback-repair > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
-.operation-logs-view .stream-output { max-height: none; }
+.operation-logs-view { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: hidden; }
+.operation-logs-view > .view-heading, .operation-logs-view > .log-controls, .operation-logs-view > .form-notice { flex: 0 0 auto; margin: 0; }
+.operation-logs-view > .form-notice { max-height: min(64px, 6vh); overflow: auto; }
+.log-controls { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.log-controls > .log-tabs { margin: 0; }
+.log-history { display: flex; flex-direction: column; flex: 1; gap: 8px; padding: 12px; min-height: 0; overflow: hidden; }
+.log-history > .muted, .log-history > .log-pagination { flex: 0 0 auto; }
+.log-entries { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.log-entries:focus-visible { outline: 1px solid var(--run); outline-offset: 2px; }
+.operation-logs-view .stream-output { max-height: none; overflow: visible; }
 .log-tabs { margin-bottom: 14px; }
 .log-tabs .active { color: var(--ink); background: rgba(174, 184, 240, 0.1); }
 .log-pagination { justify-content: center; margin-top: 16px; }
+.log-history > .log-pagination { margin-top: 0; }
 .log-pagination > span { text-align: center; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .settings-form > button, .ai-form > button { justify-self: start; }
@@ -80,6 +90,11 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .generation-heading, .generation-instruction-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .generation-instruction-heading > label { color: var(--muted); font-size: 13px; }
 .generation-instruction-heading .actions { flex-shrink: 0; }
+.generation-requirements-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.generation-requirements-heading > label { flex: 0 0 auto; color: var(--muted); }
+.generation-upload { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.generation-upload > button, .generation-upload > span:first-child { flex: 0 0 auto; }
+.generation-file-name { max-width: 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-editor > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .source-editor > summary::before { content: '▸'; flex: 0 0 auto; }
 .source-editor[open] > summary::before { content: '▾'; }
@@ -121,6 +136,12 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .project-proposal { display: block; }
 .project-review-content, .project-files { display: grid; gap: 14px; }
 .project-review-content > button { justify-self: start; }
+.project-destination { min-width: 0; }
+.project-destination-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 10px; }
+.project-destination-heading > label { color: var(--muted); white-space: nowrap; }
+.project-destination-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.project-destination-row > input { flex: 1; min-width: 0; }
+.project-destination-row > button { flex: 0 0 auto; }
 
 @media (max-width: 800px) {
   .form-inline, .generation-instruction-heading { flex-wrap: wrap; }

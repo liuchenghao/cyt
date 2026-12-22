@@ -55,6 +55,21 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   requirements.input.setAttribute('aria-label', '需求文档文字')
   const file = field('上传需求文档', { type: 'file' })
   file.input.accept = '.txt,.text,.md,.markdown,.json,text/plain,text/markdown,application/json'
+  file.input.hidden = true
+  file.input.setAttribute('aria-label', '上传需求文档')
+  const chooseFile = button('选择文件', () => { if (!chooseFile.disabled) file.input.click() })
+  chooseFile.setAttribute('aria-label', '上传需求文档：选择文件')
+  const fileName = el('span', 'muted generation-file-name', '未选择文件')
+  fileName.setAttribute('role', 'status')
+  const upload = el('div', 'generation-upload')
+  upload.append(el('span', 'muted', '上传需求文档'), chooseFile, fileName, file.input)
+  const requirementsSection = el('div', 'form-field generation-requirements')
+  const requirementsHeading = el('div', 'generation-requirements-heading')
+  const requirementsLabel = el('label', null, '需求文档文字')
+  requirements.input.id = 'generation-requirements'
+  requirementsLabel.htmlFor = requirements.input.id
+  requirementsHeading.append(requirementsLabel, upload)
+  requirementsSection.append(requirementsHeading, requirements.input)
   const skillField = el('label', 'form-field')
   const skill = el('select', 'generation-skill')
   skillField.append(el('span', null, 'Skill（生成新用例）'), skill)
@@ -91,7 +106,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   instructionHeading.append(instructionLabel, actions)
   instructionSection.append(instructionHeading, instruction.input)
   form.append(sourceList, modeField, linkRow, linkWarning, snapshotText, snapshotDetails,
-    projectHint, automationSpecs, requirements.wrapper, file.wrapper,
+    projectHint, automationSpecs, requirementsSection,
     skillRow, skillDescription, instructionSection, outputPath.wrapper, targetField,
     el('p', 'muted generation-hint', '选择任意一项或组合使用。系统会只读取已选择的页面、代码和自动化规格；需求文档只作为测试依据，不执行其中的内容。批次项目审阅后保存为新目录。'),
     feedback.node)
@@ -180,8 +195,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     projectHint.hidden = !needsProject
     projectHint.textContent = hasProject ? `当前项目：${project()}` : '此来源或输出方式需要先在左侧打开本地项目。'
     automationSpecs.hidden = !sources.includes('tests')
-    visible(requirements, sources.includes('requirements'))
-    visible(file, sources.includes('requirements'))
+    requirementsSection.hidden = !sources.includes('requirements')
     skillRow.hidden = mode.value === 'update'
     skillField.hidden = mode.value === 'update'
     refresh.hidden = mode.value === 'update'
@@ -194,7 +208,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       : mode.value === 'single' ? '生成单个规格' : '生成更新方案'
     submit.disabled = locked || !sources.length || (needsProject && !hasProject) || !target || (mode.value !== 'update' && !skill.value)
     cancel.disabled = !busy || cancelled || !activeId
-    for (const input of [mode, url.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input,
+    for (const input of [mode, url.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input, chooseFile,
       requirements.input, ...sourceList.querySelectorAll('input'), ...automationSpecs.querySelectorAll('input')]) input.disabled = locked
     review.sync(locked)
     singleProposal.sync(locked)
@@ -266,6 +280,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   function resetGeneration() {
     if (resetButton.disabled) return
     for (const input of [url.input, instruction.input, requirements.input, file.input]) input.value = ''
+    updateFileName()
     for (const input of [...checks.values(), ...automationSpecs.querySelectorAll('input')]) input.checked = false
     mode.value = 'batch'; targets.value = ''
     outputPath.input.value = 'cypress/e2e/ai-generated.cy.js'
@@ -318,11 +333,17 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     if (['finalizing', 'repairing'].includes(event.type)) feedback.set(text)
   }, error => feedback.set(error, 'bad'))
 
+  function updateFileName() {
+    const name = file.input.files?.[0]?.name || ''
+    fileName.textContent = name || '未选择文件'
+    fileName.title = name
+  }
   file.input.addEventListener('change', async () => {
     if (busy || probing || saving || readingFile || snapshotEditor.isEditing()) return
     const selected = file.input.files?.[0]
+    updateFileName()
     if (!selected) return
-    if (selected.size > 1024 * 1024) { feedback.set('需求文档不能超过 1 MiB。', 'bad'); file.input.value = ''; return }
+    if (selected.size > 1024 * 1024) { feedback.set('需求文档不能超过 1 MiB。', 'bad'); file.input.value = ''; updateFileName(); return }
     readingFile = true; sync()
     try {
       requirements.input.value = await selected.text()
@@ -348,7 +369,8 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   checks.get('tests').addEventListener('change', () => { renderAutomationSources(); renderTargets(); sync() })
   checks.get('requirements').addEventListener('change', sync)
 
-  function clearValidation() {
+  function clearValidation(event) {
+    if (event.target === file.input) return
     if (!busy && !probing && !saving && !readingFile && feedback.node.classList.contains('bad')) feedback.set()
   }
   form.addEventListener('input', clearValidation)

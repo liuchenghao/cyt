@@ -25,19 +25,20 @@ export function createOperationLogs({onReview=()=>{}}={}) {
     node.setAttribute('role','tab');node.setAttribute('aria-controls','log-records')
     tabButtons.set(kind,node);tabs.append(node)
   }
-  const toolbar=el('div','actions card')
+  const toolbar=el('div','actions')
   const refresh=button('刷新日志',()=>load())
-  const feedback=notice();toolbar.append(refresh,feedback.node)
-  const history=el('section','card');history.id='log-records';history.setAttribute('role','tabpanel')
+  const feedback=notice();toolbar.append(refresh)
+  const controls=el('div','log-controls');controls.append(tabs,toolbar)
+  const history=el('section','card log-history');history.id='log-records';history.setAttribute('role','tabpanel')
   const logPath=el('p','muted')
-  const logText=el('div','log-entries')
+  const logText=el('div','log-entries');logText.tabIndex=0
   const pager=el('nav','actions log-pagination');pager.setAttribute('aria-label','日志分页')
   const first=button('首页',()=>load(1)),previous=button('上一页',()=>load(pages.get(active).page-1))
   const next=button('下一页',()=>load(pages.get(active).page+1)),last=button('末页',()=>load(pages.get(active).totalPages))
   const count=el('span','muted');count.setAttribute('role','status')
   pager.append(first,previous,count,next,last)
   history.append(logPath,logText,pager)
-  root.append(heading,tabs,toolbar,history)
+  root.append(heading,controls,feedback.node,history)
 
   function sync() {
     const current=pages.get(active)
@@ -70,6 +71,7 @@ export function createOperationLogs({onReview=()=>{}}={}) {
       logText.append(row)
     }
     if(!current.entries.length)logText.append(el('p','muted',`尚无${labels[active]}。`))
+    logText.scrollTop=0
     sync()
   }
   function select(kind) {

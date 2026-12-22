@@ -15,10 +15,15 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   const artifacts = createArtifactsView('项目文档与流程图')
   artifacts.root.open = true
   const name = field('本批次项目名称')
-  const destination = field('项目保存目录', { placeholder: '在此目录下为本批次新建独立项目文件夹' })
+  const destination = { wrapper: el('div', 'form-field project-destination'), input: el('input') }
+  destination.input.id = 'project-save-directory'
+  destination.input.type = 'text'
+  destination.input.placeholder = '在此目录下为本批次新建独立项目文件夹'
+  const destinationLabel = el('label', null, '项目保存目录')
+  destinationLabel.htmlFor = destination.input.id
   const pick = button('选择保存目录', async () => {
     try {
-      if (!desktop) return feedback.set('浏览器模式请在上方填写绝对目录路径。')
+      if (!desktop) return feedback.set('浏览器模式请在左侧填写绝对目录路径。')
       const selected = await open({ directory: true, multiple: false, defaultPath: destination.input.value || undefined })
       if (typeof selected === 'string') destination.input.value = selected
     } catch (error) { feedback.set(error, 'bad') }
@@ -44,7 +49,12 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   const feedback = notice()
   const actions = el('div', 'actions')
   actions.append(save, prepare, repair, openProject)
-  body.append(summary, validation, files, artifacts.root, name.wrapper, destination.wrapper, pick, actions, feedback.node)
+  const heading = el('div', 'project-destination-heading')
+  heading.append(destinationLabel, actions)
+  const directoryRow = el('div', 'project-destination-row')
+  directoryRow.append(destination.input, pick)
+  destination.wrapper.append(heading, directoryRow)
+  body.append(summary, validation, files, artifacts.root, name.wrapper, destination.wrapper, feedback.node)
   root.append(body)
   let proposal = null
   let savedPath = ''
