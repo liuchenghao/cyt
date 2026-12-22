@@ -69,6 +69,9 @@ test('repeated length cutoff stops after one recovery and retains no partial pro
   await assert.rejects(controller.dispatch('ai_project_generate',args),/输出达到长度限制.*已尝试一次/)
   assert.equal(session.messages.length,2)
   assert.equal(controller.projects.projects.size,0)
+  assert.equal(controller.continuations.size,1,'only a manual continuation checkpoint is retained; no partial project is saved')
+  assert.equal(session.disposed,false)
+  controller.cancel()
   assert.equal(session.disposed,true)
 })
 

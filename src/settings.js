@@ -25,6 +25,10 @@ export function createSettings({ onSaved }) {
   const baseUrl = field('API Base URL（可选）', { type: 'url', placeholder: 'https://api.example.com/v1' })
   const maxOutput = field('模型输出 Token 上限（兼容接口）', { type: 'number', placeholder: '16384' })
   maxOutput.input.min = '256'; maxOutput.input.max = '65536'; maxOutput.input.step = '1'
+  const requestTimeout = field('AI 请求超时（秒）', {type:'number',placeholder:'300'})
+  requestTimeout.input.min='30';requestTimeout.input.max='540';requestTimeout.input.step='1'
+  requestTimeout.input.setAttribute('aria-label','AI 请求超时（秒）')
+  const timeoutHint = el('p','muted','默认300秒，范围30–540秒。超时后可手动重试或继续；继续沿用原任务证据，不自动重新读取项目。')
   const tokenField = el('select')
   tokenField.setAttribute('aria-label','输出 Token 参数兼容方式')
   tokenField.append(option('auto','自动（跟随接口兼容检测）'),option('max_tokens','max_tokens'),option('max_completion_tokens','max_completion_tokens'))
@@ -56,7 +60,7 @@ export function createSettings({ onSaved }) {
   directoryRow.append(directory.wrapper, pick)
   const feedback = notice()
   const overrideHint = el('p', 'muted')
-  form.append(overrideHint, provider.wrapper, model.wrapper, baseUrl.wrapper, maxOutput.wrapper, tokenWrapper, apiKey.wrapper, keyHint,
+  form.append(overrideHint, provider.wrapper, model.wrapper, baseUrl.wrapper, maxOutput.wrapper, tokenWrapper, requestTimeout.wrapper, timeoutHint, apiKey.wrapper, keyHint,
     clearLabel, skills.wrapper, directoryRow, feedback.node)
   cards.append(form)
   root.append(heading, cards)
@@ -92,6 +96,7 @@ export function createSettings({ onSaved }) {
     baseUrl.input.value = settings.baseUrl || ''
     maxOutput.input.value = String(settings.maxOutputTokens || 16384)
     tokenField.value = settings.maxTokensField || 'auto'
+    requestTimeout.input.value = String(settings.requestTimeoutSeconds || 300)
     apiKey.input.value = ''
     clearKey.checked = false
     keyHint.textContent = settings.hasApiKey
@@ -126,6 +131,7 @@ export function createSettings({ onSaved }) {
       baseUrl: baseUrl.input.value.trim(),
       maxOutputTokens: Number(maxOutput.input.value),
       maxTokensField: tokenField.value,
+      requestTimeoutSeconds: Number(requestTimeout.input.value),
       skillPaths: skills.input.value.split('\n').map((value) => value.trim()).filter(Boolean),
       clearApiKey: clearKey.checked,
       projectsDirectory: directory.input.value.trim(),

@@ -25,10 +25,10 @@ test('generation controls are inline and generation/stream/review sections colla
       const button = document.querySelector('.generation-skill-row > button').getBoundingClientRect();
       return Math.abs(select.bottom - button.bottom) <= 2;
     })()`), true)
-    assert.equal(await js('document.querySelectorAll(".generation-instruction-heading button").length'), 2)
+    assert.equal(await js('document.querySelectorAll(".generation-instruction-heading button:not([hidden])").length'), 2)
     assert.equal(await js(`(() => {
       const label = document.querySelector('.generation-instruction-heading > label').getBoundingClientRect();
-      return [...document.querySelectorAll('.generation-instruction-heading button')].every(button => {
+      return [...document.querySelectorAll('.generation-instruction-heading button:not([hidden])')].every(button => {
         const rect = button.getBoundingClientRect(); return Math.abs((rect.top + rect.bottom - label.top - label.bottom) / 2) <= 2;
       });
     })()`), true)

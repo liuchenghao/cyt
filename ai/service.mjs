@@ -37,6 +37,7 @@ export async function runProtocol({ input = process.stdin, output = process.stdo
     }
     await Promise.allSettled(pending.values())
   } finally {
+    controller.cancel()
     await controller.feedback?.close()
     process.removeListener('SIGTERM', shutdown)
     process.removeListener('SIGINT', shutdown)

@@ -81,6 +81,40 @@ backs up an existing source, and atomically replaces the spec. New specs have
 the proposal. Review or validate `updated` using the runner parser before applying;
 parser validation and rerunning the selected case belong to the caller.
 
+## Manual retry and continuation
+
+Generation uses a configurable total deadline: `requestTimeoutSeconds` defaults to 300,
+accepts integer values from 30 to 540, and covers initialization, reading, generation and the
+existing single bounded format repair. The desktop reply deadline remains 600 seconds.
+Timeouts report the budget and last phase as **errors**, not user cancellations. There is no
+automatic network retry; SDK retry remains disabled.
+
+The batch/single generation UI and AI adjustment drawer expose **重试生成** and **继续生成**
+after failure. Retry uses the current form inputs and a new request/session. Continue uses the
+original session and request evidence, including completed read results and any retained
+partial response (at most 200,000 characters carried as untrusted JSON reference data;
+the SDK itself omits aborted assistant turns); it asks for a complete new JSON proposal,
+not a concatenated tail. It does
+not refresh the page or re-read project files. User edits, re-probing, restoring an overlay,
+changing the target/project, reset and cancellation invalidate the UI continuation.
+
+On a resumable failure an `ai-event` error includes `canContinue:true` and an opaque
+`resumeToken`. Submit `{id:"new-client-id",resumeToken:"..."}` to the **same** generation
+command (`ai_project_generate`, `ai_generate` or `ai_adjust`). The token is single-use and
+must not be logged or persisted by the caller. The desktop uses the original command, so
+normal Rust parser checks, draft review and write/overlay approval still apply. Continue
+cannot change the original prompt, target, tools or credential route. Model/credential/config
+changes reject continuation; changing only the local deadline is allowed. Single-spec
+continuation also checks the current disk snapshot.
+
+The service first aborts and settles the old request (at most two seconds). It only retains
+idle sessions with messages at most 2 MiB, at most four checkpoints, for 15 minutes, and at
+most three manual continuations per original task. Continuation disables all model tools.
+Context is **memory-only**: service/app restart, expiry, explicit cancellation, failed startup,
+oversized context or failed abort settlement require retry instead. Cancellation during abort
+settlement discards context, never re-enables continuation. Source files and incomplete
+projects are not saved; successful results remain proposals needing review.
+
 ## Batch projects and link probing
 
 The generation page can work without an opened Cypress project or a prior test run.

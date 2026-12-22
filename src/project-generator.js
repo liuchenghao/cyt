@@ -5,6 +5,7 @@ import { createProposal } from './proposal.js'
 import { createCertificateSwitch } from './certificate-switch.js'
 import { createSourceEditor } from './source-editor.js'
 import { parsePageSnapshot } from './page-snapshot.js'
+import { createAiRecovery } from './ai-recovery.js'
 
 const SOURCES = [
   ['link', '链接生成探测页面'], ['project', '项目代码'],
@@ -89,12 +90,14 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const cancel = button('取消 AI', async () => {
     if (!activeId) return
     cancelled = true
+    recovery.invalidate()
     sync()
     try { await call('ai_cancel', { id: activeId }) }
     catch (error) { feedback.set(error, 'bad') }
   })
+  const recovery = createAiRecovery({onRetry:() => form.requestSubmit(),onContinue:continueGeneration})
   const actions = el('div', 'actions')
-  actions.append(submit, cancel)
+  actions.append(submit, recovery.retry, recovery.resume, cancel)
   const feedback = notice()
   feedback.node.dataset.generationFeedback = ''
   const instructionSection = el('div', 'form-field generation-instruction')
@@ -128,6 +131,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   let skillsKey = null
   let skillChosen = false
   let skillDescriptions = new Map()
+  let lastAttempt = null
   let lastBatchRequest = null
   let repairAttempted = false
   const review = createProjectReview({ runner, onOpen, canRepair: () => !repairAttempted,
@@ -208,6 +212,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       : mode.value === 'single' ? '生成单个规格' : '生成更新方案'
     submit.disabled = locked || !sources.length || (needsProject && !hasProject) || !target || (mode.value !== 'update' && !skill.value)
     cancel.disabled = !busy || cancelled || !activeId
+    recovery.sync(locked, !submit.disabled)
     for (const input of [mode, url.input, probe, skill, refresh, instruction.input, outputPath.input, targets, file.input, chooseFile,
       requirements.input, ...sourceList.querySelectorAll('input'), ...automationSpecs.querySelectorAll('input')]) input.disabled = locked
     review.sync(locked)
@@ -236,6 +241,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   }
 
   async function readPage() {
+    recovery.invalidate()
     const address = url.input.value.trim()
     let parsed
     try { parsed = new URL(address) } catch { throw new Error('请填写有效的 HTTP(S) 页面链接') }
@@ -262,6 +268,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
 
   function applySnapshot(text) {
     const value = parsePageSnapshot(text)
+    recovery.invalidate()
     snapshot = value
     snapshotUrl = url.input.value.trim()
     snapshotText.textContent = `探测结果已修改：${value.title || '页面'} · ${value.url}`
@@ -287,6 +294,8 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     snapshot = null; snapshotUrl = ''; snapshotText.textContent = ''
     snapshotEditor.setContent(''); snapshotDetails.open = false
     stream.textContent = ''; feedback.set()
+    if (lastAttempt) void call('ai_cancel',{id:lastAttempt.request.id}).catch(() => {})
+    lastAttempt = null; recovery.clear()
     lastBatchRequest = null; repairAttempted = false; cancelled = false; activeId = ''
     review.clear(); singleProposal.clear(); updateProposal.clear()
     generationDetails.open = true; streamDetails.open = true
@@ -299,6 +308,43 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     if (!text) return
     stream.textContent = (stream.textContent + text).slice(-200000)
     stream.scrollTop = stream.scrollHeight
+  }
+
+  async function sendGeneration(command, request, requestMode, target) {
+    lastAttempt = {command,request,requestMode,target}
+    recovery.begin(request.id)
+    const result = await call(command,{request})
+    if (cancelled) return
+    if (request.project !== project()) throw new Error('项目已改变，请重新生成。')
+    if (requestMode === 'batch') {
+      review.show(result)
+      feedback.set(result.validation?.ok ? '项目用例已生成，请审阅文件后保存。' : '项目规格未通过语法检查；请修复规格后再保存。', result.validation?.ok ? 'ok' : 'bad')
+    } else if (requestMode === 'single') {
+      singleProposal.show(result,{project:request.project,target:null})
+      feedback.set('单规格方案已生成，请审阅差异后应用。','ok')
+    } else {
+      updateProposal.show(result,{project:request.project,target})
+      feedback.set('用例更新方案已生成；审阅后将在当前会话覆盖运行。','ok')
+    }
+    recovery.clear(); lastAttempt = null
+    collapseGeneration()
+  }
+
+  async function continueGeneration(resumeToken) {
+    if (busy || probing || saving || readingFile || snapshotEditor.isEditing() || !lastAttempt) return
+    if (lastAttempt.request.project !== project()) return feedback.set('项目已改变，请重试生成。','bad')
+    busy=true;cancelled=false
+    activeId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('')
+    const attempt=lastAttempt
+    recovery.begin(activeId)
+    streamDetails.open=true;generationDetails.open=true
+    addStreamText('\n—— 继续原任务（不重新读取项目）——\n')
+    sync()
+    try {
+      feedback.set('正在接着原会话整理完整提案…')
+      await sendGeneration(attempt.command,{id:activeId,resumeToken,project:attempt.request.project},attempt.requestMode,attempt.target)
+    } catch (error) {recovery.fail();feedback.set(cancelled ? 'AI 已取消。' : error,'bad')}
+    finally {busy=false;activeId='';sync()}
   }
 
   async function repairBatch(value) {
@@ -315,17 +361,15 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     sync()
     try {
       feedback.set('正在根据运行器校验错误修复规格…')
-      const result = await call('ai_project_generate', { request: { ...lastBatchRequest, id: activeId, repairIssues } })
-      if (!cancelled) {
-        review.show(result)
-        collapseGeneration()
-        feedback.set(result.validation?.ok ? '规格语法修复通过，请复核内容后保存。' : '修复后的规格仍未通过语法检查；请调整生成要求后重新生成。', result.validation?.ok ? 'ok' : 'bad')
-      }
-    } catch (error) { feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
+      await sendGeneration('ai_project_generate',{...lastBatchRequest,id:activeId,repairIssues},'batch',null)
+    } catch (error) { recovery.fail(); feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
     finally { if (cancelled) feedback.set('AI 已取消。'); busy = false; activeId = ''; sync() }
   }
 
   subscribe('ai-event', event => {
+    if (cancelled) return
+    recovery.event(event)
+    if (event.type === 'error') sync()
     if (event.id !== activeId || cancelled) return
     const text = event.type === 'model' ? `实际模型：${event.provider} / ${event.model}\n`
       : event.type === 'tool_execution_start' ? `读取：${event.path || event.toolName}\n` : event.text || ''
@@ -344,6 +388,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     updateFileName()
     if (!selected) return
     if (selected.size > 1024 * 1024) { feedback.set('需求文档不能超过 1 MiB。', 'bad'); file.input.value = ''; updateFileName(); return }
+    recovery.invalidate()
     readingFile = true; sync()
     try {
       requirements.input.value = await selected.text()
@@ -362,6 +407,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
   })
   certificate.onChange(() => {
+    recovery.invalidate()
     snapshot = null; snapshotUrl = ''; snapshotDetails.hidden = true; snapshotText.textContent = ''; sync()
   })
   checks.get('link').addEventListener('change', sync)
@@ -370,6 +416,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   checks.get('requirements').addEventListener('change', sync)
 
   function clearValidation(event) {
+    recovery.invalidate(); sync()
     if (event.target === file.input) return
     if (!busy && !probing && !saving && !readingFile && feedback.node.classList.contains('bad')) feedback.set()
   }
@@ -392,7 +439,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     if (mode.value !== 'update' && !skill.value) return feedback.set('请先选择一个 Skill；可在设置中添加搜索路径。', 'bad')
     const requestMode = mode.value
     const target = requestMode === 'update' ? selectedTarget() : null
-    busy = true; cancelled = false; repairAttempted = false; lastBatchRequest = null
+    busy = true; cancelled = false; repairAttempted = false; lastBatchRequest = null; lastAttempt = null; recovery.clear()
     review.clear(); singleProposal.clear(); updateProposal.clear(); stream.textContent = ''
     generationDetails.open = true; streamDetails.open = true; sync()
     try {
@@ -411,24 +458,17 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       if (requestMode === 'batch') {
         feedback.set('正在依据所选来源生成项目用例…')
         lastBatchRequest = { ...common, skillPath: skill.value }
-        const result = await call('ai_project_generate', { request: lastBatchRequest })
-        if (!cancelled) {
-          review.show(result)
-          collapseGeneration()
-          feedback.set(result.validation?.ok ? '项目用例已生成，请审阅文件后保存。' : '项目规格未通过语法检查；点击“AI 修复规格语法”修复一次后再保存。', result.validation?.ok ? 'ok' : 'bad')
-        }
+        await sendGeneration('ai_project_generate',lastBatchRequest,requestMode,target)
       } else if (requestMode === 'single') {
         feedback.set('正在生成单规格提案…')
-        const result = await call('ai_generate', { request: { ...common, spec: outputPath.input.value.trim(), skillPath: skill.value } })
-        if (!cancelled) { singleProposal.show(result, { project: selectedProject, target: null }); collapseGeneration(); feedback.set('单规格方案已生成，请审阅差异后应用。', 'ok') }
+        await sendGeneration('ai_generate',{...common,spec:outputPath.input.value.trim(),skillPath:skill.value},requestMode,target)
       } else {
         feedback.set('正在更新所选用例…')
-        const result = await call('ai_adjust', { request: { ...common, spec: target.spec, test: target.test, skillPath: null,
-          caseDescription: requirementsText || userInstruction, steps: target.steps.map(step => ({ ...step, description: '' })),
-          sourceOverride: runner.getOverride(target.spec)?.updated || null } })
-        if (!cancelled) { updateProposal.show(result, { project: selectedProject, target }); collapseGeneration(); feedback.set('用例更新方案已生成；审阅后将在当前会话覆盖运行。', 'ok') }
+        await sendGeneration('ai_adjust',{...common,spec:target.spec,test:target.test,skillPath:null,
+          caseDescription:requirementsText || userInstruction,steps:target.steps.map(step => ({...step,description:''})),
+          sourceOverride:runner.getOverride(target.spec)?.updated || null},requestMode,target)
       }
-    } catch (error) { feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
+    } catch (error) { recovery.fail(); feedback.set(cancelled ? 'AI 已取消。' : error, 'bad') }
     finally { if (cancelled) feedback.set('AI 已取消。'); busy = false; activeId = ''; sync() }
   })
 
@@ -438,6 +478,6 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   return {
     root, resetButton, sync, loadSkills,
     refreshCases() { renderTargets(); sync() },
-    projectChanged() { skillsKey = null; renderAutomationSources(); renderTargets(); sync(); void loadSkills() },
+    projectChanged() { recovery.clear(); lastAttempt = null; skillsKey = null; renderAutomationSources(); renderTargets(); sync(); void loadSkills() },
   }
 }

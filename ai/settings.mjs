@@ -11,7 +11,7 @@ function dataDirectory() {
 }
 
 export const defaultSettings = Object.freeze({
-  provider: '', model: '', baseUrl: '', skillPaths: [], apiKey: '', maxOutputTokens: 16384, maxTokensField: 'auto',
+  provider: '', model: '', baseUrl: '', skillPaths: [], apiKey: '', maxOutputTokens: 16384, maxTokensField: 'auto', requestTimeoutSeconds: 300,
   projectsDirectory: path.join(dataDirectory(), 'projects'),
 })
 
@@ -47,6 +47,10 @@ export class SettingsStore {
     if ('maxOutputTokens' in patch) {
       if (!Number.isInteger(patch.maxOutputTokens) || patch.maxOutputTokens < 256 || patch.maxOutputTokens > 65536) throw new Error('输出 Token 上限须为 256–65536 的整数')
       next.maxOutputTokens = patch.maxOutputTokens
+    }
+    if ('requestTimeoutSeconds' in patch) {
+      if (!Number.isInteger(patch.requestTimeoutSeconds) || patch.requestTimeoutSeconds < 30 || patch.requestTimeoutSeconds > 540) throw new Error('AI 请求超时须为 30–540 秒的整数')
+      next.requestTimeoutSeconds = patch.requestTimeoutSeconds
     }
     if ('maxTokensField' in patch) {
       if (!['auto','max_tokens','max_completion_tokens'].includes(patch.maxTokensField)) throw new Error('输出 Token 参数兼容方式无效')

@@ -33,6 +33,37 @@ test('installed app applies reviewed safe CSS locally and rolls it back without 
   }finally{await browser.close()}
 })
 
+test('late startup style reads cannot overwrite confirmed CSS; the rendered accent changes and remains across refresh',{timeout:30000},async()=>{
+  const desktopFixture=fixture+`
+    __feedbackData.installed=true;__feedbackData.sourceReadOnly=true;
+    __feedbackData.repairs=[{id:'repair-theme',state:'proposed',feedbackIds:[],files:[{path:'src/styles.css',original:':root{--run:#aeb8f0}',updated:':root{--run:#dc6262}.workspace-nav button.active{color:rgb(220,98,98)}'}],validation:{syntax:'not-run'}}];
+    let initialStyle=true;
+    window.__TAURI_INTERNALS__={transformCallback:()=>0,unregisterCallback(){},async invoke(command,args){
+      if(command.startsWith('plugin:event|'))return 1;
+      const packet=command==='feedback_command'?{command:args.command,args:args.request}:{command,args};
+      if(packet.command==='ai_feedback_style_get'&&initialStyle){initialStyle=false;return new Promise(resolve=>{window.__finishBootStyle=()=>resolve({css:''})})}
+      const response=await fetch('http://127.0.0.1:14721/call',{body:JSON.stringify(packet)});
+      const result=await response.json();if(!result.ok)throw new Error(result.error);return result.data;
+    }};
+  `
+  const browser=await openBrowser(desktopFixture),{evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    await js(`__click('仅应用样式到本机',document.querySelector('.feedback-repair'))`)
+    await waitFor('getComputedStyle(document.querySelector(".workspace-nav .active")).color==="rgb(220, 98, 98)"')
+    await js(`__finishBootStyle()`)
+    await js(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
+    assert.equal(await js('getComputedStyle(document.querySelector(".workspace-nav .active")).color'),'rgb(220, 98, 98)')
+    await waitFor('![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="刷新反馈").disabled')
+    await js(`__click('刷新反馈',document.querySelector('.feedback-view'))`)
+    await waitFor('![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="刷新反馈").disabled')
+    assert.equal(await js('getComputedStyle(document.querySelector(".workspace-nav .active")).color'),'rgb(220, 98, 98)')
+    assert.equal(await js('document.querySelectorAll("#ttt-installed-style-overrides").length'),1)
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
 async function openFeedback(browser) {
   await browser.evaluate(`__click('反馈')`)
   await browser.waitFor('__calls.some(c=>c.command==="ai_feedback_list") && ![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="刷新反馈").disabled')

@@ -47,6 +47,12 @@ export function createFeedbackView({runner,getSource=()=>''}) {
   let busy=false,loading=false,reviewId=''
   let data={feedback:[],repairs:[],schedule:{enabled:true,hour:20,minute:0,lastRunDay:null}}
   const installedStyle=el('style');installedStyle.id='ttt-installed-style-overrides'
+  let styleRequest=0
+  async function loadInstalledStyle() {
+    const request=++styleRequest
+    const value=await call('ai_feedback_style_get',{})
+    if(request===styleRequest)setInstalledStyle(value.css || '')
+  }
   function setInstalledStyle(css='') {
     installedStyle.textContent=css
     if(css && !installedStyle.isConnected)document.head.append(installedStyle)
@@ -65,7 +71,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     refresh.disabled=loading
     chooseSource.disabled=busy || loading || host || running
     clearSource.disabled=busy || loading || host || running || (!data.sourceWorkspace && !data.sourceWorkspaceError)
-    for(const node of repairs.querySelectorAll('button'))node.disabled=busy || host || running || (data.sourceReadOnly && !data.sourceWorkspace && node.dataset.localStyle!=='true') || node.dataset.sourceMatch==='false'
+    for(const node of repairs.querySelectorAll('button'))node.disabled=busy || loading || host || running || (data.sourceReadOnly && !data.sourceWorkspace && node.dataset.localStyle!=='true') || node.dataset.sourceMatch==='false'
   }
   function render() {
     const selected=new Set([...entries.querySelectorAll('input:checked')].map(input=>input.value))
@@ -115,7 +121,9 @@ export function createFeedbackView({runner,getSource=()=>''}) {
             const rollback=localStyleApplied
             if(!window.confirm(rollback?'确认撤销这份已应用的本机样式？':'确认仅将方案中的 CSS 写入本机用户数据？会拒绝远程资源加载，不修改程序文件。'))return
             void perform(async()=>{
-              await call(rollback?'ai_feedback_style_rollback':'ai_feedback_style_apply',{repairId:item.id})
+              const result=await call(rollback?'ai_feedback_style_rollback':'ai_feedback_style_apply',{repairId:item.id})
+              styleRequest++
+              setInstalledStyle(result.css || '')
               feedback.set(rollback?'本机样式已撤销。':'本机样式已生效；重启后保留，不会更新 JavaScript、Rust 或安装包。','ok')
             })
           })
@@ -161,7 +169,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
         sourceReadOnly:current.sourceReadOnly===true,sourceWorkspace:current.sourceWorkspace || null,installed:current.installed===true,installedStyleStale:current.installedStyleStale===true,sourceWorkspaceError:current.sourceWorkspaceError || null}
       for(const item of data.repairs)item.localStyleApplied=item.id===current.installedStyleRepairId
       if(data.installed) {
-        try {setInstalledStyle((await call('ai_feedback_style_get',{})).css || '')}
+        try {await loadInstalledStyle()}
         catch {feedback.set('读取本机样式覆盖失败；原应用样式仍可使用。','bad')}
       } else setInstalledStyle()
       render()
@@ -186,7 +194,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
   })
   enabled.addEventListener('change',()=>{const value=enabled.checked;void perform(async()=>{await call('ai_feedback_config',{enabled:value});feedback.set(value?'已开启每天 20:00 处理。':'已关闭定时处理。','ok')})})
   subscribe('ai-feedback-event',()=>{if(!root.hidden)void load()})
-  if(desktop)void call('ai_feedback_style_get',{}).then(value=>setInstalledStyle(value.css || '')).catch(()=>{})
+  if(desktop)void loadInstalledStyle().catch(()=>{})
   setInterval(()=>{if(!root.hidden && data.repairs.some(item=>activeStates.has(item.state)))void load()},1500)
   sync()
   return {root,load,sync,openRepair(id){reviewId=id;void load()},setSourceWorkspace(path){data.sourceWorkspace=path;void load()}}

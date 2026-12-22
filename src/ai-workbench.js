@@ -2,6 +2,7 @@ import { call, subscribe } from './api.js'
 import { el, button, field, notice, option } from './ui.js'
 import { createProposal } from './proposal.js'
 import { resolveHref } from './href-navigation.js'
+import { createAiRecovery } from './ai-recovery.js'
 
 export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNavigateBusy, onPageNavigation }) {
   const adjusting = mode === 'adjust'
@@ -47,9 +48,10 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
     try { await runner.resume(); feedback.set('已继续运行', 'ok') }
     catch (error) { feedback.set(error, 'bad') }
   })
+  const recovery = createAiRecovery({onRetry:() => form.requestSubmit(),onContinue:continueGeneration})
   const actions = el('div', 'actions')
   if (adjusting) actions.append(restore)
-  actions.append(submit, cancel, resume)
+  actions.append(submit, recovery.retry, recovery.resume, cancel, resume)
   const feedback = notice()
   const streamDetails = el('details', 'ai-stream card')
   streamDetails.open = true
@@ -76,6 +78,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
   root.append(targetText, form, streamDetails, proposal.root)
   let target = null
   let activeId = ''
+  let lastAttempt = null
   let busy = false
   let applying = false
   let capturing = false
@@ -89,6 +92,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
     const locked = busy || applying || capturing
     submit.disabled = locked || !context.project || (adjusting && !target)
     cancel.disabled = !busy || cancelled
+    recovery.sync(locked,!submit.disabled)
     capture.disabled = locked || !context.project
     refreshSkills.disabled = adjusting || locked || !context.project
     for (const input of [spec.input, skill, instruction.input, pageContext.input,
@@ -146,6 +150,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
         try { page = JSON.parse(context) } catch { /* Keep the captured text as evidence. */ }
       }
       if (adjusting && page?.url && !pageUrl.input.value.trim()) pageUrl.input.value = page.url
+      recovery.invalidate()
       pageContext.input.value = typeof context === 'string' ? context : JSON.stringify(context, null, 2)
       feedback.set('已读取当前页面，可补充指定页面说明。', 'ok')
     } catch (error) { feedback.set(error, 'bad') }
@@ -170,6 +175,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
       if (context.project !== runner.getContext().project) throw new Error('项目已改变，取消页面跳转。')
       const page = await call('navigate_test_page', { url })
       if (context.project !== runner.getContext().project) throw new Error('项目已改变，取消页面跳转。')
+      recovery.invalidate()
       target.pageUrl = page.url || url
       pageUrl.input.value = page.url || url
       pageContext.input.value = JSON.stringify(page, null, 2)
@@ -181,6 +187,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
   async function cancelAi() {
     if (!activeId || cancelled) return
     cancelled = true
+    recovery.invalidate()
     sync()
     feedback.set('正在取消 AI…')
     try { await call('ai_cancel', { id: activeId }) }
@@ -188,6 +195,9 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
   }
 
   subscribe('ai-event', (event) => {
+    if (cancelled) return
+    recovery.event(event)
+    if (event.type === 'error') sync()
     if (!activeId || event.id !== activeId || cancelled) return
     let text = event.text || ''
     if (event.type === 'model') {
@@ -210,6 +220,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
 
   function restoreOriginal() {
     if (!target || !runner.restoreOverride(target.spec)) return
+    recovery.invalidate()
     proposal.clear()
     feedback.set('已清除当前规格的全部内存调整；重新运行时将使用磁盘上的原用例。', 'ok')
     sync()
@@ -254,6 +265,37 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
     }
   }
 
+  async function sendProposal(request, selectedTarget) {
+    lastAttempt={request,selectedTarget}
+    recovery.begin(request.id)
+    const result=await call(adjusting ? 'ai_adjust' : 'ai_generate',{request})
+    if (cancelled) return
+    if (request.project !== runner.getContext().project) throw new Error('项目已改变，请重试生成。')
+    proposal.show(result,{project:request.project,target:selectedTarget})
+    recovery.clear()
+    feedback.set(adjusting ? '调整方案已生成。审阅后叠加运行，不会写回源文件。' : '方案已生成。请审阅差异，再应用用例或页面修改。','ok')
+    onGenerated?.(result)
+  }
+
+  async function continueGeneration(resumeToken) {
+    if (busy || applying || capturing || !lastAttempt) return
+    if (lastAttempt.request.project !== runner.getContext().project) return feedback.set('项目已改变，请重试生成。','bad')
+    busy=true;cancelled=false;activeId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('')
+    const attempt=lastAttempt
+    recovery.begin(activeId)
+    stream.textContent+='\n—— 继续原任务（不重新读取项目）——\n'
+    sync()
+    try {
+      if (adjusting) await runner.pause()
+      if (cancelled) return
+      feedback.set('正在接着原会话整理完整提案…')
+      await sendProposal({id:activeId,resumeToken,project:attempt.request.project},attempt.selectedTarget)
+    } catch (error) {recovery.fail();feedback.set(cancelled ? 'AI 已取消，运行保持当前状态。' : error,'bad')}
+    finally {busy=false;activeId='';sync()}
+  }
+
+  for (const type of ['input','change']) form.addEventListener(type,() => {recovery.invalidate();sync()})
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
     if (busy || applying || capturing) return
@@ -274,6 +316,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
     cancelled = false
     activeId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
     stream.textContent = ''
+    recovery.clear()
     proposal.clear()
     sync()
     feedback.set(adjusting ? '等待测试在命令边界暂停…' : '正在生成用例…')
@@ -292,23 +335,14 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
         steps,
         sourceOverride: runner.getOverride(selectedTarget.spec)?.updated || null,
       } : null
-      const result = await call(adjusting ? 'ai_adjust' : 'ai_generate', {
-        request: {
+      await sendProposal({
           id: activeId, project: context.project, spec: spec.input.value.trim(),
           test: selectedTarget?.test || '', instruction: instruction.input.value.trim(),
           skillPath: adjusting ? null : skill.value || null,
           pageContext: adjusting ? adjustment.pageContext : pageContext.input.value.trim() || null,
           ...(adjusting ? { caseDescription: adjustment.caseDescription, steps: adjustment.steps, sourceOverride: adjustment.sourceOverride } : {}),
-        },
-      })
-      if (!cancelled) {
-        proposal.show(result, { project: context.project, target: selectedTarget })
-        feedback.set(adjusting
-          ? '调整方案已生成。审阅后叠加运行，不会写回源文件。'
-          : '方案已生成。请审阅差异，再应用用例或页面修改。', 'ok')
-        onGenerated?.(result)
-      }
-    } catch (error) { feedback.set(cancelled ? 'AI 已取消，运行保持当前状态。' : error, 'bad') }
+      },selectedTarget)
+    } catch (error) { recovery.fail(); feedback.set(cancelled ? 'AI 已取消，运行保持当前状态。' : error, 'bad') }
     finally {
       if (cancelled) feedback.set('AI 已取消，运行保持当前状态。')
       busy = false
@@ -326,6 +360,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
       return true
     }
     target = value
+    recovery.clear(); lastAttempt = null
     spec.input.value = value.spec
     targetText.textContent = `${value.spec} · ${value.test}`
     instruction.input.value = ''
@@ -344,6 +379,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
 
   function projectChanged() {
     skillsProject = null
+    recovery.clear(); lastAttempt = null
     if (!busy && !applying && !capturing) {
       target = null
       targetText.textContent = ''
