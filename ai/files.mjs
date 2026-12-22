@@ -7,7 +7,8 @@ const bundledSkills = fileURLToPath(new URL('../.agents/skills', import.meta.url
 
 export function projectRoot(project) {
   if (typeof project !== 'string' || !project.trim()) throw new Error('请先选择项目')
-  const root = fs.realpathSync(project)
+  // Node's JS resolver can probe `C:` and fail with EISDIR for Windows extended paths.
+  const root = fs.realpathSync.native(project)
   if (!fs.statSync(root).isDirectory()) throw new Error('project 必须是目录')
   return root
 }
@@ -18,7 +19,7 @@ export function isWithin(root, target) {
 }
 
 export function readablePath(root, input) {
-  const resolved = fs.realpathSync(path.resolve(root, input || '.'))
+  const resolved = fs.realpathSync.native(path.resolve(root, input || '.'))
   if (!isWithin(root, resolved)) throw new Error('只允许读取项目目录内的文件')
   return resolved
 }
@@ -68,7 +69,7 @@ export function discoverSkills(project, configured = []) {
   function walk(input, depth = 0) {
     if (depth > 12 || count++ > 10000) throw new Error('Skill 目录过大，请指定更精确的 skillPaths')
     let full
-    try { full = fs.realpathSync(input) } catch (error) {
+    try { full = fs.realpathSync.native(input) } catch (error) {
       if (error.code === 'ENOENT') return
       throw error
     }

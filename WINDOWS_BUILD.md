@@ -52,6 +52,16 @@ npm run diagnose:ai -- --source
 
 先运行新的源码诊断；通过后执行 `npm run build:windows` 和 `npm run test:windows`，关闭旧应用后重装完整包。JS 诊断成功不代表已安装的旧 EXE 自动改为相对入口。
 
+## 报告生成报 `EISDIR: lstat 'C:'`
+
+运行页显示 `产物生成失败：第 1 轮：EISDIR: illegal operation on a directory, lstat 'C:'` 时，先将它与测试用例失败区分：内置示例的 `missing.cy.js` 故意查找不存在的控件，应保留失败；报告生成异常不应改变测试计数。
+
+Rust 在 Windows 返回的规范项目路径通常为 `\\?\C:\...`。Node 22.20 的 JavaScript `fs.realpathSync` 对这种扩展路径可能把根目录探测变成 `C:`，触发同样的 EISDIR；参见 [Node #60435](https://github.com/nodejs/node/issues/60435) 和[根目录探测修复说明](https://github.com/nodejs/node/pull/65378)。AI 服务的项目/读取路径、Skill 发现、保存目录和启动目录现在统一使用 `fs.realpathSync.native`，不删除扩展前缀、不绕过目录、权限或符号链接检查，也不忽略报告错误。
+
+本机回归通过模拟此 Windows 根目录故障，验证真实 `ReportStore → projectRoot` 导出链仍生成 MD/HTML，保留 5 通过 / 1 失败和原始失败原因。它不是 Windows 原生验收。`test:windows` 已改为使用中文/空格项目目录，并将 `open_project` 返回的扩展路径原样交给运行及报告链，防止只测试普通路径而遗漏问题。
+
+同步最新源码后，在 Windows 重新执行 `npm run build:windows` 和 `npm run test:windows`，关闭旧应用并安装新生成的完整包。已有安装包的运行资源不会自动改变。如果新版仍报错，请保留“产物生成失败”的完整文本以及所用 Node 版本；不要改业务断言或删除失败用例来排查报告问题。
+
 ## 手动 CI
 
 `.github/workflows/windows.yml` 参考 `llens` 父目录的 Windows workflow，但仅保留 `workflow_dispatch`，不响应 push/tag、不发布 Release、仓库权限仅 `contents: read`。只有构建和原生验证都通过，才上传 `ttt-windows-x64` 安装包 artifact（保留 7 天）。

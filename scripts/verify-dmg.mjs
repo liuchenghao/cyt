@@ -17,6 +17,9 @@ try {
   const app=path.join(temporary,'Relocated ttt.app')
   execFileSync('/usr/bin/ditto',[path.join(mount,`${config.productName}.app`),app])
   execFileSync('/usr/bin/codesign',['--verify','--deep','--strict',app],{stdio:'inherit'})
+  const info=JSON.parse(execFileSync('/usr/bin/plutil',['-convert','json','-o','-',path.join(app,'Contents/Info.plist')],{encoding:'utf8'}))
+  const transport=info.NSAppTransportSecurity
+  if(transport?.NSAllowsArbitraryLoadsInWebContent!==true || transport.NSAllowsArbitraryLoads===true)throw new Error('DMG 缺少限定于 WebView 内容的 HTTP 配置，或错误开启了全局 ATS 放行')
   if(fs.readlinkSync(path.join(mount,'Applications'))!=='/Applications')throw new Error('DMG 缺少 Applications 安装快捷方式')
   const binary=path.join(app,'Contents/MacOS/ttt')
   const child=spawn(process.execPath,[path.join(root,'src/tests/project-edit-desktop.mjs')],{

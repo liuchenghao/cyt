@@ -130,7 +130,7 @@ function syntaxCheck(target, signal) {
   })
 }
 export async function validateChanges(files, snapshots, signal) {
-  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'frontend-validation-')))
+  const temporary = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontend-validation-')))
   try {
     for (const [index, file] of files.entries()) {
       signal.throwIfAborted()

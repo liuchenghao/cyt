@@ -11,6 +11,42 @@ function directory(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-r
 const result=(status,error=null)=>({spec:'cypress/e2e/test.cy.js',name:'case',status,error})
 const pass={passed:1,failed:0,cancelled:false,tests:[result('passed')]}
 
+test('Windows namespaced projects export reports without the Node drive-root EISDIR probe', t => {
+  const project=directory(t)
+  const windowsProject=String.raw`\\?\C:\Users\Administrator\测试 项目`
+  const legacy=fs.realpathSync, native=fs.realpathSync.native
+  const calls=[]
+  t.mock.method(fs,'realpathSync',(input,...args)=>{
+    if(input===windowsProject)throw Object.assign(new Error("EISDIR: illegal operation on a directory, lstat 'C:'"),{code:'EISDIR',path:'C:',syscall:'lstat'})
+    return legacy(input,...args)
+  })
+  t.mock.method(fs.realpathSync,'native',(input,...args)=>{
+    calls.push(input)
+    return native(input===windowsProject?project:input,...args)
+  })
+  const summary={passed:5,failed:1,cancelled:false,tests:[...Array.from({length:5},()=>result('passed')),result('failed','找不到元素')]}
+  const before=JSON.stringify(summary)
+  const report=new ReportStore().write({project:windowsProject,summary,round:1})
+  assert.ok(calls.includes(windowsProject),'the native resolver must receive the original extended path')
+  assert.equal(JSON.stringify(summary),before)
+  assert.match(report.files[0].content,/通过：5/)
+  assert.match(report.files[0].content,/失败：1/)
+  assert.match(report.files[0].content,/找不到元素/)
+  for(const file of report.files)assert.equal(fs.readFileSync(file.path,'utf8'),file.content)
+})
+
+test('native project resolution still rejects files and propagates access errors without partial reports', t => {
+  const project=directory(t), file=path.join(project,'not-a-project.txt')
+  fs.writeFileSync(file,'unchanged')
+  const store=new ReportStore()
+  assert.throws(()=>store.write({project:file,summary:pass}),/project 必须是目录/)
+  const denied=Object.assign(new Error('access denied'),{code:'EACCES'})
+  t.mock.method(fs.realpathSync,'native',()=>{throw denied})
+  assert.throws(()=>store.write({project,summary:pass}),error=>error===denied)
+  assert.equal(fs.existsSync(path.join(project,'reports')),false)
+  assert.equal(fs.readFileSync(file,'utf8'),'unchanged')
+})
+
 test('reports preserve actual failures, escape HTML and redact secrets without changing inputs',t=>{
   const project=directory(t)
   const store=new ReportStore()

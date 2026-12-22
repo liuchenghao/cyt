@@ -30,6 +30,17 @@ test('DMG selects only production dependencies and carries bundled runtime resou
   assert.ok(pkg.dependencies.rollup,'static validation dependency must survive production packaging')
 })
 
+test('macOS ATS permits only WebView HTTP content without a global network or TLS bypass', () => {
+  const config=JSON.parse(fs.readFileSync(new URL('../src-tauri/tauri.conf.json',import.meta.url),'utf8'))
+  assert.equal(config.bundle.macOS.infoPlist,'Info.plist')
+  const plist=fs.readFileSync(new URL('../src-tauri/Info.plist',import.meta.url),'utf8')
+  assert.match(plist,/<key>NSAppTransportSecurity<\/key>/)
+  assert.match(plist,/<key>NSAllowsArbitraryLoadsInWebContent<\/key>\s*<true\s*\/>/)
+  assert.equal(/<key>(?:NSAllowsArbitraryLoads|NSExceptionDomains|NSExceptionAllowsInsecureHTTPLoads)<\/key>/.test(plist),false)
+  const pkg=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8'))
+  assert.match(pkg.scripts['test:ats'],/ats-desktop\.mjs/)
+})
+
 test('installed app keeps feedback proposals and history but rejects source application and rollback',async t=>{
   const f=fixture(t)
   const runtime=new FeedbackRuntime({...f.dependencies,sourceReadOnly:true})

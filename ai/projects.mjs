@@ -108,7 +108,7 @@ export class GeneratedProjectStore {
     if (typeof destination !== 'string' || !destination.trim() || !path.isAbsolute(destination)) throw new Error('请填写项目保存目录的绝对路径')
     const name = safeName(projectName || project.projectName || `generated-tests-${projectId.slice(0, 8)}`)
     fs.mkdirSync(destination, { recursive: true })
-    const parent = fs.realpathSync(destination)
+    const parent = fs.realpathSync.native(destination)
     const target = path.join(parent, name)
     // Ownership starts only after mkdir succeeds; a conflicting directory is never removed.
     try { fs.mkdirSync(target, { recursive: false }) }

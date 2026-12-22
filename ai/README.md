@@ -94,6 +94,18 @@ never-finishing image and delayed navigation through the running macOS desktop a
 any paused runner window. A redirect is shown as the captured URL. This is page observation;
 it does not crawl every linked route or infer hidden authenticated behavior.
 
+On macOS, `src-tauri/Info.plist` grants `NSAllowsArbitraryLoadsInWebContent` so user-selected
+HTTP test pages can load in WKWebView. This is a web-content exception, not global
+`NSAllowsArbitraryLoads`, and it does not trust invalid HTTPS certificates. HTTP still transmits
+plain text and should be used only in trusted test environments. The HTTPS certificate switch
+cannot fix an ATS `NSURLErrorDomain -1022` HTTP block. Rebuild and restart the installed app after
+changing this bundle metadata; editing JavaScript alone does not update the running application's policy.
+`npm run test:ats` compiles disposable, hidden macOS test bundles and verifies the exact ATS error
+without the exception, successful HTTP content with it, unchanged Foundation URLSession restrictions,
+and rejection of self-signed HTTPS. It uses a dotted loopback hostname (`127.0.0.1.nip.io`, requiring DNS)
+and an owned local server, not a business site; it does not access the running ttt app or change system
+trust. `TTT_TEST_ATS_PLIST` can point at a generated app's Info.plist to validate the merged policy.
+
 The runner and link probe display the same session-wide **ignore HTTPS certificate errors** switch,
 initially off and never persisted. Explicit opt-in on either page also applies when opening and
 running a generated project. Disabling on either page revokes it for both and discards the probe

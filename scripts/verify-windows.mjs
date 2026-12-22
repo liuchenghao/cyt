@@ -18,7 +18,7 @@ const installation=path.join(temporary,'relocated')
 fs.mkdirSync(installation)
 fs.copyFileSync(binary,path.join(installation,'ttt.exe'))
 fs.cpSync(runtimeDirectory,path.join(installation,'runtime'),{recursive:true})
-const project=path.join(temporary,'project'),spec='cypress/e2e/windows.cy.js'
+const project=path.join(temporary,'project 中文'),spec='cypress/e2e/windows.cy.js'
 fs.mkdirSync(path.join(project,'cypress/e2e'),{recursive:true})
 let requests=0
 const server=http.createServer((request,response)=>{
@@ -59,9 +59,14 @@ try {
   assert.equal(owner,String(child.pid),'never change another app\'s settings')
   assert.equal((await call('ai_settings_get')).hasApiKey,false)
   await call('ai_feedback_config',{enabled:false})
-  const example=await call('example_path');assert.ok(example.startsWith(temporary));assert.ok((await call('open_project',{path:example})).specs.length)
+  const example=await call('example_path')
+  const exampleRelative=path.relative(fs.realpathSync.native(temporary),fs.realpathSync.native(example))
+  assert.ok(!path.isAbsolute(exampleRelative)&&exampleRelative!=='..'&&!exampleRelative.startsWith(`..${path.sep}`))
+  assert.ok((await call('open_project',{path:example})).specs.length)
   const probe=await call('probe_page_url',{url});assert.match(probe.html,/Network/);assert.equal(JSON.stringify(probe).includes('private-password'),false)
-  const summary=await call('run_specs',{request:{project,specs:[spec],browser:'webview://tauri',headless:true,keepOpen:false}})
+  const opened=await call('open_project',{path:project})
+  assert.ok(opened.root.startsWith('\\\\?\\'),'run with the canonical Windows extended path returned to the UI')
+  const summary=await call('run_specs',{request:{project:opened.root,specs:[spec],browser:'webview://tauri',headless:true,keepOpen:false}})
   assert.equal(summary.passed,2,JSON.stringify(summary));assert.equal(summary.failed,0,JSON.stringify(summary));assert.ok(summary.report?.files.length===2)
   assert.equal(fs.readFileSync(path.join(project,spec),'utf8'),original)
   await call('ai_settings_save',{settings:{provider:'windows-smoke',model:'mock-model',baseUrl:url+'/v1',apiKey:'windows-local-test-key'}})
