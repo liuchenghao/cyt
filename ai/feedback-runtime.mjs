@@ -4,6 +4,7 @@ import { FrontendRepair } from './frontend-repair.mjs'
 import { object, identifier, credentialSecrets, checkedPath, privateRead, atomicPrivateWrite } from './feedback-safety.mjs'
 import { captureSources } from './frontend-validation.mjs'
 import { InstalledStyles } from './installed-styles.mjs'
+import { scheduleRequestTimeout } from './request-timer.mjs'
 
 export class FeedbackRuntime {
   constructor({ home, settings, createSession, emit = () => {}, root, isBusy = () => false, timeoutMs = 180000, sourceReadOnly = false } = {}) {
@@ -149,12 +150,11 @@ export class FeedbackRuntime {
     return entry
   }
   async execute(entry, feedback, job) {
-    const timer = setTimeout(() => {
+    const stopTimer = scheduleRequestTimeout(() => {
       const session = job.session
       job.controller.abort(new Error('Frontend repair timed out'))
       this.abortSession(session)
     }, this.timeoutMs)
-    timer.unref?.()
     try {
       job.controller.signal.throwIfAborted()
       entry = this.store.updateRepair(entry.id, { state: 'running' })
@@ -176,7 +176,7 @@ export class FeedbackRuntime {
         this.event(entry)
         this.operation(entry, state)
       } catch { /* Private storage failures cannot be made durable; the queued/running entry is recovered on restart. */ }
-    } finally { clearTimeout(timer); this.active.delete(entry.id) }
+    } finally { stopTimer(); this.active.delete(entry.id) }
   }
   failureMessage(error) {
     const message = error?.message

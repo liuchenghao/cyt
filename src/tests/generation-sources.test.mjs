@@ -18,17 +18,17 @@ test('deselecting automation evidence clears its obsolete validation error and p
       root.querySelector('input[type=url]').value = 'https://www.cnfin.com/';
       __submit(root);
     }`)
-    assert.match(await js('document.querySelector(".project-generator form .form-notice.bad").textContent'), /请至少选择一个自动化测试规格/)
+    assert.match(await js('document.querySelector(".project-generator form .form-notice.bad").textContent'), /请至少选择一个自动化测试用例/)
     await js(`document.querySelector('.generation-source input[value=tests]').click()`)
     assert.deepEqual(await js('[...document.querySelectorAll(".generation-source input:checked")].map(input => input.value)'), ['link'])
-    assert.equal(await js('document.querySelector(".project-generator form").textContent.includes("请至少选择一个自动化测试规格")'), false, 'the old error must not be shown after its source is deselected')
+    assert.equal(await js('document.querySelector(".project-generator form").textContent.includes("请至少选择一个自动化测试用例")'), false, 'the old error must not be shown after its source is deselected')
     await js(`__submit(document.querySelector('.project-generator'))`)
     await waitFor('__calls.some(c => c.command === "ai_project_generate")')
     assert.deepEqual(await js('__calls.find(c => c.command === "ai_project_generate").args.request.sources'), ['link'])
     assert.deepEqual(await js('__calls.find(c => c.command === "ai_project_generate").args.request.automationSpecs'), [])
-    assert.equal(await js('document.querySelector(".project-generator form").textContent.includes("请至少选择一个自动化测试规格")'), false)
+    assert.equal(await js('document.querySelector(".project-generator form").textContent.includes("请至少选择一个自动化测试用例")'), false)
     await js(`document.querySelector('.generation-source input[value=tests]').click(); __submit(document.querySelector('.project-generator'))`)
-    assert.match(await js('document.querySelector(".project-generator form .form-notice.bad").textContent'), /请至少选择一个自动化测试规格/, 'the guard must still apply when tests are actually selected')
+    assert.match(await js('document.querySelector(".project-generator form .form-notice.bad").textContent'), /请至少选择一个自动化测试用例/, 'the guard must still apply when tests are actually selected')
     assert.equal(await js('__calls.filter(c => c.command === "ai_project_generate").length'), 1)
     assert.deepEqual(browser.exceptions, [])
   } finally { await browser.close() }

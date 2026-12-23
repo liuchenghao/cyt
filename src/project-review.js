@@ -10,6 +10,7 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   root.append(el('summary', null, '审阅本批次项目'))
   const body = el('div', 'project-review-content')
   const summary = el('p', 'proposal-summary')
+  const layout = el('p', 'muted project-output-layout')
   const validation = el('p', 'form-notice')
   const files = el('div', 'project-files')
   const artifacts = createArtifactsView('项目文档与流程图')
@@ -54,7 +55,7 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   const directoryRow = el('div', 'project-destination-row')
   directoryRow.append(destination.input, pick)
   destination.wrapper.append(heading, directoryRow)
-  body.append(summary, validation, files, artifacts.root, name.wrapper, destination.wrapper, feedback.node)
+  body.append(summary, layout, validation, files, artifacts.root, name.wrapper, destination.wrapper, feedback.node)
   root.append(body)
   let proposal = null
   let savedPath = ''
@@ -91,12 +92,14 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
     root.hidden = false
     if (!preserve) root.open = true
     summary.textContent = value.summary
+    layout.hidden = value.outputLayout !== 'case-per-file'
+    layout.textContent = layout.hidden ? '' : '输出方式：每个用例一个脚本，每类用例一个目录；每个脚本包含一条独立用例及必要钩子。'
     if (!preserve) name.input.value = `${(value.projectName || '测试项目').replace(/[^\p{L}\p{N}._ -]/gu, '-').slice(0, 60)}-${value.projectId.slice(0, 8)}`
     repair.hidden = value.validation?.ok !== false
     const checks = value.validation?.files || []
     validation.className = `form-notice ${value.validation?.ok ? 'ok' : 'bad'}`
     validation.textContent = value.validation?.ok
-      ? `语法检查通过：${checks.length} 个规格，${checks.reduce((n, file) => n + (file.tests?.length || 0), 0)} 条用例。`
+      ? `语法检查通过：${checks.length} 个用例脚本，${checks.reduce((n, file) => n + (file.tests?.length || 0), 0)} 条用例。`
       : checks.filter(file => !file.ok).map(file => `${file.path}：${file.error}`).join('\n') || '规格未通过运行器语法检查。'
     files.replaceChildren()
     editors = value.files.map(file => {
@@ -147,7 +150,7 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
   return { root, show, sync, loadDirectory, clear() {
     proposal = null; savedPath = ''; editors = []
     root.hidden = true; root.open = false; repair.hidden = true; openProject.hidden = true
-    name.input.value = ''; summary.textContent = ''; validation.textContent = ''; feedback.set()
+    name.input.value = ''; summary.textContent = ''; layout.textContent = ''; layout.hidden = true; validation.textContent = ''; feedback.set()
     files.replaceChildren(); artifacts.clear(); sync()
   } }
 }

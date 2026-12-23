@@ -45,11 +45,11 @@ export class SettingsStore {
       next[key] = patch[key].trim()
     }
     if ('maxOutputTokens' in patch) {
-      if (!Number.isInteger(patch.maxOutputTokens) || patch.maxOutputTokens < 256 || patch.maxOutputTokens > 65536) throw new Error('输出 Token 上限须为 256–65536 的整数')
+      if (!Number.isSafeInteger(patch.maxOutputTokens) || patch.maxOutputTokens < 256) throw new Error('输出 Token 上限须为至少 256 的安全整数，不设业务最大值')
       next.maxOutputTokens = patch.maxOutputTokens
     }
     if ('requestTimeoutSeconds' in patch) {
-      if (!Number.isInteger(patch.requestTimeoutSeconds) || patch.requestTimeoutSeconds < 30 || patch.requestTimeoutSeconds > 540) throw new Error('AI 请求超时须为 30–540 秒的整数')
+      if (!Number.isSafeInteger(patch.requestTimeoutSeconds) || patch.requestTimeoutSeconds < 30) throw new Error('AI 请求超时须为至少 30 秒的安全整数，不设业务最大值')
       next.requestTimeoutSeconds = patch.requestTimeoutSeconds
     }
     if ('maxTokensField' in patch) {

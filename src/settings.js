@@ -24,11 +24,12 @@ export function createSettings({ onSaved }) {
   const model = field('模型', { placeholder: '模型 ID' })
   const baseUrl = field('API Base URL（可选）', { type: 'url', placeholder: 'https://api.example.com/v1' })
   const maxOutput = field('模型输出 Token 上限（兼容接口）', { type: 'number', placeholder: '16384' })
-  maxOutput.input.min = '256'; maxOutput.input.max = '65536'; maxOutput.input.step = '1'
+  maxOutput.input.min = '256'; maxOutput.input.step = '1'
+  maxOutput.input.title = '至少256，不设业务最大值；实际输出额度由模型接口决定。'
   const requestTimeout = field('AI 请求超时（秒）', {type:'number',placeholder:'300'})
-  requestTimeout.input.min='30';requestTimeout.input.max='540';requestTimeout.input.step='1'
+  requestTimeout.input.min='30';requestTimeout.input.step='1'
   requestTimeout.input.setAttribute('aria-label','AI 请求超时（秒）')
-  const timeoutHint = el('p','muted','默认300秒，范围30–540秒。超时后可手动重试或继续；继续沿用原任务证据，不自动重新读取项目。')
+  const timeoutHint = el('p','muted','默认300秒，至少30秒，不设业务最大值。请输入安全整数；超时后可手动重试或继续。模型额度及网络服务限制仍由接口决定。')
   const tokenField = el('select')
   tokenField.setAttribute('aria-label','输出 Token 参数兼容方式')
   tokenField.append(option('auto','自动（跟随接口兼容检测）'),option('max_tokens','max_tokens'),option('max_completion_tokens','max_completion_tokens'))

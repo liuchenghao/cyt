@@ -112,6 +112,58 @@ fn run_project_executes_memory_override_without_changing_source() {
 }
 
 #[test]
+fn named_static_responses_reach_the_browser_and_preserve_real_failures() {
+    let browser = browsers().into_iter().find(|item| item.name == "chrome").expect("本机需要 Chrome");
+    struct TemporaryProject(PathBuf);
+    impl Drop for TemporaryProject {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let project = TemporaryProject(std::env::temp_dir().join(format!("ttt-static-response-{}-{}", std::process::id(), free_port().unwrap())));
+    std::fs::create_dir_all(project.0.join("cypress/e2e")).unwrap();
+    std::fs::write(project.0.join("cypress.config.js"), "module.exports = { e2e: { specPattern: 'cypress/e2e/**/*.cy.js' } }").unwrap();
+    std::fs::write(project.0.join("index.html"), r#"<!doctype html><html><body>
+        <h1>Owned response fixture</h1><p id="status"></p><p id="result"></p><p id="enabled"></p>
+        <script>fetch('/api/v1/auth/captcha').then(async response => {
+          const data = await response.json();
+          document.querySelector('#status').textContent = String(response.status);
+          document.querySelector('#result').textContent = data.msg;
+          document.querySelector('#enabled').textContent = String(data.enabled);
+        });</script></body></html>"#).unwrap();
+    let source = r#"
+        const captchaStub = {statusCode:200,body:{code:0,msg:'ok',enabled:true}}
+        const captchaFailStub = {statusCode:503,body:{code:1,msg:'unavailable',enabled:false}}
+        describe('static response',()=>{
+          beforeEach(()=>{
+            cy.intercept('GET','/api/v1/auth/captcha',captchaStub).as('captcha')
+            cy.visit('/');cy.wait('@captcha')
+          })
+          it('successful response',()=>{
+            cy.get('#status').should('have.text','200');cy.get('#result').should('have.text','ok');cy.get('#enabled').should('have.text','true')
+          })
+          it('failure response is preserved',()=>{
+            cy.intercept('GET','/api/v1/auth/captcha',captchaFailStub).as('failure')
+            cy.visit('/');cy.wait('@failure')
+            cy.get('#status').should('have.text','503');cy.get('#result').should('have.text','unavailable');cy.get('#enabled').should('have.text','false')
+          })
+          it('wrong assertion still fails',()=>{cy.get('#result',{timeout:50}).should('have.text','not-ok')})
+        })
+    "#;
+    let spec = project.0.join("cypress/e2e/response.cy.js");
+    std::fs::write(&spec, source).unwrap();
+    let summary = run_project(RunOptions {
+        project: project.0.clone(), specs: Vec::new(), overrides: Default::default(), browser: PathBuf::from(browser.path),
+        headless: true, ignore_certificate_errors: false, viewport: None,
+        base_url: Some(format!("http://127.0.0.1:{}", free_port().unwrap())),
+        stop: Arc::new(AtomicBool::new(false)), pid: Arc::new(Mutex::new(None)), page: None, until: None, hold: None,
+    }, &|_| {}).unwrap();
+    assert_eq!(summary.passed, 2, "{summary:?}");
+    assert_eq!(summary.failed, 1, "{summary:?}");
+    assert!(!summary.cancelled);
+    assert!(summary.tests[2].error.as_deref().unwrap_or("").contains("not-ok"), "{summary:?}");
+    assert_eq!(std::fs::read_to_string(spec).unwrap(), source);
+}
+
+#[test]
 fn kitchen_reports_two_passes_and_one_failure() {
     let browser = browsers()
         .into_iter()

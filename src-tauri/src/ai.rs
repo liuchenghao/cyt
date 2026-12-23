@@ -9,6 +9,15 @@ mod diagnostics;
 type Reply = Result<Value, String>;
 type Pending = Arc<Mutex<HashMap<String, Sender<Reply>>>>;
 
+fn receive_reply(receiver: &mpsc::Receiver<Reply>, command: &str, transport_timeout: Duration) -> Reply {
+    // Generation's configured deadline and cancellation are enforced by Node, not a fixed IPC cap.
+    if matches!(command, "ai_generate" | "ai_adjust" | "ai_project_generate") {
+        receiver.recv().map_err(|_| "AI 服务响应通道已断开".to_string())?
+    } else {
+        receiver.recv_timeout(transport_timeout).map_err(|_| "AI 服务响应超时或进程已退出".to_string())?
+    }
+}
+
 struct Process {
     child: Child,
     stdin: ChildStdin,
@@ -52,9 +61,8 @@ impl AiService {
         let id = self.sequence.fetch_add(1, Ordering::SeqCst).to_string();
         let (sender, receiver) = mpsc::channel();
         let pending = self.send(state, json!({"id": id, "command": command, "args": args}), &id, sender)?;
-        let result = receiver.recv_timeout(Duration::from_secs(600));
+        let reply = receive_reply(&receiver, command, Duration::from_secs(600));
         pending.lock().map_err(|e| e.to_string())?.remove(&id);
-        let reply = result.map_err(|_| "AI 服务响应超时或进程已退出".to_string())?;
         if matches!(&reply, Err(error) if error == "Pi AI 服务已退出") {
             let mut slot = self.process.lock().map_err(|e| e.to_string())?;
             if let Some(process) = slot.as_mut().filter(|process| Arc::ptr_eq(&process.pending, &pending)) {
@@ -241,6 +249,24 @@ async fn request(state: Arc<AppState>, command: &'static str, args: Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_waits_for_the_backend_deadline_while_other_commands_keep_transport_timeout() {
+        for command in ["ai_generate", "ai_adjust", "ai_project_generate"] {
+            let (sender, receiver) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                sender.send(Ok(json!({"completed":true}))).unwrap();
+            });
+            assert_eq!(receive_reply(&receiver, command, Duration::from_millis(1)).unwrap(), json!({"completed":true}));
+            thread.join().unwrap();
+        }
+        let (_sender, receiver) = mpsc::channel();
+        assert!(receive_reply(&receiver, "ai_settings_get", Duration::from_millis(1)).unwrap_err().contains("超时"));
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        assert!(receive_reply(&receiver, "ai_generate", Duration::from_millis(1)).unwrap_err().contains("断开"));
+    }
 
     #[test]
     fn startup_exit_exposes_status_and_safe_category() {

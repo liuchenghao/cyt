@@ -12,6 +12,8 @@ import { loadSavedProject, buildSavedDocuments } from './saved-project-documents
 import { modelResponse, outputLimitError } from './model-response.mjs'
 import { ConfigPackageStore } from './config-packages.mjs'
 import { credentialSecrets } from './feedback-safety.mjs'
+import { projectOutputLayout, projectLayoutGuidance } from './project-layout.mjs'
+import { scheduleRequestTimeout } from './request-timer.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
@@ -29,7 +31,7 @@ function textRequirement(args) {
 
 function readAutomationTests(project, values) {
   if (!Array.isArray(values)) return []
-  if (values.length > 50) throw new Error('自动化测试用例不能超过 50 个规格文件')
+  if (values.length > 50) throw new Error('自动化测试用例不能超过 50 个用例脚本')
   let total = 0
   return values.map(relative => {
     const file = readSpec(project, relative, true)
@@ -119,6 +121,7 @@ export class AiController {
       this.feedback = new FeedbackRuntime({home:fs.realpathSync.native(this.settings.home),settings:{read:()=>this.runtimeSettings()},root:this.feedbackRoot,
         createSession:this.createSession,emit:this.emit,timeoutMs:this.timeoutMs ?? this.requestTimeout(this.runtimeSettings()),isBusy:()=>this.active.size>0,sourceReadOnly:this.sourceReadOnly})
     }
+    this.feedback.timeoutMs = this.requestTimeout(this.runtimeSettings())
     if(this.scheduleFeedback)this.feedback.start()
     return this.feedback
   }
@@ -174,7 +177,7 @@ export class AiController {
 
   requestTimeout(settings) {
     const seconds = settings.requestTimeoutSeconds
-    return this.timeoutMs ?? (Number.isInteger(seconds) && seconds >= 30 && seconds <= 540 ? seconds : 300) * 1000
+    return this.timeoutMs ?? (Number.isSafeInteger(seconds) && seconds >= 30 ? seconds : 300) * 1000
   }
   settingsHash(settings) {
     return createHash('sha256').update(JSON.stringify({...settings,requestTimeoutSeconds:undefined})).digest('hex')
@@ -218,8 +221,7 @@ export class AiController {
       return abortable(job.session.prompt(text),signal)
     }
     this.active.set(key,job)
-    const timer = setTimeout(() => {job.timedOut=true;job.controller.abort(new Error(`AI 请求超时（${Math.ceil(timeoutMs / 1000)} 秒；阶段：${job.phase}）。不会自动重试；可手动重试或在上下文有效时继续。`))},timeoutMs)
-    timer.unref?.()
+    const stopTimer = scheduleRequestTimeout(() => {job.timedOut=true;job.controller.abort(new Error(`AI 请求超时（${Math.ceil(timeoutMs / 1000)} 秒；阶段：${job.phase}）。不会自动重试；可手动重试或在上下文有效时继续。`))},timeoutMs)
     let unsubscribe = () => {}, retained = false
     try {
       event({type:'started',spec:options.spec || '',test:options.test || ''})
@@ -240,7 +242,7 @@ export class AiController {
       signal.throwIfAborted()
       return result
     } catch (error) {
-      clearTimeout(timer)
+      stopTimer()
       unsubscribe()
       let resumeToken = null
       // Abort and settle before retaining; an old request must never overlap its continuation.
@@ -263,7 +265,7 @@ export class AiController {
       event({type:job.cancelled || (signal.aborted && !job.timedOut) ? 'cancelled' : 'error',text:message,resumeToken,canContinue:Boolean(resumeToken)})
       throw new Error(message)
     } finally {
-      clearTimeout(timer);unsubscribe()
+      stopTimer();unsubscribe()
       if (!retained) job.session?.dispose()
       this.active.delete(key)
     }
@@ -272,6 +274,8 @@ export class AiController {
   async projectGenerate(args, id) {
     if (!['string', 'number'].includes(typeof id) || String(id).length > 200) throw new Error('AI 请求需要唯一 id')
     if (typeof args.instruction !== 'string' || args.instruction.length > 50000) throw new Error('生成要求不能超过 50000 字符')
+    const outputLayout = projectOutputLayout(args.outputLayout)
+    const layoutGuidance = projectLayoutGuidance(outputLayout)
     const preliminary = sourceList(args)
     if (!preliminary.length) throw new Error('请至少选择一个生成依据')
     const needsProject = preliminary.includes('project') || preliminary.includes('tests')
@@ -289,24 +293,24 @@ export class AiController {
     const options = {project,skillPath:skill.path,includeProject:evidence.sources.includes('project'),projectMode:true,test:'项目生成'}
     return this.runGeneration('ai_project_generate',id,settings,options,async (job,event,prompt,continuing) => {
       const signal = job.controller.signal
-      await prompt(continuing ? '继续原任务。沿用原始要求、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 项目提案 {projectName,summary,files}，不要只输出剩余片段。不得删除断言或跳过用例；证据不足在 summary 中说明。'
-        : projectPrompt({ ...args, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill, settings))
+      await prompt(continuing ? '继续原任务。沿用原始要求、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 项目提案 {projectName,summary,files}，不要只输出剩余片段。不得删除断言或跳过用例；证据不足在 summary 中说明。' + layoutGuidance
+        : projectPrompt({ ...args, outputLayout, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill, settings))
       signal.throwIfAborted()
       const checkFinal = () => modelResponse(job.session, event)
       if (checkFinal()?.stopReason === 'toolUse') {
         event({ type: 'finalizing', text: '已结束读取，正在整理项目文件…' })
         job.session.setActiveToolsByName([])
-        await prompt('读取结束。禁止调用工具，只返回完整 JSON 项目提案 {projectName,summary,files}；files 至少包含一个 cypress/e2e/*.cy.js 规格。依据已确认的页面和代码设计断言，未确认点写入 summary。')
+        await prompt('读取结束。禁止调用工具，只返回完整 JSON 项目提案 {projectName,summary,files}；files 至少包含一个 cypress/e2e/*.cy.js 规格。依据已确认的页面和代码设计断言，未确认点写入 summary。' + layoutGuidance)
         signal.throwIfAborted()
         checkFinal()
       }
-      const metadata = { baseUrl: url, source: evidence.sources.join('+'), sourceProject: evidence.sources.includes('project') ? project : '', pageContext: args.pageContext }
+      const metadata = { baseUrl: url, source: evidence.sources.join('+'), sourceProject: evidence.sources.includes('project') ? project : '', pageContext: args.pageContext, outputLayout }
       let result
       try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }
       catch (error) {
         event({ type: 'repairing', text: '项目提案不完整，正在请求可保存版本…' })
         job.session.setActiveToolsByName?.([])
-        await prompt(`上次提案格式错误：${error.message}。只返回唯一 JSON 项目提案 {projectName,summary,files}。files 必须包含至少一个完整的 cypress/e2e/*.cy.js 文件；不要解释，不要 Markdown，不要调用工具。`)
+        await prompt(`上次提案格式或输出结构错误：${error.message}。只返回唯一 JSON 项目提案 {projectName,summary,files}。files 必须包含至少一个完整的 cypress/e2e/*.cy.js 文件；不要解释，不要 Markdown，不要调用工具。` + layoutGuidance)
         signal.throwIfAborted()
         checkFinal()
         try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }

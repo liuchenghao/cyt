@@ -3,6 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { artifactBytes, buildProjectArtifacts } from './project-artifacts.mjs'
 import { fileURLToPath } from 'node:url'
+import { projectOutputLayout, validateProjectLayout } from './project-layout.mjs'
 
 function reportingFiles() {
   return [['ttt-report.mjs','reporting.mjs'],['report-format.mjs','report-format.mjs'],['output-files.mjs','output-files.mjs']]
@@ -34,7 +35,8 @@ function parseProject(text) {
 export class GeneratedProjectStore {
   constructor() { this.projects = new Map() }
 
-  add(text, { baseUrl, source = 'url', sourceProject = '', pageContext = null } = {}) {
+  add(text, { baseUrl, source = 'url', sourceProject = '', pageContext = null, outputLayout = 'batch' } = {}) {
+    projectOutputLayout(outputLayout)
     const parsed = parseProject(text)
     if (!parsed || typeof parsed.summary !== 'string' || !parsed.summary.trim() || parsed.summary.length > 50000) throw new Error('项目提案缺少摘要')
     if (!Array.isArray(parsed.files) || !parsed.files.length || parsed.files.length > 50) throw new Error('项目需要 1 至 50 个规格文件')
@@ -51,11 +53,12 @@ export class GeneratedProjectStore {
     }).filter(Boolean)
     if (!specs.length) throw new Error('项目至少需要一个 .cy 规格文件')
     if (specs.reduce((size, file) => size + file.content.length, 0) > 2 * 1024 * 1024) throw new Error('项目内容超过 2 MiB')
+    validateProjectLayout(specs, outputLayout)
     const url = baseUrl ? pageUrl(baseUrl) : ''
     const projectId = randomUUID()
     const data = {
       projectId, projectName: typeof parsed.projectName === 'string' ? parsed.projectName.trim() : '', summary: parsed.summary,
-      baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url,
+      baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url, outputLayout,
       files: [{ path: 'cypress.config.js', content: `import { attachReports } from './ttt/reporting.mjs'\nexport default { experimentalInteractiveRunEvents: true, e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}', setupNodeEvents(on, config) { attachReports(on, config); return config } } }\n` }, ...specs, ...reportingFiles()],
     }
     this.projects.set(projectId, data)
@@ -95,6 +98,7 @@ export class GeneratedProjectStore {
     if (updatedFiles.filter(file => specPath.test(file.path)).reduce((size, file) => size + Buffer.byteLength(file.content, 'utf8'), 0) > 2 * 1024 * 1024) {
       throw new Error('项目规格内容超过 2 MiB')
     }
+    validateProjectLayout(updatedFiles.filter(file => specPath.test(file.path)), project.outputLayout)
     // A new ID cannot inherit the old revision's parser approval or be saved through a stale client.
     const updated = { ...project, projectId: randomUUID(), files: updatedFiles, artifacts: [] }
     this.projects.delete(projectId)
@@ -105,6 +109,7 @@ export class GeneratedProjectStore {
   save({ projectId, destination, projectName }) {
     const project = this.projects.get(projectId)
     if (!project) throw new Error('项目提案不存在或已保存，请重新生成')
+    validateProjectLayout(project.files.filter(file => specPath.test(file.path)), project.outputLayout)
     if (typeof destination !== 'string' || !destination.trim() || !path.isAbsolute(destination)) throw new Error('请填写项目保存目录的绝对路径')
     const name = safeName(projectName || project.projectName || `generated-tests-${projectId.slice(0, 8)}`)
     fs.mkdirSync(destination, { recursive: true })

@@ -74,7 +74,7 @@ test('generation reset clears inputs and saved previews while preserving project
     assert.equal(await js(`${reset}.getBoundingClientRect().left>document.querySelector('.generation-heading h1').getBoundingClientRect().right`), true)
     await js(`__click('重置',document.querySelector('.generation-heading'))`)
     assert.equal(await js('document.querySelectorAll(".generation-source input:checked,.generation-test-sources input:checked").length'), 0)
-    assert.equal(await js('document.querySelector(".project-generator form select").value'), 'batch')
+    assert.equal(await js('document.querySelector(".project-generator form select").value'), 'grouped')
     assert.deepEqual(await js(`[...document.querySelectorAll('.project-generator input[type=url],.project-generator input[type=file],.project-generator form textarea')].map(input=>input.value)`), ['', '', '', '', ''])
     assert.equal(await js(`document.querySelector('input[placeholder="cypress/e2e/ai-generated.cy.js"]').value`), 'cypress/e2e/ai-generated.cy.js')
     assert.equal(await js('document.querySelector(".project-generator form .source-editor pre").textContent'), '')

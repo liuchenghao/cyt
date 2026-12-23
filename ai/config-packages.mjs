@@ -76,7 +76,7 @@ export function validateConfigPackage(value) {
       }
       settings[key] = url
     } else if (key === 'maxOutputTokens') {
-      if (!Number.isInteger(item) || item < 256 || item > 65536) throw new Error('配置包输出 Token 上限无效')
+      if (!Number.isSafeInteger(item) || item < 256) throw new Error('配置包输出 Token 上限须为至少 256 的安全整数，不设业务最大值')
       settings[key] = item
     } else if (key === 'maxTokensField') {
       if (!['auto', 'max_tokens', 'max_completion_tokens'].includes(item)) throw new Error('配置包 Token 参数无效')

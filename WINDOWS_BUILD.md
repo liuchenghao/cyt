@@ -28,6 +28,18 @@ target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
 不要只拷贝编译目录中的 `ttt.exe`：它需要旁边的 `runtime/`。`test:windows` 会把 EXE 和运行资源复制到临时目录，使用临时用户/设置目录和只含系统目录的 PATH，验证页面探测、两份不同拦截的用例、真实报告、实际 SDK + 本地 mock SSE、PNG/XMind 和脱敏日志；不会运行真实远端业务、修改原规格或自动应用反馈修复。
 
+## 开发调试与 Rust 单测
+
+日常开发无需先复制安装包的 Node/Python 运行资源。在项目根目录运行：
+
+```powershell
+npm run check:rust
+npm run test:rust
+npm run dev:desktop
+```
+
+开发配置只清空 `bundle.resources`，源码模式仍使用工作区和 PATH 中的 Node。Rust 入口在子进程中合并该设置，保留其他配置、不改父进程环境，不接受 release/profile 参数。直接 Cargo 不会执行资源准备步骤；如果报 `resource path ../target/app-runtime doesn't exist`，请使用上述开发入口，而不是创建空目录。正式 EXE 继续使用 `build:windows`，仍要求准备并验证完整 Windows 运行资源；开发配置不能用于交付。
+
 ## Pi 服务仍退出时先诊断
 
 请先在 Windows 工作区运行，不必为了取得诊断结果先重建 EXE：

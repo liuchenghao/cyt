@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:desktop": "tauri dev --config src-tauri/tauri.dev.conf.json",
+    "check:rust": "node scripts/rust-dev.mjs check --locked -p ttt",
+    "test:rust": "node scripts/rust-dev.mjs test --locked -p ttt --lib -- --test-threads=1",
     "build": "vite build",
     "prepare:dmg": "node scripts/prepare-dmg.mjs",
     "prepare:windows": "node scripts/prepare-windows.mjs",

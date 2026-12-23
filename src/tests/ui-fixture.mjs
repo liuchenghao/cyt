@@ -77,6 +77,12 @@ export const fixture = `
     else if (command === 'ai_project_generate') {
       data = {projectId: 'batch-1', projectName: '首页', summary: '首页测试', files: [{path: 'cypress/e2e/home.cy.js', content: 'describe("home",()=>{it("title",()=>{cy.visit("/");cy.get("h1").should("have.text","Kitchen")})})'}], validation: {ok:true, files:[{path:'cypress/e2e/home.cy.js',ok:true,tests:['home / title']}]}};
       if (window.__invalidProject && !args.request.repairIssues) data.validation = {ok:false,files:[{path:'cypress/e2e/home.cy.js',ok:false,error:'第 21 行：不支持的命令 within'}]};
+      data.outputLayout=args.request.outputLayout || (args.request.resumeToken ? window.__projectOutputLayout : '') || 'batch';
+      window.__projectOutputLayout=data.outputLayout;
+      if(data.outputLayout==='case-per-file') {
+        data.files=data.files.map(file=>({...file,path:'cypress/e2e/home/home-title.cy.js'}));
+        data.validation.files=data.validation.files.map(file=>({...file,path:'cypress/e2e/home/home-title.cy.js'}));
+      }
       window.__emit({event:'ai-event',payload:{id:args.request.id,type:'model',provider:'custom',model:'configured-model'}});
       if (window.__holdAi) data = await new Promise(resolve => {window.__finishAi = () => resolve(data)});
       window.__projectProposal = data;
@@ -88,7 +94,7 @@ export const fixture = `
       const updated = current.files.map(file => ({...file, content: modified.get(file.path) ?? file.content}));
       const valid = !updated.some(file => file.content.includes('cy.unsupported'));
       data = {...current, projectId:'batch-edit-' + (window.__projectEditCount = (window.__projectEditCount || 0) + 1), files:updated,
-        validation:{ok:valid,files:[{path:'cypress/e2e/home.cy.js',ok:valid,...(valid ? {tests:['home / title']} : {error:'不支持的命令 unsupported'})}]}};
+        validation:{ok:valid,files:[{path:updated.find(file=>file.path.includes('.cy.')).path,ok:valid,...(valid ? {tests:['home / title']} : {error:'不支持的命令 unsupported'})}]}};
       window.__projectProposal = data;
     }
     else if (command === 'ai_project_save') data = {projectPath:'/generated/batch-1',projectId:args.request.projectId};

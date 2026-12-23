@@ -291,6 +291,8 @@ test('actual built-in Pi model accepts runtime API key without making a model re
   })
   t.after(() => session.dispose())
   assert.equal(session.model.provider, 'openai')
+  assert.match(session.systemPrompt,/响应优先直接内联/)
+  assert.match(session.systemPrompt,/不要通过函数、展开、getter、计算字段/)
   assert.deepEqual(session.getActiveToolNames().sort(), ['project_list', 'project_read'])
 })
 
@@ -336,6 +338,8 @@ test('actual three Pi SDKs use custom OpenAI SSE endpoint with only confined rea
   const linkSession = await createPiSession({ project: f.project, skillPath: f.skillPath,
     includeProject: false, projectMode: true, settings: controller.settings.read(), signal: new AbortController().signal })
   t.after(() => linkSession.dispose())
+  assert.match(linkSession.systemPrompt,/响应优先直接内联/)
+  assert.match(linkSession.systemPrompt,/只能由静态字面值与已声明常量组成/)
   const linkRead = linkSession.agent.state.tools.find(tool => tool.name === 'project_read')
   await assert.rejects(linkRead.execute('source-denied', { path: path.join(f.project, f.spec) }), /超出/)
   const skill = await linkRead.execute('skill-allowed', { path: f.skillPath })

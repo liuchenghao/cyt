@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
 const SKIP_ARG: &str = "\u{0}";
+const STATIC_VALUE_BYTES: usize = 1024 * 1024;
 pub(crate) const BASE_URL_MARK: char = '\u{3}';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +69,7 @@ struct Function {
     params: Vec<Param>,
     start: usize,
     end: usize,
+    static_values: HashMap<String, Value>,
 }
 
 #[derive(Clone)]
@@ -83,6 +87,9 @@ struct Factory {
 #[derive(Clone)]
 struct Env {
     bindings: HashMap<String, String>,
+    static_values: HashMap<String, Value>,
+    used_static_object: Rc<Cell<bool>>,
+    unsupported_static_js: Rc<RefCell<Option<String>>>,
     functions: HashMap<String, Function>,
     factories: HashMap<String, Factory>,
 }
@@ -108,6 +115,9 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
     };
     let mut env = Env {
         bindings: HashMap::new(),
+        static_values: HashMap::new(),
+        used_static_object: Rc::new(Cell::new(false)),
+        unsupported_static_js: Rc::new(RefCell::new(None)),
         functions: HashMap::new(),
         factories: HashMap::new(),
     };
@@ -124,6 +134,9 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
         }
     }
     cursor.parse_items(&mut ctx, &mut env)?;
+    if env.used_static_object.get() {
+        if let Some(error) = env.unsupported_static_js.borrow().as_ref() { return Err(error.clone()); }
+    }
     stamp(
         &mut ctx.tests,
         &ctx.before,
@@ -344,6 +357,10 @@ impl<'a> Cursor<'a> {
             }
         }
         if let Some(name) = self.read_ident() {
+            if let Some(value) = env.static_values.get(&name).filter(|value| value.is_object() || value.is_array()) {
+                env.used_static_object.set(true);
+                return Ok(if is_option_bag(value) { SKIP_ARG.into() } else { value.to_string() });
+            }
             let value = self.ident_value(env, &name)?;
             return self.parse_joined_from(value, env);
         }
@@ -381,6 +398,9 @@ impl<'a> Cursor<'a> {
         }
         if let Some(factory) = env.factories.get(name).cloned() {
             return self.call_factory(env, &factory);
+        }
+        if let Some(value) = env.static_values.get(name) {
+            return Ok(value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()));
         }
         env.bindings
             .get(name)
@@ -532,6 +552,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_route_handler(&mut self, env: &Env) -> Result<String, String> {
+        env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("使用命名静态对象的 intercept 只支持静态响应参数，不支持请求回调"));
         let _ = self.capture_balanced('(', ')')?;
         self.skip_ws();
         if !self.rest().starts_with("=>") {
@@ -631,8 +652,12 @@ impl<'a> Cursor<'a> {
             return Ok(Value::from(number));
         }
         if let Some(name) = self.read_ident() {
+            if let Some(value) = env.static_values.get(&name) {
+                if value.is_object() || value.is_array() { env.used_static_object.set(true); }
+                return self.js_member(value.clone(), env);
+            }
             if let Some(value) = env.bindings.get(&name) {
-                let base = Value::String(value.clone());
+                let base = serde_json::from_str::<Value>(value).ok().filter(|value| value.is_array() || value.is_object()).unwrap_or_else(|| Value::String(value.clone()));
                 return self.js_member(base, env);
             }
             if let Some(factory) = env.factories.get(&name).cloned() {
@@ -647,13 +672,6 @@ impl<'a> Cursor<'a> {
 
     fn js_member(&mut self, base: Value, _env: &Env) -> Result<Value, String> {
         let mut value = base;
-        if let Value::String(text) = &value {
-            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                if parsed.is_array() || parsed.is_object() {
-                    value = parsed;
-                }
-            }
-        }
         loop {
             let mark = self.i;
             self.skip_ws();
@@ -675,6 +693,7 @@ impl<'a> Cursor<'a> {
     fn parse_js_object(&mut self, env: &Env) -> Result<Value, String> {
         self.expect('{')?;
         let mut map = Map::new();
+        let mut bytes = 2usize;
         loop {
             self.skip_ws();
             if self.eat('}') {
@@ -688,6 +707,8 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             self.expect(':')?;
             let value = self.parse_or_value(env)?;
+            bytes += serde_json::to_string(&key).unwrap_or_default().len() + value.to_string().len() + 2;
+            if bytes > STATIC_VALUE_BYTES { return Err(self.err("静态对象展开超过 1 MiB")); }
             map.insert(key, value);
             self.skip_ws();
             if self.eat(',') {
@@ -703,12 +724,16 @@ impl<'a> Cursor<'a> {
     fn parse_js_array(&mut self, env: &Env) -> Result<Value, String> {
         self.expect('[')?;
         let mut items = Vec::new();
+        let mut bytes = 2usize;
         loop {
             self.skip_ws();
             if self.eat(']') {
                 break;
             }
-            items.push(self.parse_or_value(env)?);
+            let value = self.parse_or_value(env)?;
+            bytes += value.to_string().len() + 1;
+            if bytes > STATIC_VALUE_BYTES { return Err(self.err("静态数组展开超过 1 MiB")); }
+            items.push(value);
             self.skip_ws();
             if self.eat(',') {
                 continue;
@@ -916,7 +941,7 @@ impl<'a> Cursor<'a> {
             i: start,
             end,
         }
-        .parse_items(&mut child, env)?;
+        .parse_items(&mut child, &mut env.clone())?;
         if child.skip {
             return Ok(());
         }
@@ -936,7 +961,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_it(&mut self, modifier: &str, ctx: &mut Ctx, env: &mut Env) -> Result<(), String> {
         let (name, start, end) = self.parse_heading()?;
-        let commands = parse_commands(self.src, start, end, env)?;
+        let commands = parse_commands(self.src, start, end, &mut env.clone())?;
         if ctx.skip || modifier == "skip" {
             return Ok(());
         }
@@ -971,14 +996,24 @@ impl<'a> Cursor<'a> {
                 return Ok(spawned);
             }
             self.skip_ws();
-            if self.at_string() {
+            env.static_values.remove(&name);
+            if self.peek() == Some('{') {
+                let value = self.parse_js_value(env)?;
+                env.bindings.remove(&name);
+                env.static_values.insert(name, value);
+            } else if self.at_string() {
                 let value = self.parse_string()?;
                 let value = self.apply_repeat(value)?;
+                env.static_values.insert(name.clone(), Value::String(value.clone()));
                 env.bindings.insert(name, value);
             } else if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
                 let value = self.parse_number()?;
+                env.static_values.insert(name.clone(), serde_json::from_str(&value).map_err(|_| self.err("期望数字"))?);
                 env.bindings.insert(name, value);
-            } else if self.eat_ident("true") || self.eat_ident("false") || self.eat_ident("null") || self.eat_ident("undefined") {
+            } else if self.rest().starts_with("true") || self.rest().starts_with("false") || self.rest().starts_with("null") || self.rest().starts_with("undefined") {
+                let value = self.parse_js_value(env)?;
+                env.bindings.insert(name.clone(), value.to_string());
+                env.static_values.insert(name, value);
             } else if self.peek() == Some('(') && self.looks_like_arrow() {
                 if let Some(factory) = self.parse_factory()? {
                     env.factories.insert(name, factory);
@@ -993,6 +1028,7 @@ impl<'a> Cursor<'a> {
                         self.i = mark;
                         spawned.extend(self.finish_invocation(&rhs, env)?);
                     } else if rhs == "new" {
+                        env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持构造函数初始化器"));
                         self.skip_ws();
                         let _ = self.read_ident();
                         self.skip_ws();
@@ -1000,13 +1036,20 @@ impl<'a> Cursor<'a> {
                             let _ = self.capture_balanced('(', ')')?;
                         }
                     } else if self.peek() == Some('(') || self.peek() == Some('.') {
+                        env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持动态声明初始化器"));
                         self.i = mark;
                         self.skip_expression()?;
                     } else {
-                        let value = self.ident_value(env, &rhs)?;
-                        env.bindings.insert(name, value);
+                        if let Some(value) = env.static_values.get(&rhs).cloned() {
+                            env.bindings.insert(name.clone(), value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()));
+                            env.static_values.insert(name, value);
+                        } else {
+                            let value = self.ident_value(env, &rhs)?;
+                            env.bindings.insert(name, value);
+                        }
                     }
                 } else {
+                    env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持动态声明初始化器"));
                     self.skip_expression()?;
                     self.finish_binding();
                     return Ok(spawned);
@@ -1174,7 +1217,7 @@ impl<'a> Cursor<'a> {
         let params = self.parse_params()?;
         self.skip_ws();
         let (start, end) = self.capture_balanced('{', '}')?;
-        env.functions.insert(name, Function { params, start, end });
+        env.functions.insert(name, Function { params, start, end, static_values: env.static_values.clone() });
         Ok(())
     }
 
@@ -1283,8 +1326,11 @@ impl<'a> Cursor<'a> {
                 .cloned()
                 .ok_or_else(|| self.err(&format!("不支持的语句 {name}")))?;
             let mut local = env.clone();
+            for (name, value) in &local.static_values { if value.is_object() { local.bindings.remove(name); } }
+            local.static_values = function.static_values.clone();
             for (index, param) in function.params.iter().enumerate() {
                 let value = args.get(index).cloned().unwrap_or_default();
+                local.static_values.remove(&param.name);
                 local.bindings.insert(param.name.clone(), value);
             }
             let commands = parse_commands(self.src, function.start, function.end, &mut local)?;
@@ -1301,7 +1347,7 @@ impl<'a> Cursor<'a> {
         self.expect(')')?;
         self.skip_ws();
         let _ = self.eat(';');
-        let commands = parse_commands(self.src, start, end, env)?;
+        let commands = parse_commands(self.src, start, end, &mut env.clone())?;
         match kind {
             "before" => ctx.before.extend(commands),
             "beforeEach" => ctx.before_each.extend(commands),
@@ -1339,11 +1385,15 @@ fn parse_commands(
                 if cursor.rest().starts_with("cy.") {
                     chains.extend(cursor.parse_invocation(env)?);
                 } else {
+                    env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象不支持返回 JavaScript 表达式"));
                     cursor.skip_statement()?;
                 }
             }
             "cy" => chains.push(cursor.parse_chain(env)?),
             _ => {
+                if !env.functions.contains_key(&ident) {
+                    env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象只支持声明和命令参数，不支持修改或其他 JavaScript 语句"));
+                }
                 if !env.functions.contains_key(&ident) && cursor.peek() == Some('.') {
                     cursor.skip_statement()?;
                 } else {
@@ -1351,6 +1401,10 @@ fn parse_commands(
                 }
             }
         }
+    }
+    // Only newly consumed static objects tighten legacy callback handling; unused local objects do not change old specs.
+    if env.used_static_object.get() {
+        if let Some(error) = env.unsupported_static_js.borrow().as_ref() { return Err(error.clone()); }
     }
     Ok(chains)
 }
@@ -1421,12 +1475,15 @@ impl<'a> Cursor<'a> {
             .cloned()
             .ok_or_else(|| self.err(&format!("不支持的语句 {name}")))?;
         let mut local = env.clone();
+        for (name, value) in &local.static_values { if value.is_object() { local.bindings.remove(name); } }
+        local.static_values = function.static_values.clone();
         for (index, param) in function.params.iter().enumerate() {
             let value = args
                 .get(index)
                 .cloned()
                 .or_else(|| param.default.clone())
                 .unwrap_or_default();
+            local.static_values.remove(&param.name);
             local.bindings.insert(param.name.clone(), value);
         }
         let mut body = parse_commands(self.src, function.start, function.end, &mut local)?;
@@ -1457,6 +1514,9 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             self.skip_ws();
+            if matches!(method.as_str(), "then" | "window" | "task" | "on") {
+                env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持 JavaScript 回调或 window/task/on 命令；请使用静态命令链"));
+            }
             if method == "then" {
                 let (start, end) = self.capture_balanced('(', ')')?;
                 let body = &self.src[start..end];
@@ -1506,11 +1566,12 @@ impl<'a> Cursor<'a> {
             let arg = self.parse_arg(env)?;
             if arg == SKIP_ARG {
                 let bag = &self.src[saved..self.i];
-                if let Some(ms) = number_field(bag, "timeout") {
-                    parsed.timeout_ms = Some(ms);
-                }
-                if bag.contains("force") && bag.contains("true") {
-                    parsed.force = true;
+                if let Some(value) = env.static_values.get(bag.trim()) {
+                    if let Some(ms) = value.get("timeout").and_then(Value::as_u64) { parsed.timeout_ms = Some(ms); }
+                    if value.get("force").and_then(Value::as_bool) == Some(true) { parsed.force = true; }
+                } else {
+                    if let Some(ms) = number_field(bag, "timeout") { parsed.timeout_ms = Some(ms); }
+                    if bag.contains("force") && bag.contains("true") { parsed.force = true; }
                 }
                 continue;
             }
@@ -1627,6 +1688,9 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         };
         let env = Env {
             bindings: HashMap::new(),
+            static_values: HashMap::new(),
+            used_static_object: Rc::new(Cell::new(false)),
+            unsupported_static_js: Rc::new(RefCell::new(None)),
             functions: HashMap::new(),
             factories: HashMap::new(),
         };
@@ -2788,6 +2852,168 @@ mod tests {
     use super::parse_spec;
 
     #[test]
+    fn resolves_named_static_intercept_responses() {
+        let source = r#"
+            const captchaStub = {
+                statusCode: 200,
+                body: {
+                    code: 0, msg: 'ok',
+                    data: { captchaId: 'cap-0001', image: 'data:image/png;base64,iVBORw0KGgo=' },
+                    ts: 0,
+                },
+            }
+            describe('登录页', () => {
+                beforeEach(() => {
+                    cy.intercept('GET', '/api/v1/auth/captcha', captchaStub).as('captcha')
+                    cy.visit('/login')
+                    cy.wait('@captcha')
+                })
+                it('验证码', () => { cy.get('img').should('be.visible') })
+            })
+        "#;
+        let inline = source.replace("captchaStub).as", "{statusCode:200,body:{code:0,msg:'ok',data:{captchaId:'cap-0001',image:'data:image/png;base64,iVBORw0KGgo='},ts:0}}).as");
+        let tests = parse_spec(source).expect("a named static response must match an inline response");
+        assert_eq!(tests, parse_spec(&inline).expect("inline control must parse"));
+        let calls = &tests[0].before_each[0];
+        assert_eq!(calls[0].method, "intercept");
+        assert_eq!(&calls[0].args[..2], ["GET", "/api/v1/auth/captcha"]);
+        let response: serde_json::Value = serde_json::from_str(&calls[0].args[2]).unwrap();
+        assert_eq!(response, serde_json::json!({"statusCode":200,"body":{"code":0,"msg":"ok","data":{"captchaId":"cap-0001","image":"data:image/png;base64,iVBORw0KGgo="},"ts":0}}));
+        assert_eq!(calls[1].method, "as");
+        assert_eq!(calls[1].args, ["captcha"]);
+        assert_eq!(tests[0].commands[0][1].method, "should");
+        assert!(crate::validate_spec(source).is_ok());
+        assert!(crate::describe_spec(source).is_ok());
+    }
+
+    #[test]
+    fn named_responses_keep_nested_values_and_isolated_scope() {
+        let source = r#"
+            const STATUS = 503, ENABLED = false, EMPTY = null, MESSAGE = '暂不可用', TEXT = '{}'
+            const sharedReadyStub = { statusCode: STATUS, body: { message: MESSAGE, enabled: ENABLED, empty: EMPTY, text: TEXT, records: [{id: 1}, {id: 2}] } }
+            const sharedCopy = sharedReadyStub
+            describe('outer', () => {
+                describe('inner', () => {
+                    const sharedCopy = { statusCode: 201, body: { code: 1 } }
+                    it('inner', () => { cy.intercept('GET','/inner',sharedCopy).as('inner'); cy.get('h1').should('exist') })
+                })
+                it('outer', () => { cy.intercept('GET','/outer',{body:sharedCopy}).as('outer'); cy.get('h1').should('exist') })
+                it('local', () => {
+                    const sharedCopy = {statusCode: 202, body: {code: 2}}
+                    cy.intercept('GET','/local',sharedCopy).as('local'); cy.get('h1').should('exist')
+                })
+                it('after local', () => { cy.intercept('GET','/after',sharedCopy).as('after'); cy.get('h1').should('exist') })
+            })
+        "#;
+        let tests = parse_spec(source).unwrap();
+        let response = |index: usize| serde_json::from_str::<serde_json::Value>(&tests[index].commands[0][0].args[2]).unwrap();
+        assert_eq!(response(0)["statusCode"], 201);
+        assert_eq!(response(2)["statusCode"], 202);
+        let expected = serde_json::json!({"statusCode":503,"body":{"message":"暂不可用","enabled":false,"empty":null,"text":"{}","records":[{"id":1},{"id":2}]}});
+        assert_eq!(response(1)["body"], expected);
+        assert_eq!(response(3), expected);
+        for test in tests { assert_eq!(test.commands[1][1].args, ["exist"]); }
+    }
+
+    #[test]
+    fn named_response_in_hook_does_not_leak_to_other_hooks_or_cases() {
+        let source = r#"
+            const response = {statusCode:200,body:{code:0}}
+            beforeEach(() => { const response={statusCode:201,body:{code:1}}; cy.intercept('GET','/before',response) })
+            afterEach(() => { cy.intercept('GET','/after',response) })
+            it('case',()=>{cy.intercept('GET','/case',response);cy.get('h1').should('exist')})
+        "#;
+        let test = parse_spec(source).unwrap().remove(0);
+        let status = |call: &super::Call| serde_json::from_str::<serde_json::Value>(&call.args[2]).unwrap()["statusCode"].as_u64().unwrap();
+        assert_eq!(status(&test.before_each[0][0]), 201);
+        assert_eq!(status(&test.after_each[0][0]), 200);
+        assert_eq!(status(&test.commands[0][0]), 200);
+    }
+
+    #[test]
+    fn dynamic_or_modified_named_responses_are_rejected_without_evaluation() {
+        for declaration in [
+            "const stub = {body:{code:Date.now()}}",
+            "const stub = {body:{code:missing}}",
+            "const stub = {body:{...other}}",
+            "const stub = {get body(){return 0}}",
+            "const stub = {body:()=>1}",
+            "const stub = {body:1+2}",
+            "const stub = loadResponse()",
+        ] {
+            let source = format!("{declaration}; it('case',()=>{{cy.intercept('GET','/api',stub);cy.get('h1').should('exist')}})");
+            assert!(parse_spec(&source).is_err(), "must reject dynamic response: {source}");
+        }
+        for mutation in ["stub.body.code = 1", "stub['body'] = {}", "stub = {}", "Object.assign(stub,{body:{}})", "modify(stub)", "return (stub.body.code = 1)", "cy.window().then(()=>{stub.body.code=1})", "cy.get('h1').then(()=>{stub.body.code=1})", "cy.intercept('GET','/api',(req)=>{stub.body.code=1;req.reply(stub)})"] {
+            let source = format!("const stub={{body:{{code:0}}}};it('case',()=>{{{mutation};cy.intercept('GET','/api',stub);cy.get('h1').should('exist')}})");
+            assert!(parse_spec(&source).is_err(), "must not silently ignore: {mutation}");
+        }
+        assert!(parse_spec("it('case',()=>{cy.intercept('GET','/api',missing)})").unwrap_err().contains("不支持 missing"));
+    }
+
+    #[test]
+    fn expanded_static_data_is_bounded_before_repeated_references_grow_unchecked() {
+        let mut source = "const v0={text:'x'.repeat(1024)};".to_string();
+        for index in 1..15 { source.push_str(&format!("const v{index}={{a:v{},b:v{}}};",index-1,index-1)); }
+        source.push_str("it('case',()=>{cy.intercept('GET','/api',v14)})");
+        assert!(parse_spec(&source).unwrap_err().contains("展开超过 1 MiB"));
+    }
+
+    #[test]
+    fn helpers_use_declared_static_objects_not_callers_shadowed_values() {
+        let source = r#"
+            const stub={statusCode:200,body:{code:0}}
+            function mock(){cy.intercept('GET','/api',stub)}
+            describe('local',()=>{
+                const stub={statusCode:503,body:{code:1}}
+                it('case',()=>{mock();cy.get('h1').should('exist')})
+            })
+        "#;
+        let test = parse_spec(source).unwrap().remove(0);
+        let value: serde_json::Value = serde_json::from_str(&test.commands[0][0].args[2]).unwrap();
+        assert_eq!(value["statusCode"],200);
+        let before_definition = "function mock(){cy.intercept('GET','/api',stub)};const stub={body:{code:0}};it('case',()=>{mock()})";
+        assert!(parse_spec(before_definition).is_err(), "forward object closures cannot use an unrelated caller snapshot");
+    }
+
+    #[test]
+    fn named_option_bags_match_inline_options() {
+        let source = r#"const options={timeout:50,force:true};it('case',()=>{cy.get('h1',options).click(options).should('exist')})"#;
+        let inline = "it('case',()=>{cy.get('h1',{timeout:50,force:true}).click({timeout:50,force:true}).should('exist')})";
+        assert_eq!(parse_spec(source).unwrap(), parse_spec(inline).unwrap());
+    }
+
+    #[test]
+    fn named_response_checks_cover_initializer_helper_and_hook_mutations() {
+        for initialization in [
+            "const ignored = Object.assign(stub,{body:{code:1}})",
+            "const ignored = mutate(stub)",
+            "const ignored = new Mutator(stub)",
+            "const ignored = (stub.body.code = 1)",
+        ] {
+            let source = format!("const stub={{body:{{code:0}}}};it('case',()=>{{{initialization};cy.intercept('GET','/api',stub)}})");
+            assert!(parse_spec(&source).is_err(), "must not skip initializer: {initialization}");
+        }
+        for scope in [
+            "function mock(stub){stub.body.code=1;cy.intercept('GET','/api',stub)};it('case',()=>{mock(stub)})",
+            "function mutate(){stub.body.code=1};it('case',()=>{mutate();cy.intercept('GET','/api',stub)})",
+            "beforeEach(()=>{stub.body.code=1});it('case',()=>{cy.intercept('GET','/api',stub)})",
+            "it('case',()=>{cy.intercept('GET','/api',stub)});afterEach(()=>{stub.body.code=1})",
+            "it('case',()=>{cy.intercept('GET','/api',stub)});it('another',()=>{const ignored=mutate(stub)})",
+        ] {
+            let source = format!("const stub={{body:{{code:0}}}};{scope}");
+            assert!(parse_spec(&source).is_err(), "must reject mutation across scope: {scope}");
+        }
+    }
+
+    #[test]
+    fn static_object_shadowed_by_string_keeps_string_semantics() {
+        let source = r#"const target={body:{}};describe('page',()=>{const target='h1';it('case',()=>{cy.get(target+' .label').should('have.text','Home')})})"#;
+        let test = parse_spec(source).unwrap().remove(0);
+        assert_eq!(test.commands[0][0].args, ["h1 .label"]);
+    }
+
+    #[test]
     fn parses_chains_skip_and_only() {
         let source = r#"
             describe('厨房', () => {
@@ -3125,6 +3351,9 @@ mod tests {
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
             bindings: std::collections::HashMap::new(),
+            static_values: std::collections::HashMap::new(),
+            used_static_object: std::rc::Rc::new(std::cell::Cell::new(false)),
+            unsupported_static_js: std::rc::Rc::new(std::cell::RefCell::new(None)),
             functions: std::collections::HashMap::new(),
             factories: std::collections::HashMap::new(),
         };
@@ -3165,6 +3394,9 @@ mod tests {
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
             bindings: std::collections::HashMap::new(),
+            static_values: std::collections::HashMap::new(),
+            used_static_object: std::rc::Rc::new(std::cell::Cell::new(false)),
+            unsupported_static_js: std::rc::Rc::new(std::cell::RefCell::new(None)),
             functions: std::collections::HashMap::new(),
             factories: std::collections::HashMap::new(),
         };

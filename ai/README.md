@@ -84,8 +84,12 @@ parser validation and rerunning the selected case belong to the caller.
 ## Manual retry and continuation
 
 Generation uses a configurable total deadline: `requestTimeoutSeconds` defaults to 300,
-accepts integer values from 30 to 540, and covers initialization, reading, generation and the
-existing single bounded format repair. The desktop reply deadline remains 600 seconds.
+accepts safe integers of at least 30 seconds with **no business maximum**, and covers
+initialization, reading, generation and the existing single bounded format repair. Long
+host deadlines are rearmed in timer-safe chunks; Node's 32-bit timer range must not turn
+a large duration into an immediate timeout. Feedback uses the current configured deadline.
+The desktop generation reply waits for Node's configured deadline/cancellation or process
+exit, not a fixed 600-second IPC cap; other commands keep their transport timeout.
 Timeouts report the budget and last phase as **errors**, not user cancellations. There is no
 automatic network retry; SDK retry remains disabled.
 
@@ -114,6 +118,68 @@ Context is **memory-only**: service/app restart, expiry, explicit cancellation, 
 oversized context or failed abort settlement require retry instead. Cancellation during abort
 settlement discards context, never re-enables continuation. Source files and incomplete
 projects are not saved; successful results remain proposals needing review.
+
+## Static response compatibility
+
+The shared Rust parser used by proposal validation, documentation and execution accepts
+named static response objects, for example:
+
+```javascript
+const captchaStub = {statusCode:200,body:{code:0,msg:'ok',data:{captchaId:'cap-0001'}}}
+beforeEach(() => {
+  cy.intercept('GET','/api/v1/auth/captcha',captchaStub).as('captcha')
+  cy.visit('/login')
+  cy.wait('@captcha')
+})
+```
+
+Nested literal arrays/objects and earlier static scalar/object references preserve JSON types;
+each expanded object/array is bounded to 1 MiB. Suite, test and hook callback declarations
+are isolated from sibling scopes. Helpers use objects available when the helper is declared,
+not an unrelated caller's shadowed object; forward object closures are rejected. This is static
+substitution, not general JavaScript evaluation: computed keys, spreads, getters, dynamic
+response factories and later object mutation are rejected. When a named static object is
+consumed, non-static statements (including declaration initializers) and then/window/task/on
+or request-handler callbacks anywhere in that spec are rejected rather than silently ignoring
+their effects. Checks are shared across hooks, cases and helpers, without leaking their values.
+Unused objects in older callback-heavy specs do not by themselves tighten legacy handling.
+Named command option bags use the same timeout/force values as inline options.
+Root array declarations are not newly supported.
+Named response objects were unsupported in older installed builds; rebuild/install the Rust
+runner for this feature. Generation/adjustment prompts prefer inline static response objects
+for compatibility, without removing intercepts, aliases or assertions to bypass validation.
+
+## Classified case-script output (UI default)
+
+The generation UI calls `ai_project_generate` with `outputLayout:"case-per-file"` by default.
+It produces one independent `it`/`test`/`specify` case per script, grouped by functional category:
+
+```text
+cypress/e2e/login/required-fields.cy.js
+cypress/e2e/login/invalid-password.cy.js
+cypress/e2e/register/required-fields.cy.js
+```
+
+Category and file names use lower-case letters, digits and hyphens; Windows device names are
+rejected. Paths have exactly one category directory below `cypress/e2e`. Each file carries its
+own necessary setup/hooks and assertions; no generated helper import or execution-order
+coupling is needed. AI chooses categories from the selected evidence; semantic categorization
+and coverage remain review responsibilities.
+
+The existing production Rollup parser counts actual case call nodes without executing code,
+so strings/comments cannot masquerade as cases. Zero/multiple cases or skip/only modifiers
+are rejected. Add, manual edit and save all recheck this contract; failures do not write partial
+projects or consume the prior valid draft. The Rust command parser still independently
+validates runnable Cypress semantics before desktop approval/save. No dependencies were added.
+
+`outputLayout:"batch"` preserves legacy multi-case scripts; omitted layout remains batch for
+API compatibility. The UI's reset restores the classified default. Single-spec and selected-case
+update modes are unchanged. Invalid layout identifiers are rejected before a model request.
+The layout is host-owned draft metadata, not a model-selected field, and persists in
+`.ttt-project.json`. Initial generation, finalization, the existing bounded repair and manual
+continuation all retain its instructions and validation; a continuation cannot downgrade it.
+Existing file-count and size limits apply. The UI now consistently calls automation evidence
+“自动化用例”, while internal `automationSpecs` fields remain compatible.
 
 ## Batch projects and link probing
 
@@ -339,13 +405,52 @@ and `ai_config_package_export`. Desktop calls go through the allowlisted
 `ai_config_package_command` Tauri bridge. See [CONFIG_PACKAGES.md](../CONFIG_PACKAGES.md) and
 [team-smoke.json](../examples/config-packages/team-smoke.json) for the complete authoring contract.
 
+## Development builds without staged installation resources
+
+`resource path ../target/app-runtime doesn't exist` means the default Tauri configuration
+is trying to collect packaged resources before they have been prepared. This generated directory
+is ignored by Git and disappears when `target` is cleaned. Direct Cargo commands do not run
+Tauri's `beforeBuildCommand`; `tauri dev` does not run the release preparation hook either.
+Building the Vite frontend alone does not create Node/Python/runtime staging.
+
+Use these checked-in development entrypoints from the repository root:
+
+```sh
+npm run check:rust
+npm run test:rust
+npm run dev:desktop
+```
+
+`src-tauri/tauri.dev.conf.json` changes only `bundle.resources` to an empty list. Debug runtime
+lookup already uses source files and Node from PATH, so debug/tests do not need bundled Node,
+Python/Pillow copies or installation resources. `scripts/rust-dev.mjs` merges this resource
+setting into the child Cargo environment, preserving other trusted `TAURI_CONFIG` overrides
+and leaving the parent environment unchanged. It rejects release/custom-profile invocations.
+The desktop entry starts the normal frontend development server and desktop app; check/test
+do not launch the interactive desktop UI.
+
+For direct Cargo on macOS/Linux, the equivalent one-command debug override is:
+
+```sh
+TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo check --locked -p ttt
+TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo test --locked -p ttt --lib -- --test-threads=1
+```
+
+Use `npm run build:dmg` (Apple Silicon macOS) or `npm run build:windows` (native Windows x64)
+for installation packages. Their preparation hooks still build and verify the full
+`target/app-runtime`, including platform-specific Node/Python and production dependencies.
+Do not pass the development resource override to release packaging, create an empty staging
+folder, or ship a standalone binary without its runtime. Preparing installation resources may
+download pinned Python/Pillow packages; it is unnecessary for ordinary debug/check/test.
+
 ## Settings and authentication
 
 Settings live in `$TTT_AI_HOME/settings.json`, defaulting to
 `~/.ttt/ai/settings.json`; backups live below the same directory. Settings
 writes use mode 0600 and atomic rename. The API never returns the stored `apiKey`.
 Fields are `provider`, `model`, `baseUrl`, `apiKey`, `skillPaths` (absolute path array),
-`maxOutputTokens` (custom models, 256–65536, default 16384), `maxTokensField`
+`maxOutputTokens` (compatible models, safe integer >=256 with no business maximum, default 16384),
+`requestTimeoutSeconds` (safe integer >=30 with no business maximum, default 300), `maxTokensField`
 (`auto`, `max_tokens`, `max_completion_tokens`), and
 `projectsDirectory` (default `~/.ttt/projects`). The settings page supports a directory
 picker; each batch can override the destination at review time.
@@ -353,8 +458,13 @@ An omitted or blank API key preserves the saved key; set `clearApiKey: true` to 
 Auto token-field compatibility follows the installed Pi provider/URL detection; explicitly select
 `max_tokens` or `max_completion_tokens` if a gateway requires it. A small live check of the currently
 configured endpoint accepted both fields; ignored token parameters are therefore a conditional risk,
-not a confirmed cause for that endpoint. Actual output can be lower due to provider caps, reasoning
-usage or context fitting. A `length` ending is validated
+not a confirmed cause for that endpoint. Compatible endpoints use an unknown context window rather than the previous fabricated
+128000-token window, so the configured output allowance is sent without that SDK clamp.
+SDK's short idle timeout is disabled; host cancellation remains enabled and provider retry
+is explicitly disabled. Safe-integer validation prevents numeric precision loss, not a
+model-specific quota. Actual output can still be lower or the request rejected due to
+provider caps, reasoning usage, true model context limits or network/transport constraints.
+The existing proposal file/content-size and read-tool safety limits are unchanged. A `length` ending is validated
 before rejection: complete JSON receives a visible coverage warning, incomplete JSON gets at most
 one same-session/tool-disabled recovery under the same timeout/cancellation. There is no unchecked
 splicing or acceptance of unfinished code. Spec originals are captured by the host; model replies
@@ -410,7 +520,7 @@ a turn on tool calls, the controller disables further tools and requests a final
 from the same selected model, while instructing it not to invent missing evidence.
 
 There can be at most four active jobs, each with an independent in-memory SDK session.
-A job times out after 180 seconds; cancellation works during SDK startup and streaming.
+A job uses the configured request deadline (default 300 seconds); cancellation works during SDK startup and streaming.
 Only 100 proposals are retained in memory; restarting the service discards unapplied
 proposals. Diagnostics use stderr, while stdout is exclusively the protocol. No API keys
 or generated files are needed to run the tests:

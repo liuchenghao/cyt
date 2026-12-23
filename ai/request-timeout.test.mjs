@@ -46,7 +46,8 @@ test('settings validate and persist generation request timeout', t=>{
   const f=fixture(t),settings=new SettingsStore(f.home)
   assert.equal(settings.save({requestTimeoutSeconds:420}).requestTimeoutSeconds,420)
   assert.equal(new SettingsStore(f.home).read().requestTimeoutSeconds,420)
-  for(const value of [0,29,541,1.5,'300'])assert.throws(()=>settings.save({requestTimeoutSeconds:value}),/超时/)
+  assert.equal(settings.save({requestTimeoutSeconds:3600}).requestTimeoutSeconds,3600)
+  for(const value of [0,29,1.5,'300',Number.MAX_SAFE_INTEGER+1])assert.throws(()=>settings.save({requestTimeoutSeconds:value}),/超时/)
 })
 
 test('timeout reports the phase and budget, disposes work and preserves manual retry semantics', async t=>{

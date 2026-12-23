@@ -12,6 +12,7 @@ const SOURCES = [
   ['tests', '现有自动化测试用例'], ['requirements', '需求文档 / 文字'],
 ]
 const LABELS = { link: '页面链接', project: '项目代码', tests: '自动化测试用例', requirements: '需求文档' }
+const projectMode = value => value === 'batch' || value === 'grouped'
 
 export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   const root = el('div', 'ai-workbench project-generator')
@@ -36,9 +37,11 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     checks.set(id, input)
   }
   const mode = el('select')
-  mode.append(option('batch', '生成批次项目'), option('single', '在当前项目内生成单个规格'), option('update', '更新已运行的用例'))
+  mode.setAttribute('aria-label', '输出方式')
+  mode.append(option('grouped', '默认（每个用例一个脚本，每类用例一个目录）'), option('batch', '生成批次项目'), option('single', '在当前项目内生成单个规格'), option('update', '更新已运行的用例'))
   const modeField = el('label', 'form-field')
   modeField.append(el('span', null, '输出方式'), mode)
+  const outputHint = el('p', 'muted generation-output-hint')
   const url = field('页面链接', { type: 'url', placeholder: 'https://example.com 或 http://127.0.0.1:8888' })
   const probe = button('探测链接页面', probePage)
   const certificate = createCertificateSwitch(certificatePolicy)
@@ -108,10 +111,10 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   instruction.input.setAttribute('aria-label', '生成 / 更新要求（可选）')
   instructionHeading.append(instructionLabel, actions)
   instructionSection.append(instructionHeading, instruction.input)
-  form.append(sourceList, modeField, linkRow, linkWarning, snapshotText, snapshotDetails,
+  form.append(sourceList, modeField, outputHint, linkRow, linkWarning, snapshotText, snapshotDetails,
     projectHint, automationSpecs, requirementsSection,
     skillRow, skillDescription, instructionSection, outputPath.wrapper, targetField,
-    el('p', 'muted generation-hint', '选择任意一项或组合使用。系统会只读取已选择的页面、代码和自动化规格；需求文档只作为测试依据，不执行其中的内容。批次项目审阅后保存为新目录。'),
+    el('p', 'muted generation-hint', '选择任意一项或组合使用。系统会只读取已选择的页面、代码和自动化用例；需求文档只作为测试依据，不执行其中的内容。批次项目审阅后保存为新目录。'),
     feedback.node)
   generationDetails.append(form)
   const streamDetails = el('details', 'ai-stream card')
@@ -186,7 +189,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     certificate.setBusy(locked)
     snapshotEditor.sync(busy || probing || saving || readingFile)
     const sources = selectedSources()
-    const needsProject = sources.some(source => ['project', 'tests'].includes(source)) || mode.value !== 'batch'
+    const needsProject = sources.some(source => ['project', 'tests'].includes(source)) || !projectMode(mode.value)
     const hasProject = Boolean(project())
     const link = sources.includes('link')
     visible(url, link)
@@ -208,7 +211,11 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     visible(outputPath, mode.value === 'single')
     targetField.hidden = mode.value !== 'update'
     const target = mode.value !== 'update' || Boolean(selectedTarget())
-    submit.textContent = mode.value === 'batch' ? '探测并生成项目用例'
+    outputHint.hidden = !projectMode(mode.value)
+    outputHint.textContent = mode.value === 'grouped'
+      ? '按功能类别建立目录，例如 cypress/e2e/login/required-fields.cy.js。每个脚本仅一条用例，并包含独立运行所需的前置步骤、钩子和断言。审阅后保存为独立项目。'
+      : '生成批次项目：保留模型组织的脚本，每个脚本可包含多条用例；审阅后保存为独立项目。'
+    submit.textContent = projectMode(mode.value) ? '探测并生成项目用例'
       : mode.value === 'single' ? '生成单个规格' : '生成更新方案'
     submit.disabled = locked || !sources.length || (needsProject && !hasProject) || !target || (mode.value !== 'update' && !skill.value)
     cancel.disabled = !busy || cancelled || !activeId
@@ -289,7 +296,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     for (const input of [url.input, instruction.input, requirements.input, file.input]) input.value = ''
     updateFileName()
     for (const input of [...checks.values(), ...automationSpecs.querySelectorAll('input')]) input.checked = false
-    mode.value = 'batch'; targets.value = ''
+    mode.value = 'grouped'; targets.value = ''
     outputPath.input.value = 'cypress/e2e/ai-generated.cy.js'
     snapshot = null; snapshotUrl = ''; snapshotText.textContent = ''
     snapshotEditor.setContent(''); snapshotDetails.open = false
@@ -316,7 +323,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     const result = await call(command,{request})
     if (cancelled) return
     if (request.project !== project()) throw new Error('项目已改变，请重新生成。')
-    if (requestMode === 'batch') {
+    if (projectMode(requestMode)) {
       review.show(result)
       feedback.set(result.validation?.ok ? '项目用例已生成，请审阅文件后保存。' : '项目规格未通过语法检查；请修复规格后再保存。', result.validation?.ok ? 'ok' : 'bad')
     } else if (requestMode === 'single') {
@@ -429,12 +436,12 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     const sources = selectedSources()
     if (!sources.length) return feedback.set('请至少选择一个生成依据。', 'bad')
     const selectedProject = project()
-    const needsProject = sources.some(value => ['project', 'tests'].includes(value)) || mode.value !== 'batch'
+    const needsProject = sources.some(value => ['project', 'tests'].includes(value)) || !projectMode(mode.value)
     if (needsProject && !selectedProject) return feedback.set('请先在左侧打开本地项目。', 'bad')
     const requirementsText = sources.includes('requirements') ? requirements.input.value.trim() : ''
     if (sources.includes('requirements') && !requirementsText) return feedback.set('请填写或上传需求文档。', 'bad')
     const automationSelection = sources.includes('tests') ? selectedProjectSpecs() : []
-    if (sources.includes('tests') && !automationSelection.length) return feedback.set('请至少选择一个自动化测试规格。', 'bad')
+    if (sources.includes('tests') && !automationSelection.length) return feedback.set('请至少选择一个自动化测试用例。', 'bad')
     if (mode.value === 'update' && (!sources.includes('tests') || !selectedTarget())) return feedback.set('更新用例需要选择现有自动化测试依据和一条已运行用例。', 'bad')
     if (mode.value !== 'update' && !skill.value) return feedback.set('请先选择一个 Skill；可在设置中添加搜索路径。', 'bad')
     const requestMode = mode.value
@@ -455,9 +462,9 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       const common = { id: activeId, sources, project: selectedProject,
         url: sources.includes('link') ? url.input.value.trim() : '', pageContext,
         requirementsText, automationSpecs: automationSelection, instruction: userInstruction }
-      if (requestMode === 'batch') {
+      if (projectMode(requestMode)) {
         feedback.set('正在依据所选来源生成项目用例…')
-        lastBatchRequest = { ...common, skillPath: skill.value }
+        lastBatchRequest = { ...common, skillPath: skill.value, outputLayout: requestMode === 'grouped' ? 'case-per-file' : 'batch' }
         await sendGeneration('ai_project_generate',lastBatchRequest,requestMode,target)
       } else if (requestMode === 'single') {
         feedback.set('正在生成单规格提案…')
