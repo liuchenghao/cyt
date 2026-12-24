@@ -74,8 +74,8 @@ test('skills discover project and configured SKILL.md, deduplicate and skip syml
   fs.writeFileSync(configured, '---\nname: configured\ndescription: 测试\n---\n规则')
   fs.symlinkSync(path.dirname(configured), path.join(path.dirname(configured), 'loop'))
   const skills = discoverSkills(f.project, [configured, path.dirname(configured), f.skillPath])
-  assert.equal(skills.length, 4)
-  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design', 'frontend-feedback-fix']))
+  assert.equal(new Set(skills.map(item => item.path)).size, skills.length)
+  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design', 'frontend-feedback-fix', 'test-case-design', 'page-test-design', 'existing-test-design', 'document-test-design', 'manual-test-design', 'qa-only']))
 })
 
 test('review-only generation streams client id, preserves snapshot and applies exact stored proposal with backup', async t => {
@@ -266,6 +266,29 @@ test('JSONL protocol stays responsive to cancel while agent runs and returns ski
   assert.ok(messages.some(message => message.event === 'ai-event' && message.data.id === 'ui-job'))
   assert.ok(Array.isArray(messages.find(message => message.id === 'skills').data))
   assert.equal(messages.filter(message => message.id === null && !message.ok).length, 1)
+})
+
+test('JSONL transports evidence above 4 MiB and correlates size-limit errors without losing the channel', async t => {
+  const f=fixture(t),input=new PassThrough(),output=new PassThrough()
+  let text=''
+  output.on('data',chunk=>{text+=chunk.toString()})
+  const running=runProtocol({input,output,home:f.home,createSession:async()=>fakeSession('')})
+  const send=value=>input.write(JSON.stringify(value)+'\n')
+  send({id:'ordinary-large',command:'ai_settings_get',padding:'x'.repeat(4*1024*1024)})
+  send({id:'large-evidence',command:'ai_run_report',args:{project:f.project,deferPostReview:true,
+    summary:{passed:0,failed:0,cancelled:false,tests:[]},evidence:{specs:[{path:f.spec,content:'x'.repeat(5*1024*1024)}],events:[]}}})
+  send({id:'report-too-large',command:'ai_run_report',padding:'x'.repeat(32*1024*1024)})
+  send({id:'still-ready',command:'ai_settings_get'})
+  input.end()
+  await running
+  const messages=new Map(text.trim().split('\n').map(line=>{const message=JSON.parse(line);return[message.id,message]}))
+  assert.match(messages.get('ordinary-large').error,/4 MiB/)
+  assert.match(messages.get('report-too-large').error,/32 MiB/)
+  assert.equal(messages.get('large-evidence').ok,true)
+  const raw=messages.get('large-evidence').data.files.find(file=>file.path.endsWith('/evidence.json'))
+  assert.equal(JSON.parse(raw.content).evidence.specs[0].content.length,5*1024*1024)
+  assert.equal(messages.get('still-ready').ok,true)
+  assert.equal(messages.has(null),false)
 })
 
 test('provider errors redact saved API key in responses and stream events', async t => {

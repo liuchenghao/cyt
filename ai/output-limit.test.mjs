@@ -7,7 +7,7 @@ import http from 'node:http'
 import { AiController } from './controller.mjs'
 
 const content="describe('页面',()=>{it('标题',()=>{cy.visit('/');cy.get('h1').should('have.text','Home')})})"
-const draft={projectName:'页面',summary:'完整标题检查',files:[{path:'cypress/e2e/page.cy.js',content}]}
+const draft={projectName:'页面',summary:'完整标题检查',files:[{path:'cypress/e2e/page/title.cy.js',content}]}
 const args={id:'output-budget',sources:['requirements'],requirementsText:'首页显示 Home 标题',instruction:'生成标题检查'}
 function directory(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-output-limit-'))

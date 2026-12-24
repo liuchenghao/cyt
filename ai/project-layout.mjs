@@ -16,14 +16,34 @@ export function projectLayoutGuidance(layout) {
     : ''
 }
 
+export function validateCasePath(filePath) {
+  const match = casePath.exec(filePath)
+  if (!match || deviceName.test(match[1]) || deviceName.test(match[2])) throw new Error(`分类用例路径无效：${filePath}；每类用例一个目录，路径须为 cypress/e2e/<类别>/<用例名>.cy.js`)
+}
+
 export function validateProjectLayout(files, layout) {
   if (projectOutputLayout(layout) !== 'case-per-file') return
   for (const file of files) {
-    const match = casePath.exec(file.path)
-    if (!match || deviceName.test(match[1]) || deviceName.test(match[2])) throw new Error(`分类用例路径无效：${file.path}；每类用例一个目录，路径须为 cypress/e2e/<类别>/<用例名>.cy.js`)
+    validateCasePath(file.path)
     let ast
     try { ast = parseAst(file.content) }
     catch { throw new Error(`用例脚本 JavaScript 语法无效：${file.path}`) }
+    const registrations = new Set()
+    function register(statements) {
+      for (const statement of statements) {
+        const call = statement.type === 'ExpressionStatement' ? statement.expression : null
+        if (call?.type !== 'CallExpression' || call.callee.type !== 'Identifier') continue
+        const name = call.callee.name
+        if (!caseNames.has(name) && !suiteNames.has(name)) continue
+        const [title, callback] = call.arguments
+        if (title?.type !== 'Literal' || typeof title.value !== 'string' || !['ArrowFunctionExpression','FunctionExpression'].includes(callback?.type) || callback.async || callback.generator) {
+          throw new Error(`用例必须静态声明标题与回调：${file.path}`)
+        }
+        registrations.add(call)
+        if (suiteNames.has(name) && callback.body.type === 'BlockStatement') register(callback.body.body)
+      }
+    }
+    register(ast.body)
     const pending = [ast]
     let cases = 0, visited = 0
     while (pending.length) {
@@ -33,9 +53,15 @@ export function validateProjectLayout(files, layout) {
         let root = node.callee
         while (root?.type === 'MemberExpression') root = root.object
         if (root?.type === 'Identifier' && (caseNames.has(root.name) || suiteNames.has(root.name)) && root !== node.callee) throw new Error(`分类用例不允许 skip/only 或动态注册：${file.path}`)
-        if (node.callee?.type === 'Identifier' && caseNames.has(node.callee.name)) cases++
+        if (node.callee?.type === 'Identifier' && (caseNames.has(node.callee.name) || suiteNames.has(node.callee.name))) {
+          if (!registrations.has(node)) throw new Error(`用例不允许条件、循环或函数动态注册：${file.path}`)
+          if (caseNames.has(node.callee.name)) cases++
+        }
         if (node.callee?.type === 'Identifier' && ['eval','Function','require'].includes(node.callee.name)) throw new Error(`分类用例不允许动态加载或注册：${file.path}`)
       }
+      if (['ImportDeclaration','ImportExpression','ExportAllDeclaration','ExportNamedDeclaration','ExportDefaultDeclaration'].includes(node.type)
+        || node.type === 'NewExpression' && node.callee?.name === 'Function') throw new Error(`分类用例不允许动态加载或导入其他脚本：${file.path}`)
+      if (node.type === 'VariableDeclarator' && node.init?.type === 'Identifier' && (caseNames.has(node.init.name) || suiteNames.has(node.init.name))) throw new Error(`分类用例不允许别名动态注册：${file.path}`)
       for (const value of Object.values(node)) {
         if (Array.isArray(value)) pending.push(...value.filter(item => item && typeof item.type === 'string'))
         else if (value && typeof value.type === 'string') pending.push(value)

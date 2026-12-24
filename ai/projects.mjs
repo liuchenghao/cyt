@@ -35,7 +35,7 @@ function parseProject(text) {
 export class GeneratedProjectStore {
   constructor() { this.projects = new Map() }
 
-  add(text, { baseUrl, source = 'url', sourceProject = '', pageContext = null, outputLayout = 'batch' } = {}) {
+  add(text, { baseUrl, source = 'url', sourceProject = '', pageContext = null, outputLayout = 'batch', designSkills = [] } = {}) {
     projectOutputLayout(outputLayout)
     const parsed = parseProject(text)
     if (!parsed || typeof parsed.summary !== 'string' || !parsed.summary.trim() || parsed.summary.length > 50000) throw new Error('项目提案缺少摘要')
@@ -58,7 +58,7 @@ export class GeneratedProjectStore {
     const projectId = randomUUID()
     const data = {
       projectId, projectName: typeof parsed.projectName === 'string' ? parsed.projectName.trim() : '', summary: parsed.summary,
-      baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url, outputLayout,
+      baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url, outputLayout, designSkills,
       files: [{ path: 'cypress.config.js', content: `import { attachReports } from './ttt/reporting.mjs'\nexport default { experimentalInteractiveRunEvents: true, e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}', setupNodeEvents(on, config) { attachReports(on, config); return config } } }\n` }, ...specs, ...reportingFiles()],
     }
     this.projects.set(projectId, data)

@@ -20,9 +20,9 @@ window.fetch=async (url,options)=>{
   return recoveryFetch(url,options);
 };`
 
-async function openGenerator(browser,mode='batch') {
+async function openGenerator(browser,mode='grouped') {
   const {evaluate:js,waitFor}=browser
-  if(mode!=='batch') {
+  if(mode!=='grouped') {
     await js(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
     await waitFor('document.querySelectorAll(".spec input").length===1')
   }

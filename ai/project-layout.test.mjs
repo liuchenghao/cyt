@@ -66,6 +66,22 @@ test('manual edits and saves cannot silently change the classified layout contra
   assert.equal(fs.existsSync(path.join(root,draft.projectName)),false)
 })
 
+test('single-case validation rejects dynamic registration, imports and case aliases',()=>{
+  const store=new GeneratedProjectStore()
+  for(const content of [
+    'for(const value of [1,2]) {it("case",()=>{})}',
+    'if(true) it("case",()=>{})',
+    'function register(){it("case",()=>{})};register();register()',
+    'describe("suite",()=>[1,2].forEach(value=>it("case",()=>{})))',
+    'it(`case ${Date.now()}`,()=>{})',
+    'const register=it;register("hidden",()=>{});it("visible",()=>{})',
+    'import "./another.cy.js";it("visible",()=>{})',
+    'require("./another.cy.js");it("visible",()=>{})',
+    'new Function("it(1)");it("visible",()=>{})',
+  ]) assert.throws(()=>store.add(JSON.stringify({...draft,files:[{path:draft.files[0].path,content}]}),metadata),/不允许|静态/)
+  assert.equal(store.projects.size,0)
+})
+
 test('the existing batch mode remains compatible with multiple cases per script',()=>{
   const store=new GeneratedProjectStore()
   const files=[{path:'cypress/e2e/all.cy.js',content:oneCase('one')+'\nit("two",()=>{cy.get("h2").should("exist")})'}]

@@ -39,6 +39,7 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .bar .certificate-policy { display: flex; align-items: center; flex: 0 0 auto; white-space: nowrap; }
 .bar .certificate-policy { min-height: 21px; }
 .run-rounds { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.post-round-hint { font-size: 11px; max-width: 260px; white-space: normal; }
 .bar .run-rounds input { width: 58px; min-width: 0; padding: 0 6px; text-align: center; }
 .round-heading { margin: 16px 0 6px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
 .round-heading:first-child { margin-top: 0; border-top: 0; }

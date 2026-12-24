@@ -94,7 +94,7 @@ struct AppInfo {
     source_version: &'static str,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunRequest {
     project: String,
@@ -174,6 +174,25 @@ fn execute_run(
     let mut report_request=json!({"project":request.project.clone(),"runId":request.run_id.clone().unwrap_or_default(),"browser":request.browser.clone(),"startedAt":started_at,"untilCommand":request.until_command.unwrap_or(0),"round":request.round.unwrap_or(1),"baseUrl":request.base_url.clone().unwrap_or_default(),"overriddenSpecs":request.overrides.keys().cloned().collect::<Vec<_>>()});
     if request.run_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128) { return Err("运行请求 ID 为空或超过 128 字符".into()); }
     if request.round.is_some_and(|round|round==0||round>100) {return Err("测试轮次必须在 1 至 100 之间".into());}
+    let evidence_request = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+    let mut evidence_specs = Vec::new();
+    let mut evidence_bytes = 0usize;
+    let mut evidence_truncated = false;
+    let root = std::fs::canonicalize(&request.project).map_err(|e| e.to_string())?;
+    let evidence_paths = if request.specs.is_empty() { load_project(&root)?.specs } else { request.specs.clone() };
+    for spec in &evidence_paths {
+        let disk = std::fs::canonicalize(root.join(spec)).ok().filter(|p| p.starts_with(&root));
+        let content = request.overrides.get(spec).cloned().or_else(|| disk.and_then(|p| {
+            if std::fs::metadata(&p).ok()?.len() > 1024 * 1024 { return None; }
+            std::fs::read_to_string(p).ok()
+        }));
+        if let Some(content) = content {
+            if evidence_bytes + content.len() <= 8 * 1024 * 1024 {
+                evidence_bytes += content.len();
+                evidence_specs.push(json!({"path":spec,"content":content,"overridden":request.overrides.contains_key(spec)}));
+            } else { evidence_truncated = true; }
+        } else { evidence_truncated = true; }
+    }
     let run_id = request.run_id.clone();
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("已有运行中的测试".into());
@@ -219,7 +238,8 @@ fn execute_run(
         (Some(spec), Some(test), Some(command)) => Some(Until { spec, test, command }),
         _ => None,
     };
-    let summary = run_project(
+    let evidence_events = Mutex::new((Vec::<Value>::new(), 0usize, false));
+    let execution = run_project(
         RunOptions {
             project: Path::new(&request.project).to_path_buf(),
             specs: request.specs,
@@ -235,14 +255,32 @@ fn execute_run(
             until,
             hold: keep.then(|| Arc::clone(&state.live)),
         },
-        &|event| publish(app, state, &event, run_id.as_deref()),
-    )?;
+        &|event| {
+            publish(app, state, &event, run_id.as_deref());
+            if let Ok(mut capture) = evidence_events.lock() {
+                let value = json!({"receivedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t|t.as_millis() as u64).unwrap_or(0),
+                    "id":event.id,"runId":run_id,"phase":event.phase,"status":event.status,"spec":event.spec,"test":event.test,"command":event.command,"detail":event.detail});
+                let size = value.to_string().len();
+                if capture.0.len() < 20000 && capture.1 + size <= 8 * 1024 * 1024 { capture.0.push(value); capture.1 += size; }
+                else { capture.2 = true; }
+            }
+        },
+    );
+    let interruption = execution.as_ref().err().cloned();
+    let summary = execution.unwrap_or_else(|_| ttt_core::RunSummary { passed:0,failed:0,cancelled:state.stop.load(Ordering::Relaxed),tests:Vec::new() });
     if keep && !summary.cancelled {
         closer.0.take();
     }
     report_request["summary"]=json!(&summary);
     report_request["durationMs"]=json!(started.elapsed().as_millis() as u64);
+    let capture = evidence_events.into_inner().map_err(|e|e.to_string())?;
+    report_request["evidence"]=json!({"request":evidence_request,"specs":evidence_specs,"events":capture.0,
+        "truncated":evidence_truncated || capture.2,"runtime":env!("CARGO_PKG_VERSION"),"cwd":root,"initialFixture":null,"finalState":null});
+    report_request["interruption"]=json!(interruption);
+    report_request["incomplete"]=json!(interruption.is_some());
+    report_request["deferPostReview"]=json!(request.round.is_some());
     let mut response=serde_json::to_value(summary).map_err(|e|e.to_string())?;
+    if let Some(error) = interruption { response["interruption"]=json!(error); }
     match state.ai.request(state,"ai_run_report",report_request) { Ok(report)=>response["report"]=report,Err(error)=>response["reportError"]=json!(error) }
     Ok(response)
 }

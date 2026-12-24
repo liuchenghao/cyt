@@ -12,14 +12,15 @@ import { loadSavedProject, buildSavedDocuments } from './saved-project-documents
 import { modelResponse, outputLimitError } from './model-response.mjs'
 import { ConfigPackageStore } from './config-packages.mjs'
 import { credentialSecrets } from './feedback-safety.mjs'
-import { projectOutputLayout, projectLayoutGuidance } from './project-layout.mjs'
+import { projectOutputLayout, projectLayoutGuidance, validateCasePath } from './project-layout.mjs'
 import { scheduleRequestTimeout } from './request-timer.mjs'
+import { composeGenerationSkills } from './generation-skills.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
   if (args.sources !== undefined && !Array.isArray(args.sources)) throw new Error('生成依据必须是数组')
   const values = Array.isArray(args.sources) ? args.sources : legacy
-  if (values.some(value => !['link', 'project', 'tests', 'requirements'].includes(value))) throw new Error('生成依据包含未知来源')
+  if (values.some(value => !['link', 'project', 'tests', 'requirements', 'manual'].includes(value))) throw new Error('生成依据包含未知来源')
   return [...new Set(values)]
 }
 
@@ -43,7 +44,9 @@ function readAutomationTests(project, values) {
 
 function validateGenerationSources(args, project = null) {
   const sources = sourceList(args)
-  const requirements = textRequirement(args)
+  const requirements = sources.includes('requirements') ? textRequirement(args) : ''
+  const manual = sources.includes('manual') ? args.manualText ?? '' : ''
+  if (typeof manual !== 'string' || manual.length > 500000) throw new Error('手动用例描述不能超过 500000 字符')
   if (!sources.length) throw new Error('请至少选择一个生成依据')
   if (sources.includes('link')) {
     if (typeof args.url !== 'string' || !args.url.trim()) throw new Error('请选择页面链接')
@@ -52,10 +55,11 @@ function validateGenerationSources(args, project = null) {
     pageUrl(args.pageContext.url)
   }
   if (sources.includes('requirements') && !requirements) throw new Error('请填写或上传需求文档')
+  if (sources.includes('manual') && !manual.trim()) throw new Error('请填写手动用例描述')
   if (sources.includes('project') && !project) throw new Error('项目代码依据需要先打开本地项目')
   const tests = sources.includes('tests') ? readAutomationTests(project, args.automationSpecs) : []
   if (sources.includes('tests') && !tests.length) throw new Error('请选择至少一个自动化测试用例')
-  return { sources, requirements, tests }
+  return { sources, requirements, manual: manual.trim(), tests }
 }
 
 function validateRepairIssues(args) {
@@ -274,7 +278,8 @@ export class AiController {
   async projectGenerate(args, id) {
     if (!['string', 'number'].includes(typeof id) || String(id).length > 200) throw new Error('AI 请求需要唯一 id')
     if (typeof args.instruction !== 'string' || args.instruction.length > 50000) throw new Error('生成要求不能超过 50000 字符')
-    const outputLayout = projectOutputLayout(args.outputLayout)
+    const outputLayout = projectOutputLayout(args.outputLayout ?? 'case-per-file')
+    if (outputLayout !== 'case-per-file') throw new Error('新生成项目必须每个用例一个脚本、每类用例一个目录')
     const layoutGuidance = projectLayoutGuidance(outputLayout)
     const preliminary = sourceList(args)
     if (!preliminary.length) throw new Error('请至少选择一个生成依据')
@@ -283,18 +288,19 @@ export class AiController {
     const project = needsProject ? projectRoot(args.project) : process.cwd()
     const evidence = validateGenerationSources(args, project)
     const repairIssues = validateRepairIssues(args)
-    if (JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
+    if (evidence.sources.includes('link') && JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
     const url = evidence.sources.includes('link') ? pageUrl(args.url) : ''
     const settings = this.runtimeSettings()
     const skills = discoverSkills(project, settings.skillPaths)
     const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
-      : skills.find(item => item.name === 'code-test-design')
+      : skills.find(item => item.name === 'test-case-design')
     if (!skill) throw new Error('生成项目用例前请选择 Skill')
-    const options = {project,skillPath:skill.path,includeProject:evidence.sources.includes('project'),projectMode:true,test:'项目生成'}
+    const composed = composeGenerationSkills(skills, evidence.sources, skill.path)
+    const options = {project,skillPath:skill.path,skillPaths:composed.map(item => item.path),includeProject:evidence.sources.includes('project'),projectMode:true,test:'项目生成'}
     return this.runGeneration('ai_project_generate',id,settings,options,async (job,event,prompt,continuing) => {
       const signal = job.controller.signal
       await prompt(continuing ? '继续原任务。沿用原始要求、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 项目提案 {projectName,summary,files}，不要只输出剩余片段。不得删除断言或跳过用例；证据不足在 summary 中说明。' + layoutGuidance
-        : projectPrompt({ ...args, outputLayout, url, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests, repairIssues }, skill, settings))
+        : projectPrompt({ ...args, outputLayout, url, sources: evidence.sources, requirementsText: evidence.requirements, manualText: evidence.manual, automationTests: evidence.tests, repairIssues }, composed, settings))
       signal.throwIfAborted()
       const checkFinal = () => modelResponse(job.session, event)
       if (checkFinal()?.stopReason === 'toolUse') {
@@ -304,7 +310,7 @@ export class AiController {
         signal.throwIfAborted()
         checkFinal()
       }
-      const metadata = { baseUrl: url, source: evidence.sources.join('+'), sourceProject: evidence.sources.includes('project') ? project : '', pageContext: args.pageContext, outputLayout }
+      const metadata = { baseUrl: url, source: evidence.sources.join('+'), sourceProject: evidence.sources.includes('project') ? project : '', pageContext: evidence.sources.includes('link') ? args.pageContext : null, outputLayout, designSkills: composed.map(item => item.name) }
       let result
       try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }
       catch (error) {
@@ -342,48 +348,54 @@ export class AiController {
     const project = projectRoot(args.project)
     if (args.sources) {
       const evidence = validateGenerationSources(args, project)
-      if (JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
-      args = { ...args, sources: evidence.sources, requirementsText: evidence.requirements, automationTests: evidence.tests }
+      if (evidence.sources.includes('link') && JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
+      args = { ...args, sources: evidence.sources, requirementsText: evidence.requirements, manualText: evidence.manual, automationTests: evidence.tests,
+        pageContext: evidence.sources.includes('link') ? args.pageContext : null }
     }
-    const diskSnapshot = readSpec(project, args.spec || 'cypress/e2e/ai-generated.cy.js', command === 'ai_adjust')
+    const outputLayout = command === 'ai_generate' && args.sources ? 'case-per-file' : undefined
+    const layoutGuidance = projectLayoutGuidance(outputLayout)
+    const specPath = args.spec || (outputLayout ? 'cypress/e2e/generated/generated-case.cy.js' : 'cypress/e2e/ai-generated.cy.js')
+    if (outputLayout) validateCasePath(specPath)
+    const diskSnapshot = readSpec(project, specPath, command === 'ai_adjust')
     const sourceOverride = command === 'ai_adjust' && typeof args.sourceOverride === 'string' ? args.sourceOverride : null
     if (sourceOverride !== null && (!sourceOverride.trim() || Buffer.byteLength(sourceOverride) > 1024 * 1024)) throw new Error('当前用例覆盖内容为空或超过 1 MiB')
     const snapshot = sourceOverride === null ? diskSnapshot : { ...diskSnapshot, original: sourceOverride }
     const settings = this.runtimeSettings()
     const skills = discoverSkills(project, settings.skillPaths)
     const skill = args.skillPath ? skills.find(item => item.path === args.skillPath || item.filePath === args.skillPath)
-      : args.skillPath === null ? null : skills.find(item => item.name === 'code-test-design')
+      : args.skillPath === null ? null : skills.find(item => item.name === 'test-case-design')
     if (args.skillPath && !skill) throw new Error('所选 Skill 不在已发现的项目或配置目录内')
     if (command === 'ai_generate' && !skill) throw new Error('生成用例前请选择 Skill')
-    const options = {project,skillPath:skill?.path,includeProject:args.sources ? args.sources.includes('project') : true,spec:snapshot.relative,test:args.test || '',verify:() => {
+    const composed = skill || args.sources ? composeGenerationSkills(skills, args.sources || ['project'], skill?.path) : []
+    const options = {project,skillPath:skill?.path,skillPaths:composed.map(item => item.path),includeProject:args.sources ? args.sources.includes('project') : true,spec:snapshot.relative,test:args.test || '',verify:() => {
       const current = readSpec(project,snapshot.relative,command === 'ai_adjust')
       if (current.exists !== diskSnapshot.exists || current.original !== diskSnapshot.original) throw new Error('规格已变化，请重试生成，不能继续旧快照。')
     }}
     return this.runGeneration(command,id,settings,options,async (job,event,prompt,continuing) => {
       const signal = job.controller.signal
-      await prompt(continuing ? '继续原任务。沿用原始要求、选中用例、原文快照、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 提案 {summary,specPath,updated,pageScript}，不要只输出剩余片段。保留其他用例、钩子和断言，不得通过删除断言或跳过测试掩盖失败；证据不足在 summary 中说明。'
-        : proposalPrompt(command, args, snapshot, skill, settings))
+      await prompt(continuing ? '继续原任务。沿用原始要求、选中用例、原文快照、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 提案 {summary,specPath,updated,pageScript}，不要只输出剩余片段。保留其他用例、钩子和断言，不得通过删除断言或跳过测试掩盖失败；证据不足在 summary 中说明。' + layoutGuidance
+        : proposalPrompt(command, args, snapshot, composed.length ? composed : null, settings) + layoutGuidance)
       signal.throwIfAborted()
       let final = modelResponse(job.session, event)
       // A tool-only turn can end when every pending tool call hits the read guard.
       if (final?.stopReason === 'toolUse') {
         event({ type: 'finalizing', text: '已结束源码读取，正在整理最终提案…' })
         job.session.setActiveToolsByName([])
-        await prompt('读取阶段已结束，禁止继续调用工具。请只依据已经读取的证据，返回约定的完整 JSON 提案 {summary,specPath,updated,pageScript}，原文由宿主保留，不要重复输出。提案是供用户审阅的草案，不是直接写文件；即使证据不足或存在歧义，也必须返回一份最小、完整、可审阅的 Cypress 规格，把未确认点写进 summary。生成任务的 updated 绝不能为空；不得编造未读取的应用行为，不得删除断言来掩盖不确定性。')
+        await prompt('读取阶段已结束，禁止继续调用工具。请只依据已经读取的证据，返回约定的完整 JSON 提案 {summary,specPath,updated,pageScript}，原文由宿主保留，不要重复输出。提案是供用户审阅的草案，不是直接写文件；即使证据不足或存在歧义，也必须返回一份最小、完整、可审阅的 Cypress 规格，把未确认点写进 summary。生成任务的 updated 绝不能为空；不得编造未读取的应用行为，不得删除断言来掩盖不确定性。' + layoutGuidance)
         signal.throwIfAborted()
         final = modelResponse(job.session, event)
       }
       let result
       try {
-        result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride })
+        result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride, outputLayout })
       } catch (error) {
-        if (!/提案摘要和规格内容不能为空|提案不是有效 JSON|提案缺少字符串字段/.test(error.message)) throw error
+        if (!/提案摘要和规格内容不能为空|提案不是有效 JSON|提案缺少字符串字段|每个用例脚本|分类用例|用例必须静态|用例不允许/.test(error.message)) throw error
         event({ type: 'repairing', text: '模型首次提案不完整，正在请求可审阅版本…' })
         job.session.setActiveToolsByName?.([])
-        await prompt('上一次返回不是可应用的完整提案。不要解释或拒绝生成，请只返回唯一 JSON 对象 {summary,specPath,updated,pageScript}；updated 必须是非空的完整 Cypress 规格，不要重复输出 original，原文由宿主保留。证据不足时生成最小保守用例，并在 summary 中记录限制。不要调用工具。')
+        await prompt(`上一次提案无效：${error.message}。不要解释或拒绝生成，请只返回唯一 JSON 对象 {summary,specPath,updated,pageScript}；updated 必须是非空的完整 Cypress 规格，不要重复输出 original，原文由宿主保留。证据不足时生成最小保守用例，并在 summary 中记录限制。不要调用工具。` + layoutGuidance)
         signal.throwIfAborted()
         final = modelResponse(job.session, event)
-        try { result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride }) }
+        try { result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride, outputLayout }) }
         catch (error) { if (final?.stopReason === 'length') throw outputLimitError(job.session, '规格提案'); throw error }
       }
       if (final?.stopReason === 'length') result.summary += '\n注意：接口返回长度截止，提案结构完整；预期覆盖范围仍需人工核对。'

@@ -3,6 +3,7 @@ import path from 'node:path'
 import { projectRoot } from './files.mjs'
 import { outputDirectory, writeNewOutput } from './output-files.mjs'
 import { formatReport, statusLabels, redactReportText } from './report-format.mjs'
+import { evidenceFile, finalStateRecords, postRoundReview } from './post-round-review.mjs'
 
 function validateSummary(summary) {
   if (!summary || !Number.isInteger(summary.passed) || summary.passed < 0 || !Number.isInteger(summary.failed) || summary.failed < 0
@@ -30,15 +31,29 @@ export class ReportStore {
       if(test.error!=null)test.error=redactReportText(test.error,secret)
     }
     const recordOptions={round,browser:redactReportText(options.browser || '',secret),startedAt:options.startedAt || Date.now(),baseUrl:redactReportText(options.baseUrl || '',secret),overriddenSpecs:(options.overriddenSpecs || []).map(value=>redactReportText(value,secret))}
-    const completedRounds=options.completedRounds ?? (options.summary.cancelled || options.summary.tests.some(test=>test.status==='pinned') ? 0 : 1)
+    const completedRounds=options.completedRounds ?? (options.incomplete || options.summary.cancelled || options.summary.tests.some(test=>test.status==='pinned') ? 0 : 1)
     const {markdown,document,createdAt,duration} = formatReport({...options,round,completedRounds,project:root},secret)
     if (Buffer.byteLength(markdown)+Buffer.byteLength(document)>4*1024*1024) throw new Error('测试报告超过 4 MiB')
     const reportId = randomUUID()
     const name = `${createdAt.replace(/[^0-9]/g,'').slice(0,17)}-${reportId.slice(0,8)}`
-    const directory = writeNewOutput(outputDirectory(root,'reports'),name,[{name:'report.md',bytes:Buffer.from(markdown)},{name:'report.html',bytes:Buffer.from(document)}])
-    this.records.set(reportId,{project:root,kind,summary:snapshot,options:{...recordOptions,durationMs:duration}})
+    if (options.evidence != null && (typeof options.evidence !== 'object' || Array.isArray(options.evidence) || Buffer.byteLength(JSON.stringify(options.evidence)) > 24*1024*1024
+      || options.evidence.events != null && (!Array.isArray(options.evidence.events)
+        || options.evidence.events.length > 20000 || options.evidence.events.some(event => !event || typeof event !== 'object' || Array.isArray(event)
+          || ['phase','status','spec','test','command','detail'].some(key => event[key] != null && typeof event[key] !== 'string'))))) throw new Error('运行证据格式无效或超过 24 MiB')
+    const raw = evidenceFile({version:1,project:root,runId:options.runId || '',round,createdAt,summary:options.summary,
+      evidence:options.evidence || null,sourceReports:options.sourceReports || [],sourceFinalStates:options.sourceFinalStates,
+      interruption:options.interruption || null},secret,redactReportText)
+    const clean = JSON.parse(raw.bytes.toString())
+    const post = options.deferPostReview ? null : postRoundReview({...clean,incomplete:Boolean(options.incomplete || options.summary.cancelled)})
+    const reviewFiles = post?.files || []
+    const outputFiles = [{name:'report.md',bytes:Buffer.from(markdown)},{name:'report.html',bytes:Buffer.from(document)},raw,...reviewFiles]
+    const directory = writeNewOutput(outputDirectory(root,'reports'),name,outputFiles)
+    this.records.set(reportId,{project:root,kind,summary:snapshot,directory,incomplete:Boolean(options.incomplete),
+      finalStates:kind==='run' ? finalStateRecords({...clean,evidencePath:path.join(directory,'evidence.json')}) : [],
+      truncated:Boolean(clean.evidence?.truncated),options:{...recordOptions,durationMs:duration}})
     while(this.records.size>200)this.records.delete(this.records.keys().next().value)
-    return {reportId,directory,kind,round,files:[{path:path.join(directory,'report.md'),mime:'text/markdown',content:markdown},{path:path.join(directory,'report.html'),mime:'text/html',content:document}]}
+    return {reportId,directory,kind,round,postReview:post?.review || null,
+      files:outputFiles.map(file=>({path:path.join(directory,file.name),mime:file.name.endsWith('.json')?'application/json':file.name.endsWith('.html')?'text/html':'text/markdown',content:file.bytes.toString('utf8')}))}
   }
 
   batch({project,reportIds,requestedRounds,cancelled=false},secret='') {
@@ -51,7 +66,7 @@ export class ReportStore {
       if (record.kind!=='run')throw new Error('批次报告只能汇总原始运行报告，不能重复汇总已有批次')
       return record
     })
-    const summary={passed:0,failed:0,cancelled:records.length<requestedRounds,tests:[]}
+    const summary={passed:0,failed:0,cancelled:cancelled || records.length<requestedRounds,tests:[]}
     for(const record of records) {
       summary.passed+=record.summary.passed;summary.failed+=record.summary.failed;summary.cancelled ||= record.summary.cancelled
       summary.tests.push(...record.summary.tests.map(test=>({...test,round:record.options.round})))
@@ -59,6 +74,8 @@ export class ReportStore {
     return this.write({project:root,summary,kind:'batch',runId:'batch',browser:records[0].options.browser,startedAt:records[0].options.startedAt,
       durationMs:records.reduce((total,record)=>total+record.options.durationMs,0),requestedRounds,baseUrl:records[0].options.baseUrl,
       overriddenSpecs:[...new Set(records.flatMap(record=>record.options.overriddenSpecs))],
-      completedRounds:records.filter(record=>!record.summary.cancelled&&!record.summary.tests.some(test=>test.status==='pinned')).length,incomplete:records.length<requestedRounds},secret)
+      sourceReports:records.map(record=>({round:record.options.round,evidencePath:path.join(record.directory,'evidence.json'),truncated:record.truncated})),
+      sourceFinalStates:records.flatMap(record=>record.finalStates),
+      completedRounds:records.filter(record=>!record.incomplete&&!record.summary.cancelled&&!record.summary.tests.some(test=>test.status==='pinned')).length,incomplete:cancelled || records.length<requestedRounds || records.some(record=>record.incomplete)},secret)
   }
 }

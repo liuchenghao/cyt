@@ -11,7 +11,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve))
 const spec='cypress/e2e/title.cy.js'
 const original='it("title",()=>{cy.get("h1").should("have.text","Home")})'
 const proposal={summary:'保留标题断言',specPath:spec,updated:original,pageScript:''}
-const draft={projectName:'title-project',summary:'保留标题断言',files:[{path:spec,content:original}]}
+const draft={projectName:'title-project',summary:'保留标题断言',files:[{path:'cypress/e2e/title/title.cy.js',content:original}]}
 function fixture(t) {
   const root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'ttt-ai-continue-')))
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
@@ -177,6 +177,6 @@ test('real Pi SDK abort/continue preserves read evidence and makes no background
   assert.match(continued,/partial draft/,'aborted assistant text must be preserved as reference data, not silently dropped by the SDK')
   assert.match(continued,/继续原任务/)
   assert.ok(!bodies[2].tools?.length,'continuation cannot reopen reading or gain tools')
-  assert.equal(result.files.find(file=>file.path===spec).content,original)
+  assert.equal(result.files.find(file=>file.path===draft.files[0].path).content,original)
   assert.equal(fs.readFileSync(path.join(f.root,spec),'utf8'),original)
 })

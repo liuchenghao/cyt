@@ -49,7 +49,7 @@ test('generation reset clears inputs and saved previews while preserving project
       document.querySelector('.generation-test-sources input').checked=true;
       document.querySelector('.generation-link-row [role=switch]').click();
       document.querySelector('.project-generator input[type=url]').value='https://example.test/';
-      document.querySelector('[aria-label="生成 / 更新要求（可选）"]').value='覆盖标题';
+      document.querySelector('[aria-label="生成 / 更新要求（可选）"]').value='覆盖标题';document.querySelector('[aria-label=手动用例描述]').value='标题可见';
       const transfer=new DataTransfer();transfer.items.add(new File(['需求正文'],'requirements.md',{type:'text/markdown'}));
       const file=document.querySelector('.project-generator input[type=file]');file.files=transfer.files;file.dispatchEvent(new Event('change'));
     }`)
@@ -66,7 +66,7 @@ test('generation reset clears inputs and saved previews while preserving project
     await js(`{
       const mode=document.querySelector('.project-generator form select');mode.value='update';mode.dispatchEvent(new Event('change'));
       const target=document.querySelectorAll('.project-generator form select')[2];target.selectedIndex=1;
-      document.querySelector('input[placeholder="cypress/e2e/ai-generated.cy.js"]').value='cypress/e2e/custom.cy.js';
+      document.querySelector('input[placeholder="cypress/e2e/generated/generated-case.cy.js"]').value='cypress/e2e/custom.cy.js';
     }`)
     const source = await js('JSON.stringify(__projectProposal)')
     const calls = await js('__calls.filter(c=>c.command!=="ai_operation_record").length')
@@ -75,8 +75,8 @@ test('generation reset clears inputs and saved previews while preserving project
     await js(`__click('重置',document.querySelector('.generation-heading'))`)
     assert.equal(await js('document.querySelectorAll(".generation-source input:checked,.generation-test-sources input:checked").length'), 0)
     assert.equal(await js('document.querySelector(".project-generator form select").value'), 'grouped')
-    assert.deepEqual(await js(`[...document.querySelectorAll('.project-generator input[type=url],.project-generator input[type=file],.project-generator form textarea')].map(input=>input.value)`), ['', '', '', '', ''])
-    assert.equal(await js(`document.querySelector('input[placeholder="cypress/e2e/ai-generated.cy.js"]').value`), 'cypress/e2e/ai-generated.cy.js')
+    assert.deepEqual(await js(`[...document.querySelectorAll('.project-generator input[type=url],.project-generator input[type=file],.project-generator form textarea')].map(input=>input.value)`), ['', '', '', '', '', ''])
+    assert.equal(await js(`document.querySelector('input[placeholder="cypress/e2e/generated/generated-case.cy.js"]').value`), 'cypress/e2e/generated/generated-case.cy.js')
     assert.equal(await js('document.querySelector(".project-generator form .source-editor pre").textContent'), '')
     assert.equal(await js('document.querySelector(".project-generator > .ai-stream pre").textContent'), '')
     assert.equal(await js('document.querySelector("[data-generation-feedback]").textContent'), '')

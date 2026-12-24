@@ -59,13 +59,15 @@ roundsInput.setAttribute('aria-label', '测试轮次')
 roundsInput.title = '整批运行轮次：1 到 100，单用例或步骤定位仍运行一次'
 const roundsField = el('label', 'run-rounds')
 roundsField.append(el('span', null, '测试轮次'), roundsInput)
+const postRoundHint = el('span', 'muted post-round-hint', '轮次后：探索记录 · 准确重放 · 原始证据 · 逐条终态核验')
+postRoundHint.title = '轮次结束后生成 qa-only 复盘；未取得的证据保留为待核验，不自动增加轮次。'
 runBtn.disabled = true
 stopBtn.disabled = true
 const certificate = createCertificateSwitch(certificatePolicy)
 const browserControls = el('div', 'runner-options')
 const runControls = el('div', 'runner-actions')
 browserControls.append(browserSelect, modeSelect, certificate.root, verifyBtn)
-runControls.append(roundsField, runBtn, stopBtn, documentsBtn, resetBtn)
+runControls.append(roundsField, postRoundHint, runBtn, stopBtn, documentsBtn, resetBtn)
 bar.append(browserControls, runControls)
 const header = el('div', 'runner-header')
 header.append(bar, certificate.warning)
@@ -192,11 +194,11 @@ export function renderSummary(log, summary, rowFor, round = 0) {
   if (!tests.length) {
     rowFor({
       id: `summary-${round}-empty`, round,
-      status: summary.failed ? 'failed' : 'passed',
+      status: summary.interruption ? 'failed' : summary.cancelled ? 'cancelled' : summary.failed ? 'failed' : 'info',
       phase: 'test',
       spec: '',
-      test: summary.failed ? '运行失败' : '没有测试',
-      detail: '',
+      test: summary.interruption ? '运行中断' : summary.cancelled ? '运行已停止' : summary.failed ? '运行失败' : '没有测试',
+      detail: summary.interruption || '',
     }, 'case')
     return
   }

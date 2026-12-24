@@ -21,6 +21,9 @@ One UTF-8 JSON object per line on stdin/stdout:
 Responses are `{id,ok,data,error}`. `id` is the transport request ID, `error` is `null`
 on success and a string on failure, and `data` is `null` on failure. Transport IDs must be
 unique while pending. Responses may arrive out of order; correlate them using `id`.
+Requests normally allow 4 MiB. Internal `ai_run_report` / `run_report` requests allow
+32 MiB to carry the separately limited 24 MiB evidence object plus its summary and envelope.
+Valid JSON requests that exceed their limit still receive an error with their original ID.
 
 Streaming notifications are:
 
@@ -149,9 +152,9 @@ Named response objects were unsupported in older installed builds; rebuild/insta
 runner for this feature. Generation/adjustment prompts prefer inline static response objects
 for compatibility, without removing intercepts, aliases or assertions to bypass validation.
 
-## Classified case-script output (UI default)
+## Classified case-script output
 
-The generation UI calls `ai_project_generate` with `outputLayout:"case-per-file"` by default.
+New `ai_project_generate` requests require `outputLayout:"case-per-file"` (also the omitted default).
 It produces one independent `it`/`test`/`specify` case per script, grouped by functional category:
 
 ```text
@@ -168,13 +171,15 @@ and coverage remain review responsibilities.
 
 The existing production Rollup parser counts actual case call nodes without executing code,
 so strings/comments cannot masquerade as cases. Zero/multiple cases or skip/only modifiers
-are rejected. Add, manual edit and save all recheck this contract; failures do not write partial
+are rejected, as are conditional/loop/helper registration, aliases, and imports. Add, manual edit and save all recheck this contract; failures do not write partial
 projects or consume the prior valid draft. The Rust command parser still independently
 validates runnable Cypress semantics before desktop approval/save. No dependencies were added.
 
-`outputLayout:"batch"` preserves legacy multi-case scripts; omitted layout remains batch for
-API compatibility. The UI's reset restores the classified default. Single-spec and selected-case
-update modes are unchanged. Invalid layout identifiers are rejected before a model request.
+The internal project store retains `outputLayout:"batch"` for historical multi-case projects;
+new project generation rejects that layout before a model request. The UI's reset restores
+classified output. Single-spec generation from the source selector also requires a category
+directory and one case; its default path is `cypress/e2e/generated/generated-case.cy.js`.
+Updating a historical selected case preserves unrelated cases and hooks.
 The layout is host-owned draft metadata, not a model-selected field, and persists in
 `.ttt-project.json`. Initial generation, finalization, the existing bounded repair and manual
 continuation all retain its instructions and validation; a continuation cannot downgrade it.
@@ -232,10 +237,30 @@ still opens only on the AI-adjust button; selecting a case can navigate while th
 Loading locks rerun/project switching/resume controls, and a case without an href only selects its
 editor. `npm run test:navigation` verifies real navigation and pause safety with a temporary local site.
 
-`ai_project_generate` requires this page evidence. URL mode permits reading only the selected
-Skill directory; project mode also permits reading the supplied source directory. Both use
-the same saved model, streaming, cancellation and default `code-test-design` Skill. Drafts
-have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,files,artifacts?}`. Model
+The five generation sources are independent checkboxes. At least one must be selected:
+
+| UI source | API source | Evidence and adapter Skill |
+| --- | --- | --- |
+| 页面生成 | `link` | Required captured page snapshot; `page-test-design` |
+| 代码生成 | `project` | Opened local source project; `code-test-design` |
+| 用例生成 | `tests` | Only selected `automationSpecs`; `existing-test-design` |
+| 文档生成 | `requirements` | Pasted/uploaded `requirementsText`; `document-test-design` |
+| 手动生成 | `manual` | Separate, nonempty `manualText`; `manual-test-design` |
+
+`test-case-design` always merges evidence, rules, test points and cases, then reviews them.
+Source adapters load only for selected sources; a custom review Skill may be appended. Selecting
+the legacy `code-test-design` in the Skill dropdown does not authorize project reads. The UI
+shows the composition. Rules and observed implementation remain distinct; conflicts and unknowns
+stay visible rather than changing expected results to match code. Design methods include
+equivalence classes, boundaries, decision tables, state transitions and constrained pairwise
+combinations when relevant. General generation instructions remain separate from manual evidence.
+
+Only `link` requires page probing. Document/manual-only generation needs no opened project;
+tests require an opened project but grant no general code-reading access. Unselected stale inputs
+are removed before prompting. The read tools permit the composed Skill directories and, only
+when `project` is selected, the source project. Generation produces reviewable drafts, without
+running tests. All modes use the same saved model, streaming, cancellation and continuation.
+Drafts have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,designSkills,files,artifacts?}`. Model
 specifications are `{path,content}` under `cypress/e2e/` with a `.cy.js/.jsx/.ts/.tsx` suffix. The host
 also emits reporting helpers and generates `cypress.config.js` so the requested URL and spec discovery pattern stay consistent. The host sets
 `e2e.supportFile: false` because these standalone batches do not emit a support file; official
@@ -301,8 +326,40 @@ override names, HTML escaping/CSP/sandbox preview, and redact known credentials.
 requires checking business data. Registry snapshots are immutable and pre-redacted, including for
 later key rotation. `ai_report_batch` accepts only distinct original-run IDs belonging to the same
 project, never aggregate IDs or client-supplied summaries; original round ordinals are retained.
-Missing exports produce a warning and no misleading full aggregate. The report registry retains the
+Missing exports produce a visible warning and an incomplete aggregate of available original reports.
+The report registry retains the
 latest 200 entries; persisted report files remain even when an ID expires or the service restarts.
+
+Desktop runs also preserve `evidence.json`: the request, exact captured spec/override text,
+timestamped raw command events, runtime version, working directory, original summary and any
+interruption. Credentials are masked on string leaves while retaining JSON structure. Script
+snapshots and events each have an 8 MiB capture cap; event capture also has a 20,000-event cap.
+Truncation is explicit and retained in aggregate reviews. Disk snapshots are captured before
+execution; concurrent external edits are not frozen, so the snapshot alone cannot prove the
+executed version in that situation. Reports always use a fresh directory. Official Cypress hooks retain their
+existing Markdown/HTML reports; they do not collect this desktop event evidence.
+
+During ordinary multi-round execution, each round saves its own original report and evidence.
+Only after the requested rounds finish, stop or interrupt does the UI request the trusted aggregate
+(including when only one round was requested). It adds `post-round-review.json`,
+`post-round-review.md` and a `qa-only-skill.md` snapshot. A row-level rerun is one execution and
+gets its review directly. Export/aggregation failures remain visible without rewriting test counts.
+
+The `qa-only` workflow follows: evidence → rules/behavior → test points → cases → review →
+requested execution → defects/revisions. Iteration follows: extract rules/cases → review →
+execute with evidence → add stable reproducible paths → rereview. Its boundary and evidence
+principles reference [gstack qa-only](https://github.com/garrytan/gstack/blob/8820500c42db437c2010899ab59409e2c4cd7761/qa-only/SKILL.md).
+gstack `qa` can repair product code; `qa-only` tests and reports. No gstack runtime is installed.
+
+The integrated post-round review is a deterministic evidence ledger, not an autonomous browser
+explorer: exploration records start as unexecuted, accurate replay stays unverified without
+initial-fixture restoration proof, failures are candidates awaiting replay/classification, and
+new stable paths are not invented. Each observed terminal assertion is indexed in both single-run
+and batch reviews, with its original round and a JSON pointer into that round's evidence.
+Cases present only in raw events remain visible as cancelled or unreported, without adding
+them to the runner's pass/fail counts. The runner does not yet emit concrete
+DOM/API/persisted final values, so final-state verdicts stay `UNVERIFIED` even when execution
+passed. Nothing silently fixes product code, applies test revisions or adds another test round.
 
 Generated projects contain self-contained `ttt/reporting.mjs`, `report-format.mjs` and
 `output-files.mjs`; config enables official Cypress after:spec/after:run hooks (including interactive
@@ -509,12 +566,16 @@ or credential copying is performed by this service.
 
 Skills are discovered recursively in project `.agents/skills`, `.pi/skills`, `skills`,
 root `SKILL.md`, configured `skillPaths` (directory or `SKILL.md`), and the runner's bundled
-`.agents/skills`. The bundled `code-test-design` is selected by default for generation.
-Case adjustment has no Skill selector and does not load Skill rules.
+`.agents/skills`. Generation defaults to the bundled `test-case-design`, composed with the
+selected source adapters listed above. `qa-only` belongs after test rounds and is excluded from
+the generation selector. The original code Skill's `reference.md`, XMind helper and standalone
+delivery guidance (`artifacts.md`) remain available.
+The case-adjustment drawer has no Skill selector; source-based updates on the generation page
+compose the corresponding design Skills.
 Skill instructions
 are included explicitly; arbitrary project extensions, packages and shell tools are not
 loaded. Agents can only use `project_read` and `project_list`, confined to the project
-and selected Skill directory. `pi-agent-core` enforces the tool allowlist, 32-call limit and
+and composed Skill directories. `pi-agent-core` enforces the tool allowlist, 32-call limit and
 200000-character cumulative read allowance. If the read-call limit ends
 a turn on tool calls, the controller disables further tools and requests a final proposal
 from the same selected model, while instructing it not to invent missing evidence.

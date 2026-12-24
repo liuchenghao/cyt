@@ -67,6 +67,29 @@ test('stop prevents remaining rounds and invalid counts cannot start a run', {ti
   } finally {await browser.close()}
 })
 
+test('empty interrupted, stopped and unexecuted summaries never create a passing log row', {timeout:30000}, async () => {
+  const browser=await openBrowser(fixture),{evaluate:js,waitFor}=browser
+  try {
+    await prepare(browser)
+    const scenarios=[
+      {result:{interruption:'browser did not start'},status:'已中断',text:'运行中断'},
+      {result:{cancelled:true},status:'已停止',text:'运行已停止'},
+      {result:{},status:'无结果',text:'没有测试'},
+    ]
+    for(const [index,scenario] of scenarios.entries()) {
+      if(index)await js(`__click('重置',document.querySelector('.bar'))`)
+      await js(`__click('运行',document.querySelector('.bar'))`)
+      await waitFor(`__calls.filter(call=>call.command==='run_specs').length===${index+1}`)
+      await js(`__finishRun(${JSON.stringify({passed:0,failed:0,cancelled:false,tests:[],...scenario.result})})`)
+      await waitFor(`document.querySelector('.status').textContent===${JSON.stringify(scenario.status)}`)
+      assert.equal(await js('document.querySelectorAll(".case.passed").length'),0)
+      assert.match(await js('document.querySelector(".case").textContent'),new RegExp(scenario.text))
+      assert.equal(await js('document.querySelector(".metric b").textContent'),'0')
+    }
+    assert.deepEqual(browser.exceptions,[])
+  } finally {await browser.close()}
+})
+
 test('pause at a round boundary waits for explicit continue before starting the next round', {timeout:30000}, async () => {
   const browser = await openBrowser(fixture)
   const {evaluate:js,waitFor} = browser

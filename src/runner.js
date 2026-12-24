@@ -237,7 +237,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
       },
     })
     showRunReport(reportView,summary.report,summary.reportError)
-    if (command > 0 && !summary.cancelled && !summary.failed) {
+    if (command > 0 && !summary.cancelled && !summary.failed && !summary.interruption) {
       for (const row of mainRows) {
         if (Number(row.dataset.index || '-1') > command) row.classList.add('later')
       }
@@ -245,7 +245,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
     const counts = renderTargetSummary(log, summary, { spec, test, row: group?.querySelector('.case') }, paint)
     passedCount.textContent = String(counts.passed)
     failedCount.textContent = String(counts.failed)
-    const outcome = describeRun(summary, command)
+    const outcome = summary.interruption ? {label:'已中断',message:summary.interruption,kind:'bad'} : describeRun(summary, command)
     setBanner(outcome.message, outcome.kind)
     setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
     return summary
@@ -383,7 +383,7 @@ runBtn.addEventListener('click', async () => {
     if (!result.interrupted) { passedCount.textContent = String(result.summary.passed); failedCount.textContent = String(result.summary.failed) }
     const reporting=await batchReport(state.project.root,result)
     showRunReport(reportView,reporting.report,reporting.error)
-    const outcome = describeRun(result.summary)
+    const outcome = result.interruption ? {label:'已中断',message:result.interruption,kind:'bad'} : describeRun(result.summary)
     const progress = rounds > 1 ? `已完成 ${result.completed} / ${rounds} 轮。` : ''
     setBanner(progress + outcome.message, outcome.kind)
     setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)

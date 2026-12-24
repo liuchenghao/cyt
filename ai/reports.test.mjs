@@ -169,3 +169,120 @@ test('official Cypress result adapters keep failed/pending tests and produce Mar
   assert.ok(fs.existsSync(path.join(output,'report.md')))
   assert.match(fs.readFileSync(path.join(output,'report.html'),'utf8'),/actual error &lt;script&gt;/)
 })
+
+test('post-round review retains redacted raw structure without fabricating observations, replay or business success',t=>{
+  const project=directory(t),store=new ReportStore()
+  const evidence={request:{browser:'webview://tauri',password:'private',apiKey:'key-1'},initialFixture:null,finalState:null,
+    specs:[{path:result('passed').spec,content:'// key-1\nit("case",()=>{})'}],
+    events:[{phase:'command',status:'running',spec:result('passed').spec,test:'case',command:'should "have.text", "expected"'},
+      {phase:'command',status:'passed',spec:result('passed').spec,test:'case',command:'should "have.text", "expected"',detail:''},
+      {phase:'command',status:'passed',spec:result('passed').spec,test:'other case',command:'should "exist"',detail:''}]}
+  const before=JSON.stringify(evidence)
+  const report=store.write({project,summary:pass,runId:'raw',evidence},'key-1')
+  assert.equal(JSON.stringify(evidence),before,'raw caller data must not be mutated')
+  const raw=JSON.parse(report.files.find(file=>file.path.endsWith('/evidence.json')).content)
+  assert.equal(raw.evidence.events.length,3)
+  assert.equal(raw.evidence.events[1].command,evidence.events[1].command)
+  assert.equal(raw.evidence.request.password,'<REDACTED>')
+  assert.doesNotMatch(JSON.stringify(raw.evidence),/private|key-1/)
+  assert.equal(raw.summary.passed,1)
+  const review=report.postReview
+  assert.equal(review.phase,'after-rounds')
+  assert.equal(review.exploration.status,'未执行')
+  assert.deepEqual(review.exploration.records,[])
+  assert.equal(review.replay.verified,false)
+  assert.equal(review.finalStates.length,2)
+  assert.equal(review.finalStates[0].executionStatus,'passed')
+  assert.equal(review.finalStates[0].actual,null)
+  assert.equal(review.finalStates[0].verdict,'UNVERIFIED')
+  assert.equal(review.finalStates[0].evidenceRef,'evidence.json#/evidence/events/1')
+  assert.equal(review.finalStates[1].summaryPresent,false,'observed assertions without summary results must remain visible')
+  assert.equal(review.finalStates[1].executionStatus,'unreported')
+  assert.deepEqual(review.newPaths,[])
+  assert.deepEqual(review.findings,[])
+  assert.ok(report.files.some(file=>file.path.endsWith('/qa-only-skill.md')))
+})
+
+test('normal rounds defer QA until aggregation and each original evidence file stays unchanged',t=>{
+  const project=directory(t),store=new ReportStore()
+  const first=store.write({project,summary:pass,round:1,deferPostReview:true,evidence:{events:[]}})
+  const firstPath=first.files.find(file=>file.path.endsWith('/evidence.json')).path
+  const before=fs.readFileSync(firstPath,'utf8')
+  assert.equal(first.postReview,null)
+  assert.equal(first.files.length,3)
+  const second=store.write({project,summary:{passed:0,failed:1,cancelled:false,tests:[result('failed','actual failure')]},round:2,deferPostReview:true})
+  const aggregate=store.batch({project,reportIds:[first.reportId,second.reportId],requestedRounds:2})
+  assert.equal(fs.readFileSync(firstPath,'utf8'),before)
+  assert.equal(aggregate.postReview.evidence.sourceReports.length,2)
+  assert.equal(aggregate.postReview.evidence.sourceReports[0].evidencePath,firstPath)
+  assert.equal(aggregate.postReview.findings.length,1)
+  assert.equal(aggregate.postReview.findings[0].round,2)
+  assert.equal(aggregate.postReview.findings[0].classification,'待归类')
+  assert.equal(aggregate.postReview.findings[0].exactReplay,'UNVERIFIED')
+  assert.equal(aggregate.postReview.findings[0].revision,null)
+  assert.equal(aggregate.postReview.incomplete,false)
+  assert.ok(aggregate.postReview.finalStates.every(state=>state.verdict==='UNVERIFIED'))
+})
+
+test('interrupted runs preserve available evidence and do not count as complete rounds',t=>{
+  const project=directory(t),store=new ReportStore()
+  const interrupted=store.write({project,summary:pass,incomplete:true,interruption:'browser disconnected',deferPostReview:true,evidence:{events:[],truncated:true}})
+  assert.match(interrupted.files[0].content,/已完成轮次：0 \/ 1/)
+  const batch=store.batch({project,reportIds:[interrupted.reportId],requestedRounds:1})
+  assert.match(batch.files[0].content,/已完成轮次：0 \/ 1/)
+  assert.equal(batch.postReview.incomplete,true)
+  assert.equal(batch.postReview.evidence.truncated,true,'aggregate must retain truncation of any original round')
+  const raw=JSON.parse(interrupted.files.find(file=>file.path.endsWith('/evidence.json')).content)
+  assert.equal(raw.interruption,'browser disconnected')
+  assert.equal(raw.evidence.truncated,true)
+  assert.equal(raw.summary.passed,1,'confirmed results remain intact despite interruption')
+  const cancelled=store.batch({project,reportIds:[interrupted.reportId],requestedRounds:1,cancelled:true})
+  assert.equal(cancelled.postReview.incomplete,true)
+})
+
+test('aggregate final-state rows retain each original assertion, round and evidence position',t=>{
+  const project=directory(t),store=new ReportStore()
+  const command=(status,text)=>({phase:'command',status,spec:result('passed').spec,test:'case',command:text})
+  const first=store.write({project,summary:pass,round:1,deferPostReview:true,evidence:{events:[
+    command('running','should "exist"'),command('passed','should "exist"'),command('passed','and "be.visible"'),
+  ]}})
+  const second=store.write({project,summary:pass,round:2,deferPostReview:true,evidence:{events:[command('passed','should "have.text", "other"')]}})
+  const aggregate=store.batch({project,reportIds:[first.reportId,second.reportId],requestedRounds:2})
+  const states=aggregate.postReview.finalStates
+  assert.deepEqual(states.map(state=>state.round),[1,1,2])
+  assert.deepEqual(states.map(state=>state.expected),['should "exist"','and "be.visible"','should "have.text", "other"'])
+  assert.deepEqual(states.map(state=>state.evidenceRef),[
+    `${path.join(first.directory,'evidence.json')}#/evidence/events/1`,
+    `${path.join(first.directory,'evidence.json')}#/evidence/events/2`,
+    `${path.join(second.directory,'evidence.json')}#/evidence/events/0`,
+  ])
+  assert.ok(states.every(state=>state.actual===null&&state.verdict==='UNVERIFIED'))
+})
+
+test('stopped cases retain observed assertions and unfinished cases in single-run and batch reviews',t=>{
+  const project=directory(t),store=new ReportStore()
+  const summary={passed:0,failed:0,cancelled:true,tests:[]}
+  const evidence={events:[
+    {phase:'test',status:'running',spec:'a.cy.js',test:'stopped after assertion'},
+    {phase:'command',status:'passed',spec:'a.cy.js',test:'stopped after assertion',command:'should "exist"'},
+    {phase:'test',status:'running',spec:'b.cy.js',test:'stopped before assertion'},
+  ]}
+  const report=store.write({project,summary,evidence,round:3})
+  assert.equal(report.postReview.finalStates.length,2)
+  assert.ok(report.postReview.finalStates.every(state=>state.executionStatus==='cancelled'&&!state.summaryPresent&&state.verdict==='UNVERIFIED'))
+  assert.equal(report.postReview.finalStates[0].evidenceRef,'evidence.json#/evidence/events/1')
+  assert.equal(report.postReview.finalStates[1].evidenceRef,'evidence.json#/evidence/events/2')
+  const batch=store.batch({project,reportIds:[report.reportId],requestedRounds:3})
+  assert.equal(batch.postReview.finalStates.length,2)
+  assert.ok(batch.postReview.finalStates.every(state=>state.round===3&&state.evidenceRef.startsWith(path.join(report.directory,'evidence.json'))))
+  assert.match(batch.files[0].content,/通过：0/)
+  assert.match(batch.files[0].content,/已完成轮次：0 \/ 3/)
+})
+
+test('malformed evidence is rejected before creating report output',t=>{
+  const project=directory(t),store=new ReportStore()
+  for(const evidence of [[],{events:{}},{events:[null]},{events:[{command:42}]},{events:Array.from({length:20001},()=>({}))}]) {
+    assert.throws(()=>store.write({project,summary:pass,evidence}),/运行证据格式/)
+  }
+  assert.equal(fs.existsSync(path.join(project,'reports')),false)
+})

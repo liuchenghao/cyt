@@ -27,7 +27,7 @@ test('workspace navigation, streamed proposals, pause safety and runner counters
       const root = document.querySelector('.project-generator');
       const mode = root.querySelector('select'); mode.value = 'single'; mode.dispatchEvent(new Event('change'));
       root.querySelector('.generation-source input[value=project]').click();
-      root.querySelector('input[placeholder="cypress/e2e/ai-generated.cy.js"]').value = 'cypress/e2e/home.cy.js';
+      root.querySelector('input[placeholder="cypress/e2e/generated/generated-case.cy.js"]').value = 'cypress/e2e/home.cy.js';
       root.querySelector('[aria-label="生成 / 更新要求（可选）"]').value = '根据 Skill 覆盖首页';
       __submit(root);
     }`)

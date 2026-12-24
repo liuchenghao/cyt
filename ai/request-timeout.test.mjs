@@ -21,7 +21,7 @@ function delayedSession() {
   return {calls:0,disposed:false,messages:[],setActiveToolsByName(){},subscribe(value){listener=value;return()=>{}},
     prompt(){this.calls++;this.messages.push({role:'user',content:[{type:'text',text:'生成标题'}]});listener({type:'tool_execution_start',toolName:'project_read',args:{path:'src/header.js'}});return new Promise(resolve=>{finish=resolve})},
     finish(){listener({type:'tool_execution_end',toolName:'project_read',args:{path:'src/header.js'}});this.messages=[{role:'assistant',stopReason:'stop'}];finish()},
-    getLastAssistantText(){return JSON.stringify({projectName:'deadline-project',summary:'标题',files:[{path:'cypress/e2e/title.cy.js',content:'it("title",()=>{cy.get("h1").should("exist")})'}]})},
+    getLastAssistantText(){return JSON.stringify({projectName:'deadline-project',summary:'标题',files:[{path:'cypress/e2e/title/title.cy.js',content:'it("title",()=>{cy.get("h1").should("exist")})'}]})},
     abort(){},dispose(){this.disposed=true}}
 }
 

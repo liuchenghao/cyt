@@ -8,7 +8,7 @@ import { AiController } from './controller.mjs'
 import { GeneratedProjectStore } from './projects.mjs'
 
 const spec = "describe('首页',()=>{it('标题',()=>{cy.visit('/');cy.get('h1').should('have.text','Kitchen')})})"
-const draft = { projectName: '首页', summary: '根据页面标题生成', files: [{ path: 'cypress/e2e/home.cy.js', content: spec }] }
+const draft = { projectName: '首页', summary: '根据页面标题生成', files: [{ path: 'cypress/e2e/home/title.cy.js', content: spec }] }
 const args = { source: 'url', url: 'http://localhost:8888', instruction: '覆盖标题', pageContext: { url: 'http://localhost:8888/', html: '<h1>Kitchen</h1>' } }
 function directory(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cypress-projects-'))
@@ -78,7 +78,7 @@ test('link-only generation requires captured evidence and isolates SDK tools fro
   const proposal = await controller.dispatch('ai_project_generate', { ...args, id: 'link', project: '/nonexistent-ignored' })
   assert.equal(options.includeProject, false)
   assert.equal(options.projectMode, true)
-  assert.match(options.skillPath, /code-test-design/)
+  assert.match(options.skillPath, /test-case-design/)
   assert.equal(proposal.sourceProject, '')
   assert.ok(live.disposed)
   controller.settings.save({ projectsDirectory: path.join(root, 'batches') })

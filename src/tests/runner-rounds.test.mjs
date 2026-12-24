@@ -68,5 +68,22 @@ test('backend cancellation and stopped transport failures do not start another r
   const interrupted = await runRounds({rounds:3,request:{},...callbacks,shouldStop:()=>stop,run:async()=>{stop=true;throw new Error('browser stopped')}})
   assert.equal(interrupted.summary.cancelled,true)
   assert.equal(interrupted.interrupted,true)
-  await assert.rejects(runRounds({rounds:3,request:{},...callbacks,run:async()=>{throw new Error('real transport error')}}),/第 1 轮运行中断/)
+  const failure = await runRounds({rounds:3,request:{},...callbacks,run:async()=>{throw new Error('real transport error')}})
+  assert.equal(failure.interrupted,true)
+  assert.match(failure.interruption,/第 1 轮运行中断/)
+  assert.equal(failure.completed,0)
+})
+
+test('interruption preserves prior round reports for post-round review and prevents further execution',async()=>{
+  let calls=0
+  const result=await runRounds({rounds:3,request:{},...callbacks,run:async()=>{
+    calls++
+    return calls===1 ? {...passed,report:{reportId:'round-1'}} : {...passed,interruption:'browser disconnected',report:{reportId:'round-2'}}
+  }})
+  assert.equal(calls,2)
+  assert.equal(result.completed,1)
+  assert.equal(result.interrupted,true)
+  assert.match(result.interruption,/第 2 轮.*browser disconnected/)
+  assert.equal(result.summary.passed,2)
+  assert.deepEqual(result.reportIds,['round-1','round-2'])
 })

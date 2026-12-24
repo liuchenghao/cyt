@@ -19,6 +19,7 @@ export async function runRounds({ rounds, request, run, shouldStop, onStart, onC
   const reportIds=[]
   const reportErrors=[]
   let lastReport=null
+  let interruption=''
   for (let round = 1; round <= count; round++) {
     if (shouldStop()) { summary.cancelled = true; break }
     const runId = `${batchId}-${round}`
@@ -28,17 +29,20 @@ export async function runRounds({ rounds, request, run, shouldStop, onStart, onC
     try { result = await run({ ...request, runId, round }) }
     catch (error) {
       if (shouldStop()) { summary.cancelled = true; interrupted = true; break }
-      throw new Error(`第 ${round} 轮运行中断：${error}`)
+      interrupted = true
+      interruption = `第 ${round} 轮运行中断：${error}`
+      break
     }
     if(result.report?.reportId) {reportIds.push(result.report.reportId);lastReport=result.report}
     if(result.reportError)reportErrors.push(`第 ${round} 轮：${result.reportError}`)
     summary.passed += result.passed
     summary.failed += result.failed
     summary.tests.push(...(result.tests || []).map(test => ({ ...test, round })))
-    if (!result.cancelled) completed++
+    if (!result.cancelled && !result.interruption) completed++
     summary.cancelled = Boolean(result.cancelled || shouldStop())
     onComplete({ round, count, result, summary: { ...summary, tests: [...summary.tests] } })
+    if (result.interruption) { interrupted = true; interruption = `第 ${round} 轮运行中断：${result.interruption}`; break }
     if (summary.cancelled) break
   }
-  return { summary, completed, count, interrupted, reportIds, reportErrors, lastReport }
+  return { summary, completed, count, interrupted, interruption, reportIds, reportErrors, lastReport }
 }

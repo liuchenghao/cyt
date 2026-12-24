@@ -55,6 +55,7 @@ test('multiple rounds request a trusted batch report and display safe Markdown/H
     await js(`document.querySelector('[aria-label=测试轮次]').value='2';__click('运行',document.querySelector('.bar'))`)
     for(let round=1;round<=2;round++){
       await waitFor(`__calls.filter(c=>c.command==='run_specs').length===${round}`)
+      assert.equal(await js('__calls.some(c=>c.command==="ai_report_batch")'),false,'post-round review must wait for requested rounds')
       await js(`__runEvent('passed');__finishRun({passed:1,failed:0,cancelled:false,tests:[]})`)
     }
     await waitFor('__calls.some(c=>c.command==="ai_report_batch")')
@@ -82,8 +83,8 @@ test('a missing round export never renumbers a later report as a full batch', {t
     await waitFor('__calls.filter(c=>c.command==="run_specs").length===2')
     await js(`__reportFailure=false;__finishRun({passed:1,failed:0,cancelled:false,tests:[]})`)
     await waitFor('document.querySelector(".status").textContent==="已通过"')
-    assert.equal(await js('__calls.some(c=>c.command==="ai_report_batch")'),false)
-    assert.match(await js('document.querySelector(".panel .artifacts-view").textContent'),/未生成批次汇总/)
+    assert.equal(await js('__calls.find(c=>c.command==="ai_report_batch").args.request.reportIds.length'),1)
+    assert.match(await js('document.querySelector(".panel .artifacts-view").textContent'),/第 1 轮.*报告目录不可写/)
     assert.equal(await js('__calls.filter(c=>c.command==="run_specs")[1].args.request.round'),2)
     assert.deepEqual(browser.exceptions,[])
   }finally{await browser.close()}
