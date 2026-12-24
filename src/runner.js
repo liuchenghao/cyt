@@ -5,9 +5,10 @@ import { createRunnerView, renderSummary, describeRun, renderTargetSummary, case
 import { readRounds, runRounds, runRequestId } from './runner-rounds.js'
 import { batchReport, showRunReport } from './run-reporting.js'
 import { createOverrideStore } from './runner-overrides.js'
+import { createRoundIteration } from './round-iteration.js'
 
 export function createRunner({ side, root, certificatePolicy, onAdjust, onReset, onProject, onState, onCases = () => {} }) {
-const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
 const nodes = new Map()
 const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0, pageBusy: false, round: 0, activeRunId: '', stopRequested: false, pauseRequested: false }
 let pinGroup = null
@@ -21,6 +22,132 @@ pauseBtn.addEventListener('click', () => {
 // 已实时计入通过/失败计数的用例 id，避免同一用例 running→passed 重复计。
 const countedIds = new Set()
 const specOverrides = createOverrideStore(() => state.project?.root || '')
+const history=[]
+let selectedRound=null
+let currentSelection=new Set()
+let aggregateReport=null,aggregateError='',aggregateOutcome=null
+let runnerApi
+
+function historySummary() {
+  return {passed:history.reduce((sum,item)=>sum+(item.result?.passed || 0),0),
+    failed:history.reduce((sum,item)=>sum+(item.result?.failed || 0),0),
+    cancelled:history.some(item=>item.result?.cancelled || item.stopped),tests:history.flatMap(item=>item.result?.tests || [])}
+}
+
+function historyOutcome() {
+  const interrupted=history.find(item=>item.result?.interruption)
+  return interrupted ? {label:'含中断',message:`第 ${interrupted.round} 轮中断：${interrupted.result.interruption}`,kind:'bad'} : describeRun(historySummary())
+}
+
+function renderTabs() {
+  for(const tabs of [sourceTabs,resultTabs]) {
+    const focused=tabs.contains(document.activeElement) ? document.activeElement?.dataset.round : null
+    const direction=tabs.contains(document.activeElement) ? document.activeElement?.dataset.direction : null
+    const entries=[{round:null},...history]
+    const selectedIndex=entries.findIndex(entry=>entry.round===selectedRound)
+    const list=el('div','round-tab-list')
+    list.setAttribute('role','tablist');list.setAttribute('aria-label',tabs.getAttribute('aria-label'))
+    tabs.replaceChildren()
+    for(const entry of entries) {
+      const tab=el('button',null,entry.round==null?'当前':`第 ${entry.round} 轮`)
+      tab.type='button';tab.setAttribute('role','tab');tab.dataset.round=entry.round ?? 'current'
+      tab.setAttribute('aria-selected',String(selectedRound===entry.round))
+      tab.tabIndex=selectedRound===entry.round?0:-1
+      tab.disabled=state.running||state.pageBusy
+      tab.addEventListener('click',()=>selectRound(entry.round))
+      list.append(tab)
+    }
+    const previous=el('button','round-arrow','‹'),next=el('button','round-arrow','›')
+    for(const [arrow,step,label] of [[previous,-1,'上一轮'],[next,1,'下一轮']]) {
+      arrow.type='button';arrow.dataset.direction=String(step)
+      arrow.setAttribute('aria-label',label);arrow.title=label
+      arrow.hidden=entries.length<2
+      arrow.dataset.unavailable=String(selectedIndex+step<0||selectedIndex+step>=entries.length)
+      arrow.disabled=state.running||state.pageBusy||arrow.dataset.unavailable==='true'
+      arrow.addEventListener('click',()=>selectRound(entries[selectedIndex+step].round))
+    }
+    tabs.append(previous,list,next)
+    list.onkeydown=event=>{
+      const buttons=[...list.querySelectorAll('[role="tab"]')]
+      const index=buttons.indexOf(document.activeElement)
+      const target=event.key==='ArrowRight'?(index+1)%buttons.length:event.key==='ArrowLeft'?(index+buttons.length-1)%buttons.length:event.key==='Home'?0:event.key==='End'?buttons.length-1:null
+      if(target==null||buttons[target].disabled)return
+      event.preventDefault();buttons[target].click();tabs.querySelector(`[data-round="${buttons[target].dataset.round}"]`)?.focus({preventScroll:true})
+    }
+    if(focused!=null)tabs.querySelector(`[data-round="${focused}"]`)?.focus({preventScroll:true})
+    else if(direction!=null)tabs.querySelector(`[data-direction="${direction}"]`)?.focus({preventScroll:true})
+    const revealSelected=()=>{
+      const active=list.querySelector('[aria-selected="true"]')
+      if(!active)return
+      const left=active.offsetLeft
+      if(left<list.scrollLeft)list.scrollLeft=left
+      else if(left+active.offsetWidth>list.scrollLeft+list.clientWidth)list.scrollLeft=left+active.offsetWidth-list.clientWidth
+    }
+    requestAnimationFrame(revealSelected)
+    tabs.roundResizeObserver?.disconnect()
+    tabs.roundResizeObserver=new ResizeObserver(revealSelected)
+    tabs.roundResizeObserver.observe(list)
+  }
+}
+
+function renderSpecs() {
+  specs.replaceChildren()
+  const entry=history.find(item=>item.round===selectedRound)
+  const paths=entry?.specs || state.project?.specs || []
+  sourceHint.hidden=!entry
+  sourceHint.textContent=entry?`第 ${entry.round} 轮 · 运行时用例版本`:''
+  for(const spec of paths) {
+    const row=el('label','spec'),input=el('input')
+    input.type='checkbox';input.value=spec;input.checked=entry?true:currentSelection.has(spec)
+    input.disabled=Boolean(entry)||state.running||state.pageBusy
+    input.addEventListener('change',()=>{if(input.checked)currentSelection.add(spec);else currentSelection.delete(spec);syncRun()})
+    const {file,dir}=specParts(spec),name=el('span','spec-name')
+    name.append(el('b',null,file),el('span',null,dir))
+    if(!entry&&specOverrides.get(spec))name.append(el('span','spec-version','已调整 · 下轮生效'))
+    row.append(input,name)
+    if(entry)row.addEventListener('click',()=>entry.iteration?.showSource(spec))
+    specs.append(row)
+  }
+}
+
+function selectRound(round) {
+  if(state.running||state.pageBusy)return
+  if(selectedRound==null)currentSelection=new Set(selectedSpecs())
+  selectedRound=round
+  const entry=history.find(item=>item.round===round)
+  for(const node of log.children)if(node.dataset.round)node.hidden=round!=null&&Number(node.dataset.round)!==round
+  renderSpecs();renderTabs()
+  if(entry) {
+    showRunReport(reportView,entry.report,entry.error)
+    iterationHost.replaceChildren(entry.iteration?.root || el('p','muted','此轮尚未取得报告。'))
+    iterationHost.hidden=false
+    passedCount.textContent=String(entry.result?.passed || 0);failedCount.textContent=String(entry.result?.failed || 0)
+    const outcome=entry.result?.interruption?{label:'已中断',message:entry.result.interruption,kind:'bad'}:describeRun(entry.result || {tests:[]},entry.command || 0)
+    setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(`第 ${entry.round} 轮：${outcome.message}`,outcome.kind)
+  } else {
+    const latest=history[history.length-1]
+    iterationHost.replaceChildren(...(latest?.iteration?[latest.iteration.root]:[]));iterationHost.hidden=!latest?.iteration
+    showRunReport(reportView,aggregateReport,aggregateError)
+    passedCount.textContent=String(history.reduce((sum,item)=>sum+(item.result?.passed || 0),0))
+    failedCount.textContent=String(history.reduce((sum,item)=>sum+(item.result?.failed || 0),0))
+    if(aggregateOutcome){setStatus(aggregateOutcome.label,aggregateOutcome.kind==='ok'?'good':aggregateOutcome.kind);setBanner(aggregateOutcome.message,aggregateOutcome.kind)}
+  }
+  syncRun();onCases()
+}
+
+function finishRound(entry,result) {
+  entry.result=JSON.parse(JSON.stringify({...result,report:undefined}))
+  entry.stopped=state.stopRequested
+  entry.report=result.report || null;entry.error=result.reportError || result.interruption || ''
+  entry.iteration=createRoundIteration({entry,runner:runnerApi,onBusy:value=>{state.pageBusy=value;syncRun()}})
+}
+
+async function reviewRound(entry) {
+  if(!autoQa.checked || state.stopRequested || entry.result?.cancelled || !entry.report?.reportId)return
+  iterationHost.replaceChildren(entry.iteration.root);iterationHost.hidden=false
+  setStatus('AI 迭代中','running');setBanner(`第 ${entry.round} 轮已结束，正在生成探索记录、测试点与新用例…`,'ok')
+  await entry.iteration.explore({duringRoundReview:true})
+}
 
 function setBanner(message, kind) {
   banner.textContent = message || ''
@@ -44,6 +171,7 @@ function syncRun() {
   certificate.setBusy(state.running || state.pageBusy)
   pauseBtn.disabled = !state.running || state.pageBusy || state.stopRequested || (state.pauseRequested && !state.paused)
   roundsInput.disabled = state.running || state.pageBusy
+  autoQa.disabled=state.running || state.pageBusy
   resetBtn.disabled = state.running || state.pageBusy
   documentsBtn.disabled=!state.project||state.running||state.pageBusy
   browserSelect.disabled = state.running || state.pageBusy
@@ -55,8 +183,12 @@ function syncRun() {
   const selected = boxes.filter((input) => input.checked).length
   specCount.textContent = boxes.length ? `${selected}/${boxes.length}` : '0'
   allBtn.textContent = boxes.length && selected === boxes.length ? '取消' : '全选'
-  if (!state.running) runBtn.disabled = state.pageBusy || selected === 0 || browserSelect.options.length === 0
+  allBtn.disabled=state.running||state.pageBusy||selectedRound!=null
+  for(const input of boxes)input.disabled=state.running||state.pageBusy||selectedRound!=null
+  if (!state.running) runBtn.disabled = state.pageBusy || selectedRound!=null || selected === 0 || browserSelect.options.length === 0
   for (const button of log.querySelectorAll('.run')) button.disabled = state.running || state.pageBusy || !button.parentElement.dataset.test
+  for(const tab of [...sourceTabs.querySelectorAll('button'),...resultTabs.querySelectorAll('button')])tab.disabled=state.running||state.pageBusy||tab.dataset.unavailable==='true'
+  for(const entry of history)entry.iteration?.sync()
 }
 
 function selectedSpecs() {
@@ -70,20 +202,8 @@ function renderProject(info) {
   state.project = info
   projectInput.value = info.root
   projectInput.title = info.root
-  specs.replaceChildren()
-  for (const spec of info.specs) {
-    const row = el('label', 'spec')
-    const input = el('input')
-    input.type = 'checkbox'
-    input.checked = true
-    input.value = spec
-    input.addEventListener('change', syncRun)
-    const { file, dir } = specParts(spec)
-    const name = el('span', 'spec-name')
-    name.append(el('b', null, file), el('span', null, dir))
-    row.append(input, name)
-    specs.append(row)
-  }
+  currentSelection=new Set(info.specs)
+  renderSpecs();renderTabs()
   syncRun()
   onProject(info)
   setError(info.specs.length ? '' : '没有找到规格')
@@ -97,6 +217,10 @@ function resetLog() {
   passedCount.textContent = '0'
   failedCount.textContent = '0'
   reportView.clear(); documentsView.clear()
+  history.length=0;selectedRound=null;aggregateReport=null;aggregateError='';aggregateOutcome=null
+  iterationHost.replaceChildren();iterationHost.hidden=true
+  sourceHint.hidden=true
+  renderTabs()
 }
 
 function groupKey(event) {
@@ -150,6 +274,7 @@ function rowFor(event, kind) {
     run.type = 'button'
     run.disabled = state.running || !event.test
     run.setAttribute('aria-label', kind === 'case' ? `运行用例 ${event.test}` : `运行到步骤 ${event.command}`)
+    run.title='使用当前用例版本运行，保留已有轮次记录'
     run.addEventListener('click', (ev) => {
       ev.stopPropagation()
       runTarget(event.spec, event.test, Number(node.dataset.index || 0), node.closest('.group')).catch(error => setError(String(error)))
@@ -190,12 +315,13 @@ function rowFor(event, kind) {
   }
   paint(node, event, kind)
   if (kind === 'case') setGroupOpen(node.parentElement, event.status === 'running')
-  if (!state.pinning) log.scrollTop = log.scrollHeight
+  if (!state.pinning) log.parentElement.scrollTop = log.parentElement.scrollHeight
 }
 
 async function runTarget(spec, test, command = 0, selectedGroup) {
   if (!state.project || state.running || state.pageBusy) return
   if (!spec || !test) return
+  if(history.length)return runHistoricalTarget(spec,test,command)
   for (const item of log.querySelectorAll('.picked, .later, .running')) {
     item.classList.remove('picked', 'later', 'running')
   }
@@ -233,7 +359,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
         untilSpec: spec,
         untilTest: test,
         untilCommand: command,
-        keepOpen: modeSelect.value !== 'headless',
+        keepOpen: autoQa.checked || modeSelect.value !== 'headless',
       },
     })
     showRunReport(reportView,summary.report,summary.reportError)
@@ -262,6 +388,41 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
     state.activeRunId = ''
     stopBtn.disabled = true
     syncRun()
+  }
+}
+
+async function runHistoricalTarget(spec,test,command) {
+  const round=(history[history.length-1]?.round || 0)+1
+  if(round>100)throw new Error('当前会话最多保留 100 轮，请重置后开始新的轮次。')
+  const overrides=specOverrides.selected([spec])
+  selectRound(null)
+  aggregateReport=null;aggregateError=''
+  state.running=true;state.paused=false;state.stopRequested=false;state.pauseRequested=false
+  state.round=round;state.activeRunId=runRequestId()
+  const entry={round,runId:state.activeRunId,project:state.project.root,specs:[spec],command,overrides:{...overrides},result:null,report:null,error:''}
+  history.push(entry);renderTabs()
+  const heading=el('h3','round-heading',`第 ${round} 轮 · ${command>0?'定点执行':'单用例重跑'}`)
+  heading.dataset.round=round;log.append(heading)
+  syncRun();setStatus('运行中','running');setBanner(`正在运行第 ${round} 轮，前置步骤会一起执行`,'ok')
+  try {
+    const result=await call('run_specs',{request:{project:entry.project,specs:[spec],overrides,round,runId:entry.runId,
+      browser:browserSelect.value,headless:modeSelect.value==='headless',baseUrl:baseInput.value.trim() || null,
+      ignoreCertificateErrors:certificate.input.checked,untilSpec:spec,untilTest:test,untilCommand:command,keepOpen:autoQa.checked || modeSelect.value!=='headless'}})
+    finishRound(entry,result);renderSummary(log,result,rowFor,round)
+    state.activeRunId=''
+    await reviewRound(entry)
+    const reporting=await batchReport(entry.project,{count:history.length,reportIds:history.flatMap(item=>item.report?.reportId?[item.report.reportId]:[]),
+      summary:result,interrupted:Boolean(result.interruption),interruption:result.interruption,lastReport:result.report,
+      reportErrors:history.flatMap(item=>item.error?[`第 ${item.round} 轮：${item.error}`]:[])})
+    aggregateReport=reporting.report;aggregateError=reporting.error
+    aggregateOutcome=historyOutcome()
+    return result
+  } catch(error) {
+    finishRound(entry,{passed:0,failed:0,cancelled:state.stopRequested,tests:[],interruption:String(error)})
+    throw error
+  } finally {
+    state.running=false;state.paused=false;state.pauseRequested=false;state.activeRunId=''
+    selectRound(round)
   }
 }
 
@@ -303,6 +464,7 @@ allBtn.addEventListener('click', () => {
   const boxes = [...specs.querySelectorAll('input')]
   const check = boxes.some((input) => !input.checked)
   for (const input of boxes) input.checked = check
+  currentSelection=new Set(check?boxes.map(input=>input.value):[])
   syncRun()
 })
 
@@ -349,50 +511,71 @@ verifyBtn.addEventListener('click', async () => {
 })
 
 runBtn.addEventListener('click', async () => {
-  if (!state.project || state.running || state.pageBusy) return
+  if (!state.project || state.running || state.pageBusy || selectedRound!=null) return
   let rounds
   try { rounds = readRounds(roundsInput.value) } catch (error) { setError(String(error)); return }
+  const startRound=(history[history.length-1]?.round || 0)+1
+  if(startRound+rounds-1>100)return setError('当前会话最多保留 100 轮，请重置后开始新的轮次。')
   const selected = selectedSpecs()
   const request = { project: state.project.root, specs: selected, overrides: specOverrides.selected(selected),
     ignoreCertificateErrors: certificate.input.checked, browser: browserSelect.value,
-    headless: modeSelect.value === 'headless', baseUrl: baseInput.value.trim() || null, keepOpen: modeSelect.value !== 'headless' }
+    headless: modeSelect.value === 'headless', baseUrl: baseInput.value.trim() || null, keepOpen: autoQa.checked || modeSelect.value !== 'headless' }
   state.running = true
   state.paused = false
   state.stopRequested = false
   state.pauseRequested = false
-  resetLog()
+  if(!history.length)resetLog()
+  for(const node of log.children)node.hidden=false
   setError('')
   setStatus('运行中', 'running')
   syncRun()
   try {
-    const result = await runRounds({ rounds, request, shouldStop: () => state.stopRequested,
+    const result = await runRounds({ rounds,startRound,request, shouldStop: () => state.stopRequested,
       run: request => call('run_specs', { request }),
       async onStart({ round, count, runId }) {
         while (state.pauseRequested && !state.stopRequested) await new Promise(resolve => setTimeout(resolve, 20))
         if (state.stopRequested) return
         state.round = round; state.activeRunId = runId
-        if (count > 1) { empty.remove(); log.append(el('h3', 'round-heading', `第 ${round} / ${count} 轮`)) }
+        setStatus('运行中','running')
+        history.push({round,runId,project:state.project.root,specs:[...selected],overrides:{...request.overrides},result:null,report:null,error:''})
+        renderTabs()
+        if (count > 1 || round>1) {empty.remove();const heading=el('h3','round-heading',`第 ${round} / ${startRound+count-1} 轮`);heading.dataset.round=round;log.append(heading)}
         setBanner(count > 1 ? `正在运行第 ${round} / ${count} 轮` : '', 'ok')
       },
-      onComplete({ round, result, summary }) {
+      async onComplete({ round, result, summary }) {
+        const entry=history.find(item=>item.round===round)
+        finishRound(entry,result)
         passedCount.textContent = String(summary.passed); failedCount.textContent = String(summary.failed)
         renderSummary(log, result, rowFor, round)
         state.activeRunId = ''
+        await reviewRound(entry)
       },
     })
     if (!result.interrupted) { passedCount.textContent = String(result.summary.passed); failedCount.textContent = String(result.summary.failed) }
-    const reporting=await batchReport(state.project.root,result)
+    const unfinished=history.find(item=>item.round===state.round&&!item.result)
+    if(unfinished)finishRound(unfinished,{passed:0,failed:0,tests:[],cancelled:result.summary.cancelled,interruption:result.interruption || '此轮未取得完整结果'})
+    if(result.summary.cancelled&&history.length)history[history.length-1].stopped=true
+    const reporting=await batchReport(state.project.root,{...result,count:startRound+rounds-1,
+      reportIds:history.flatMap(item=>item.report?.reportId?[item.report.reportId]:[]),
+      reportErrors:history.flatMap(item=>item.error?[`第 ${item.round} 轮：${item.error}`]:[])})
+    aggregateReport=reporting.report;aggregateError=reporting.error
     showRunReport(reportView,reporting.report,reporting.error)
-    const outcome = result.interruption ? {label:'已中断',message:result.interruption,kind:'bad'} : describeRun(result.summary)
+    const combined=historySummary()
+    passedCount.textContent=String(combined.passed);failedCount.textContent=String(combined.failed)
+    const outcome = result.interruption ? {label:'已中断',message:result.interruption,kind:'bad'} : result.summary.cancelled ? describeRun({...combined,cancelled:true}) : historyOutcome()
+    aggregateOutcome=outcome
     const progress = rounds > 1 ? `已完成 ${result.completed} / ${rounds} 轮。` : ''
     setBanner(progress + outcome.message, outcome.kind)
     setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
   } catch (error) { setError(String(error)); setStatus('已中断', 'bad') }
-  finally { state.running = false; state.paused = false; state.pauseRequested = false; state.activeRunId = ''; syncRun() }
+  finally {
+    state.running = false; state.paused = false; state.pauseRequested = false; state.activeRunId = '';renderTabs();syncRun()
+  }
 })
 
 stopBtn.addEventListener('click', () => {
   state.stopRequested = true
+  history[history.length-1]?.iteration?.cancel()
   syncRun()
   call('stop_run').catch((error) => setError(String(error)))
 })
@@ -408,6 +591,7 @@ documentsBtn.addEventListener('click',async()=>{
 resetBtn.addEventListener('click', () => {
   if (state.running || state.pageBusy || onReset?.() === false) return
   resetLog()
+  renderSpecs()
   state.round = 0; state.activeRunId = ''; state.stopRequested = false; state.paused = false; state.pauseRequested = false
   roundsInput.value = '1'
   setError(''); setStatus('空闲'); syncRun(); onCases()
@@ -477,9 +661,11 @@ function rerun({ spec, test }) {
   return runTarget(spec, test, 0)
 }
 
-return {
+runnerApi={
   getContext: () => ({ ...state, project: state.project?.root || '', specs: state.project?.specs || [], baseUrl: baseInput.value.trim() || state.project?.baseUrl || '', browser: browserSelect.value }),
-  getOverride: specOverrides.get, setOverride: specOverrides.set, restoreOverride: specOverrides.restore,
+  getOverride: specOverrides.get,
+  setOverride: (spec,value)=>{specOverrides.set(spec,value);renderSpecs();setBanner('用例调整已叠加，切换“当前”运行下一轮。','ok')},
+  restoreOverride: spec=>{const restored=specOverrides.restore(spec);renderSpecs();return restored},
   pause, resume, rerun, notice: setBanner,
   setPageBusy: value => { state.pageBusy = value; syncRun() },
   openProject: async path => {
@@ -488,13 +674,19 @@ return {
   },
   refreshProject: async () => {
     if (!state.project) return
-    const selected = new Set(selectedSpecs())
+    const selected = selectedRound==null?new Set(selectedSpecs()):new Set(currentSelection)
     const previous = new Set(state.project.specs)
-    await choose(state.project.root)
-    for (const input of specs.querySelectorAll('input')) input.checked = !previous.has(input.value) || selected.has(input.value)
+    const info=await call('open_project',{path:state.project.root})
+    if(info.root!==state.project.root)throw new Error('刷新项目返回了不同的项目路径')
+    state.project=info
+    currentSelection=new Set(state.project.specs.filter(spec=>!previous.has(spec)||selected.has(spec)))
+    renderSpecs();onProject(info)
     syncRun()
   },
-  getCases: () => casesFromGroups(groups),
+  getCases: () => selectedRound==null ? casesFromGroups(groups) : casesFromGroups(new Map([...log.querySelectorAll('.group')]
+    .filter(group=>Number(group.dataset.round)===selectedRound)
+    .map(group=>{const row=group.querySelector('.case');return [`${row?.dataset.spec || ''}\n${row?.dataset.test || ''}`,group]}))),
 }
+return runnerApi
 
 }

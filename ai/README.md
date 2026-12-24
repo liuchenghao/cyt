@@ -342,8 +342,10 @@ existing Markdown/HTML reports; they do not collect this desktop event evidence.
 During ordinary multi-round execution, each round saves its own original report and evidence.
 Only after the requested rounds finish, stop or interrupt does the UI request the trusted aggregate
 (including when only one round was requested). It adds `post-round-review.json`,
-`post-round-review.md` and a `qa-only-skill.md` snapshot. A row-level rerun is one execution and
-gets its review directly. Export/aggregation failures remain visible without rewriting test counts.
+`post-round-review.md` and a `qa-only-skill.md` snapshot. A row-level rerun is one execution;
+when history exists, it creates a new round and the UI then aggregates its report with the
+previous rounds. Legacy reruns without a round history get their review directly.
+Export/aggregation failures remain visible without rewriting test counts.
 
 The `qa-only` workflow follows: evidence → rules/behavior → test points → cases → review →
 requested execution → defects/revisions. Iteration follows: extract rules/cases → review →
@@ -360,6 +362,8 @@ Cases present only in raw events remain visible as cancelled or unreported, with
 them to the runner's pass/fail counts. The runner does not yet emit concrete
 DOM/API/persisted final values, so final-state verdicts stay `UNVERIFIED` even when execution
 passed. Nothing silently fixes product code, applies test revisions or adds another test round.
+The optional AI workflow described below produces separate observed exploration records; it
+does not rewrite the deterministic ledger or retroactively claim business final-state verification.
 
 Generated projects contain self-contained `ttt/reporting.mjs`, `report-format.mjs` and
 `output-files.mjs`; config enables official Cypress after:spec/after:run hooks (including interactive
@@ -380,6 +384,56 @@ aggregate actual pass/fail totals. Failed rounds do not silently end the batch. 
 subsequent round; row-level case/step reruns remain single executions. `run_specs` accepts an optional
 `runId` (1–128 characters), echoed on streamed events. The UI rejects stale round events and namespaces
 row IDs so repeated backend command IDs cannot overwrite earlier rounds. Older callers may omit it.
+The source sidebar and results panel have synchronized “当前 / 第 N 轮” tabs. Historical
+tabs show only that round's executed specs, captured source, logs, counts and original report.
+“当前” shows the runnable selection and cumulative results. Starting another batch or rerunning
+a case appends rounds instead of clearing prior results; the session supports up to 100 rounds.
+Tabs and spec selection are locked during execution or iteration. Historical specs are read-only.
+
+Each completed round provides “根据本轮报告迭代”. Select up to 20 captured scripts, optionally
+add exploration observations and iteration requirements, then generate reviewable adjustments.
+The backend resolves the original report ID for the same project, verifies its evidence hash,
+and rejects absent snapshots or a source version that differs from the current version. It uses
+`test-case-design`, `existing-test-design` and `qa-only`, with no general project-read access.
+User observations are marked unverified; unperformed exploration/replay remain explicit. The
+model must retain business expectations and failures needing classification. Page repair scripts
+are rejected and categorized scripts still require one case. Reviewed changes use memory overlays;
+switch to “当前” and run to execute the next round. No automatic execution or product repair occurs.
+Historical source/report versions remain intact after applying an overlay. Round tabs and observations
+live in the current UI session and are cleared on reset, project switch or app restart; exported
+report/evidence files remain on disk.
+
+The **每轮探索与迭代** switch is on by default. After each requested round, the runner awaits
+`ai_qa_explore`, new-case generation and failed-case revision before starting the next round.
+Turning it off performs only the requested tests. Individual reruns with round history use the same
+workflow. Stop cancels the current AI job and prevents the next test round. AI failures are visible
+in the round panel without changing actual pass/fail counts. The original requested test scope
+continues until reviewed changes are saved/overlaid; generated drafts do not silently replace tests.
+
+`ai_qa_explore({id,project,reportId,specs,notes?})` loads trusted single-round evidence and composes
+`qa-only`, `test-case-design` and `existing-test-design`. It captures the held page first, then the
+model may call `qa_observe` up to eight times to inspect page, links, controls, dialogs or a CSS
+element. The Node tool sends correlated observation events; the native `ai_qa_observe` command
+executes a fixed read-only script and returns its actual data through an internal reply. The model
+cannot supply JavaScript, click, submit, navigate or issue API requests. Observation timestamps,
+commands, actual values and evidence pointers are host-owned. Model output contributes hypotheses,
+next observations and candidate test points with validated OBS/REPORT references. Missing WebViews,
+non-WebView browsers and unavailable evidence remain BLOCKED. Current-page observations do not
+prove the original fixture or exact replay. Partial observations are preserved after cancellation.
+
+Each analysis writes a fresh `reports/qa-<id>/` directory containing `observations.json`,
+`qa-analysis.json`, `qa-analysis.md` and a `qa-only-skill.md` snapshot. The panel displays records,
+candidate points, new-case proposals and revisions above the collapsed original source. Previous
+round analyses are included as reference data for subsequent analysis; they remain unverified.
+`ai_qa_generate({id,project,analysisId,testPointId,spec})` generates one static case at a new
+categorized path from a registered candidate point. All candidate points per analysis (up to ten)
+are generated automatically as drafts; up to ten captured failed scripts also receive revision drafts.
+Native parser validation runs before approval. Page scripts and existing-file replacement are
+rejected for new cases. Review and **应用用例修改** saves a new file; project refresh selects it
+for a later run while retaining historical scopes. Existing-case revisions remain memory overlays.
+The observation workflow currently supports held WebViews and read-only inspection, with no
+automatic click exploration, fixture reset or exact replay.
+
 Reset restores the round count to 1 and clears log/counters/selection, but preserves the opened
 project, selected specs, certificate option, generated drafts and memory overrides. It does not stop
 a browser or delete files. Clearing the report preview does not delete exported reports. Active runs/page navigation disable reset; an active AI adjustment rejects

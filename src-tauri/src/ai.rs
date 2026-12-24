@@ -11,7 +11,7 @@ type Pending = Arc<Mutex<HashMap<String, Sender<Reply>>>>;
 
 fn receive_reply(receiver: &mpsc::Receiver<Reply>, command: &str, transport_timeout: Duration) -> Reply {
     // Generation's configured deadline and cancellation are enforced by Node, not a fixed IPC cap.
-    if matches!(command, "ai_generate" | "ai_adjust" | "ai_project_generate") {
+    if matches!(command, "ai_generate" | "ai_adjust" | "ai_project_generate" | "ai_qa_explore" | "ai_qa_generate") {
         receiver.recv().map_err(|_| "AI 服务响应通道已断开".to_string())?
     } else {
         receiver.recv_timeout(transport_timeout).map_err(|_| "AI 服务响应超时或进程已退出".to_string())?
@@ -153,7 +153,9 @@ impl AiService {
 }
 
 pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> Reply {
-    if matches!(command,"ai_project_get"|"ai_project_build"|"ai_saved_project_get"|"ai_saved_project_build"|"ai_run_report"|"ai_workflow_host_state") { return Err("该命令仅供宿主内部使用".into()); }
+    if matches!(command,"ai_project_get"|"ai_project_build"|"ai_saved_project_get"|"ai_saved_project_build"|"ai_run_report"|"ai_workflow_host_state"|"ai_qa_observation") { return Err("该命令仅供宿主内部使用".into()); }
+    if command=="ai_qa_observe" {return qa::observe_and_reply(state,args);}
+    if matches!(command,"ai_qa_explore"|"ai_qa_generate") && state.running.load(Ordering::SeqCst) {return Err("请等测试轮次结束后进行 QA 探索与生成新用例".into());}
     if matches!(command,"ai_feedback_run"|"ai_feedback_apply"|"ai_feedback_rollback") && state.running.load(Ordering::SeqCst) {
         return Err("测试正在运行，请结束后再处理或应用前端反馈修复".into());
     }
@@ -182,8 +184,10 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
     }
     if command == "ai_adjust" {
         ensure_editable(state)?;
-        if let Ok(context) = page_context(state) {
-            args["pageContext"] = json!({"currentPage":context,"requestedPage":args.get("pageContext")});
+        if args.get("reportId").is_none() {
+            if let Ok(context) = page_context(state) {
+                args["pageContext"] = json!({"currentPage":context,"requestedPage":args.get("pageContext")});
+            }
         }
     }
     let previous_project = if command == "ai_project_update" { args["projectId"].as_str().map(str::to_owned) } else { None };
@@ -194,12 +198,12 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
             state.ai.validated.lock().map_err(|e| e.to_string())?.remove(id);
         }
     }
-    if matches!(command, "ai_generate" | "ai_adjust") {
+    if matches!(command, "ai_generate" | "ai_adjust" | "ai_qa_generate") {
         let source = result["updated"].as_str().ok_or("AI 没有返回规格内容")?;
         let validation = ttt_core::validate_spec(source);
         match validation {
             Ok(tests) => {
-                if command == "ai_generate" {
+                if matches!(command,"ai_generate"|"ai_qa_generate") {
                     if let Some(id) = result["proposalId"].as_str() {
                         state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.to_owned());
                     }
@@ -391,4 +395,12 @@ pub(super) async fn ai_project_prepare(state: State<'_,Arc<AppState>>,request: V
 #[tauri::command]
 pub(super) async fn ai_report_batch(state: State<'_,Arc<AppState>>,request: Value)->Reply {
     self::request(Arc::clone(state.inner()),"ai_report_batch",request).await
+}
+#[tauri::command]
+pub(super) async fn ai_qa_explore(state: State<'_,Arc<AppState>>,request:Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_qa_explore",request).await
+}
+#[tauri::command]
+pub(super) async fn ai_qa_generate(state: State<'_,Arc<AppState>>,request:Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_qa_generate",request).await
 }

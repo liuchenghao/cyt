@@ -87,3 +87,28 @@ test('interruption preserves prior round reports for post-round review and preve
   assert.equal(result.summary.passed,2)
   assert.deepEqual(result.reportIds,['round-1','round-2'])
 })
+
+test('additional runs continue round ordinals and reject exceeding the session limit before execution',async()=>{
+  const requests=[]
+  const result=await runRounds({rounds:2,startRound:4,request:{},...callbacks,run:async request=>{requests.push(request);return passed}})
+  assert.deepEqual(requests.map(request=>request.round),[4,5])
+  assert.deepEqual(result.summary.tests.map(test=>test.round),[4,5])
+  assert.equal(result.completed,2)
+  await assert.rejects(runRounds({rounds:2,startRound:100,request:{},...callbacks,run:async()=>{throw new Error('must not run')}}),/100 轮/)
+})
+
+test('each round waits for its asynchronous review, and stop during review prevents the next execution',async()=>{
+  let release
+  const order=[],ready=new Promise(resolve=>{release=resolve})
+  let stop=false
+  const run=runRounds({rounds:2,request:{},...callbacks,shouldStop:()=>stop,
+    run:async request=>{order.push(`run-${request.round}`);return passed},
+    onComplete:async({round})=>{order.push(`review-${round}`);await ready;order.push(`review-done-${round}`)}})
+  for(let count=0;count<10&&!order.includes('review-1');count++)await Promise.resolve()
+  assert.deepEqual(order,['run-1','review-1'])
+  stop=true;release()
+  const result=await run
+  assert.deepEqual(order,['run-1','review-1','review-done-1'])
+  assert.equal(result.summary.cancelled,true)
+  assert.equal(result.completed,1)
+})

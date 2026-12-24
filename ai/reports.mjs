@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { projectRoot } from './files.mjs'
 import { outputDirectory, writeNewOutput } from './output-files.mjs'
@@ -50,10 +51,34 @@ export class ReportStore {
     const directory = writeNewOutput(outputDirectory(root,'reports'),name,outputFiles)
     this.records.set(reportId,{project:root,kind,summary:snapshot,directory,incomplete:Boolean(options.incomplete),
       finalStates:kind==='run' ? finalStateRecords({...clean,evidencePath:path.join(directory,'evidence.json')}) : [],
+      evidenceHash:createHash('sha256').update(raw.bytes).digest('hex'),
       truncated:Boolean(clean.evidence?.truncated),options:{...recordOptions,durationMs:duration}})
     while(this.records.size>200)this.records.delete(this.records.keys().next().value)
     return {reportId,directory,kind,round,postReview:post?.review || null,
       files:outputFiles.map(file=>({path:path.join(directory,file.name),mime:file.name.endsWith('.json')?'application/json':file.name.endsWith('.html')?'text/html':'text/markdown',content:file.bytes.toString('utf8')}))}
+  }
+
+  iterationEvidence(project, reportId, spec) {
+    const root=projectRoot(project),record=this.records.get(reportId)
+    if(!record || record.project!==root || record.kind!=='run') throw new Error('迭代需要当前项目的原始单轮报告，报告不存在或已过期')
+    const file=path.join(record.directory,'evidence.json')
+    if(fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).size>32*1024*1024) throw new Error('原始报告证据无效')
+    const bytes=fs.readFileSync(file)
+    if(createHash('sha256').update(bytes).digest('hex')!==record.evidenceHash) throw new Error('原始报告证据已改变，请重新运行后迭代')
+    const raw=JSON.parse(bytes)
+    const source=raw.evidence?.specs?.find(item=>item.path===spec)
+    if(!source || typeof source.content!=='string' || !source.content.trim()) throw new Error('此轮缺少用例源码快照，无法根据旧版本迭代')
+    const events=(raw.evidence?.events || []).filter(event=>event.spec===spec)
+    let used=0
+    const selected=events.filter(event=>{used+=JSON.stringify(event).length;return used<=150000})
+    let finalBytes=0
+    const finalStates=record.finalStates.filter(item=>item.spec===spec)
+    const selectedStates=finalStates.filter(item=>{finalBytes+=JSON.stringify(item).length;return finalBytes<=100000})
+    return {reportId,round:raw.round,runId:raw.runId,evidencePath:file,source:source.content,
+      tests:raw.summary.tests.filter(test=>test.spec===spec),events:selected,
+      finalStates:selectedStates,
+      truncated:Boolean(raw.evidence?.truncated || selected.length<events.length || selectedStates.length<finalStates.length),interruption:raw.interruption,
+      exploration:{status:'未执行',records:[]},replay:{verified:false,status:'待核验'}}
   }
 
   batch({project,reportIds,requestedRounds,cancelled=false},secret='') {

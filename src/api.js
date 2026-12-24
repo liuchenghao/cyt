@@ -30,6 +30,7 @@ async function send(command, args) {
 const tracked = new Set(['open_project','run_specs','pause_run','resume_run','stop_run','probe_page_url','navigate_test_page',
   'generate_project_documents','ai_settings_save','ai_generate','ai_adjust','ai_apply','ai_page_apply','ai_cancel',
   'ai_project_generate','ai_project_update','ai_project_save','ai_project_prepare','ai_feedback_create','ai_feedback_config',
+  'ai_qa_explore','ai_qa_generate','ai_qa_observe',
   'ai_feedback_run','ai_feedback_cancel','ai_feedback_apply','ai_feedback_rollback','ai_feedback_source_set','ai_feedback_style_apply','ai_feedback_style_rollback',
   'ai_config_package_install','ai_config_package_disable','ai_config_package_rollback','ai_config_plugin_toggle'])
 let auditQueue=Promise.resolve()

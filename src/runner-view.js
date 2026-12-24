@@ -34,7 +34,11 @@ const specCount = el('span', 'count', '0')
 const allBtn = el('button', 'text', '全选')
 specHead.append(specCount, allBtn)
 const specs = el('div', 'specs')
-side.append(brand, projectHead, projectInput, baseInput, specHead, specs)
+const sourceTabs=el('div','round-tabs source-round-tabs')
+sourceTabs.setAttribute('role','group');sourceTabs.setAttribute('aria-label','用例轮次')
+const sourceHint=el('p','muted round-source-hint')
+sourceHint.hidden=true
+side.append(brand, projectHead, projectInput, baseInput, specHead, sourceTabs, sourceHint, specs)
 
 const bar = el('header', 'bar')
 const browserSelect = el('select')
@@ -59,15 +63,19 @@ roundsInput.setAttribute('aria-label', '测试轮次')
 roundsInput.title = '整批运行轮次：1 到 100，单用例或步骤定位仍运行一次'
 const roundsField = el('label', 'run-rounds')
 roundsField.append(el('span', null, '测试轮次'), roundsInput)
-const postRoundHint = el('span', 'muted post-round-hint', '轮次后：探索记录 · 准确重放 · 原始证据 · 逐条终态核验')
-postRoundHint.title = '轮次结束后生成 qa-only 复盘；未取得的证据保留为待核验，不自动增加轮次。'
+const autoQa=el('input')
+autoQa.type='checkbox';autoQa.checked=true;autoQa.setAttribute('role','switch');autoQa.setAttribute('aria-label','每轮后 AI 探索与迭代')
+autoQa.setAttribute('aria-checked','true');autoQa.addEventListener('change',()=>autoQa.setAttribute('aria-checked',String(autoQa.checked)))
+const autoQaLabel=el('label','check-label auto-qa')
+autoQaLabel.title='每测试完一轮，先由 qa-only 与 AI 生成探索记录、测试点和新用例草案，再进入下一轮。关闭时仅执行测试。'
+autoQaLabel.append(autoQa,el('span',null,'每轮探索与迭代'))
 runBtn.disabled = true
 stopBtn.disabled = true
 const certificate = createCertificateSwitch(certificatePolicy)
 const browserControls = el('div', 'runner-options')
 const runControls = el('div', 'runner-actions')
 browserControls.append(browserSelect, modeSelect, certificate.root, verifyBtn)
-runControls.append(roundsField, postRoundHint, runBtn, stopBtn, documentsBtn, resetBtn)
+runControls.append(roundsField, autoQaLabel, runBtn, stopBtn, documentsBtn, resetBtn)
 bar.append(browserControls, runControls)
 const header = el('div', 'runner-header')
 header.append(bar, certificate.warning)
@@ -93,12 +101,16 @@ log.append(empty)
 const banner = el('p', 'banner')
 const reportView=createArtifactsView('测试报告（Markdown / HTML）')
 const documentsView=createArtifactsView('项目文档与流程图')
-panel.append(panelHead, banner, reportView.root, documentsView.root, log)
+const resultTabs=el('div','round-tabs result-round-tabs')
+resultTabs.setAttribute('role','group');resultTabs.setAttribute('aria-label','结果轮次')
+const iterationHost=el('div','round-iteration-host')
+iterationHost.hidden=true
+panel.append(panelHead, resultTabs, banner, reportView.root, documentsView.root, iterationHost, log)
 const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 只能拦截页面里的 fetch 和 XHR。不含组件测试、时间旅行和 Cypress Cloud。')
 main.append(header, metrics, panel, note)
 
 
-return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput, runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner }
 }
 
 export function specParts(spec) {

@@ -15,6 +15,8 @@ import { credentialSecrets } from './feedback-safety.mjs'
 import { projectOutputLayout, projectLayoutGuidance, validateCasePath } from './project-layout.mjs'
 import { scheduleRequestTimeout } from './request-timer.mjs'
 import { composeGenerationSkills } from './generation-skills.mjs'
+import { skillContents } from './generation-skills.mjs'
+import { QaExplorationStore, qaSystemPrompt } from './qa-exploration.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
@@ -92,6 +94,7 @@ export class AiController {
     this.proposals = new ProposalStore(this.settings.home)
     this.projects = new GeneratedProjectStore()
     this.reports = new ReportStore()
+    this.qa = new QaExplorationStore()
     this.createSession = createSession
     this.emit = packet => {
       const data=packet.data
@@ -136,7 +139,7 @@ export class AiController {
     if (name.startsWith('ai_feedback_') || name.startsWith('ai_operation_')) return this.getFeedback().dispatch(name,args)
     if (name === 'ai_workflow_host_state') { this.getFeedback().setHostBusy(args.busy); return {busy:args.busy} }
     if (['ai_settings_save','ai_config_package_install','ai_config_package_disable','ai_config_package_rollback','ai_config_plugin_toggle'].includes(name) && (this.active.size || this.feedback?.active.size || this.feedback?.hostBusy)) throw new Error('测试或 AI 正在运行，请结束后再更改设置、配置包或插件')
-    if (this.feedback?.active.size && ['ai_generate','ai_adjust','ai_project_generate'].includes(name)) throw new Error('前端反馈修复正在进行，请完成或取消后再生成用例')
+    if (this.feedback?.active.size && ['ai_generate','ai_adjust','ai_project_generate','ai_qa_explore','ai_qa_generate'].includes(name)) throw new Error('前端反馈修复正在进行，请完成或取消后再生成用例')
     if (['ai_generate','ai_adjust','ai_project_generate'].includes(name) && args.resumeToken !== undefined) return this.continueGeneration(name,args,args.id ?? transportId)
     switch (name) {
       case 'ai_settings_get': return this.publicSettings()
@@ -157,6 +160,9 @@ export class AiController {
       case 'ai_project_build': return this.projects.build(args, this.settings.read().apiKey)
       case 'ai_run_report': return this.reports.write(args, this.settings.read().apiKey)
       case 'ai_report_batch': return this.reports.batch(args, this.settings.read().apiKey)
+      case 'ai_qa_explore': return this.qaExplore(args,args.id ?? transportId)
+      case 'ai_qa_observation': return this.qa.receive(args)
+      case 'ai_qa_generate': return this.qaGenerate(args,args.id ?? transportId)
       case 'ai_saved_project_get': return loadSavedProject(args.project)
       case 'ai_saved_project_build': return buildSavedDocuments(args, this.settings.read().apiKey)
       case 'ai_apply': return this.proposals.apply(args)
@@ -250,7 +256,7 @@ export class AiController {
       unsubscribe()
       let resumeToken = null
       // Abort and settle before retaining; an old request must never overlap its continuation.
-      if (job.session && (job.timedOut || !signal.aborted) && job.continues < 3) {
+      if (job.session && ['ai_generate','ai_adjust','ai_project_generate'].includes(command) && (job.timedOut || !signal.aborted) && job.continues < 3) {
         let settleTimer
         try {
           await Promise.race([Promise.resolve().then(() => job.session.abort()),new Promise((_,reject) => {settleTimer=setTimeout(() => reject(new Error('Session did not settle')),2000);settleTimer.unref?.()})])
@@ -273,6 +279,86 @@ export class AiController {
       if (!retained) job.session?.dispose()
       this.active.delete(key)
     }
+  }
+
+  async qaExplore(args,id) {
+    const project=projectRoot(args.project),settings=this.runtimeSettings()
+    if(typeof args.reportId!=='string'||!args.reportId || !Array.isArray(args.specs)||!args.specs.length||args.specs.length>10
+      || new Set(args.specs).size!==args.specs.length)throw new Error('QA 复盘需要原始报告与 1 至 10 个规格')
+    const notes=args.notes ?? ''
+    if(typeof notes!=='string'||notes.length>50000)throw new Error('探索补充不能超过 50000 字符')
+    const contexts=args.specs.map(spec=>({...this.reports.iterationEvidence(project,args.reportId,spec),spec}))
+    if(Buffer.byteLength(JSON.stringify(contexts))>2*1024*1024)throw new Error('本次探索证据超过 2 MiB，请减少所选脚本')
+    const discovered=discoverSkills(project,settings.skillPaths)
+    const skills=['qa-only','test-case-design','existing-test-design'].map(name=>{
+      const found=discovered.find(skill=>skill.name===name);if(!found)throw new Error(`缺少 QA Skill：${name}`);return found
+    })
+    const observations=[],context={id,project,observations,settings,emit:this.emit}
+    const options={project,includeProject:false,skillPaths:skills.map(skill=>skill.path),systemPromptOverride:qaSystemPrompt,
+      extraTools:[this.qa.tool(context)]}
+    return this.runGeneration('ai_qa_explore',id,settings,options,async(job,event,prompt)=>{
+      let saved=false
+      try {
+        await this.qa.observe({...context,signal:job.controller.signal,probe:{kind:'page'}})
+        await prompt('请按 qa-only 进行测试轮次后的只读探索，先用工具观察失败入口，再形成记录和候选新测试点。已实际取得的观察与原始报告如下。\n'+JSON.stringify({
+          contexts,observations,priorAnalyses:this.qa.prior(project,Math.min(...contexts.map(item=>item.round))),
+          notes:{text:notes,source:'用户补充',verified:false},skills:skillContents(skills),
+          output:{summary:'复盘摘要',records:[{evidenceId:'OBS-1',hypothesis:'根据观察形成假设',nextCommand:'下一条只读观察或待评审测试步骤'}],
+            testPoints:[{id:'TP-1',title:'新路径标题',expected:'可观察预期',evidenceIds:['OBS-1'],reason:'为何补充'}]}}))
+        job.controller.signal.throwIfAborted()
+        if(modelResponse(job.session,event)?.stopReason==='toolUse') {
+          job.session.setActiveToolsByName([])
+          await prompt('只读观察结束。只输出约定 JSON 探索记录和新测试点；只能引用实际取得的 OBS 或 REPORT ID。')
+        }
+        let result
+        try {result=this.qa.save({project,reportIds:[args.reportId],contexts,observations,modelText:job.session.getLastAssistantText(),skills,settings,notes})}
+        catch(error){
+          event({type:'repairing',text:'正在整理有证据引用的探索记录…'})
+          job.session.setActiveToolsByName([])
+          await prompt(`探索结果无效：${error.message}。禁止再观察，只输出 {summary,records,testPoints}，证据 ID 只能使用 ${JSON.stringify([...observations.map(item=>item.id),`REPORT-${args.reportId}`])}。没有可靠新路径则 testPoints 为空。`)
+          job.controller.signal.throwIfAborted()
+          result=this.qa.save({project,reportIds:[args.reportId],contexts,observations,modelText:job.session.getLastAssistantText(),skills,settings,notes})
+        }
+        saved=true;event({type:'completed',analysisId:result.analysisId});return result
+      } finally {
+        if(!saved&&observations.length) {
+          const partial=this.qa.save({project,reportIds:[args.reportId],contexts,observations,
+            modelText:JSON.stringify({summary:'探索已取消、中断或未形成有效分析；仅保留实际取得的只读观察，测试点待补充。',records:[],testPoints:[]}),skills,settings,notes})
+          event({type:'qa_partial',analysis:partial})
+        }
+      }
+    })
+  }
+
+  async qaGenerate(args,id) {
+    const project=projectRoot(args.project),entry=this.qa.get(project,args.analysisId)
+    const point=entry.result.testPoints.find(item=>item.id===args.testPointId)
+    if(!point)throw new Error('新用例必须基于已保存的 QA 候选测试点')
+    validateCasePath(args.spec)
+    const snapshot=readSpec(project,args.spec)
+    if(snapshot.exists)throw new Error('新用例路径已存在，请更换文件名，保留已有用例')
+    const settings=this.runtimeSettings(),discovered=discoverSkills(project,settings.skillPaths)
+    const skills=['test-case-design','existing-test-design','qa-only'].map(name=>{
+      const found=discovered.find(skill=>skill.name===name);if(!found)throw new Error(`缺少 QA Skill：${name}`);return found
+    })
+    const options={project,includeProject:false,skillPaths:skills.map(skill=>skill.path),spec:args.spec,systemPromptOverride:qaSystemPrompt+'\n当前是新用例生成阶段，不再观察；返回唯一 JSON {summary,specPath,updated,pageScript}，pageScript 为空。'}
+    return this.runGeneration('ai_qa_generate',id,settings,options,async(job,event,prompt)=>{
+      await prompt('根据已保存的 QA 探索记录生成一条候选新用例，保留原用例与原预期。只写指定新路径、单条 it；不得猜测观察未取得的选择器/接口/成功状态。资料不足在摘要说明并保留待确认项。\n'+JSON.stringify({
+        specPath:args.spec,point,observations:entry.result.records.filter(item=>point.evidenceIds.includes(item.id)),
+        sourceReports:entry.contexts,skills:skillContents(skills)})+'\n'+projectLayoutGuidance('case-per-file'))
+      job.controller.signal.throwIfAborted()
+      const add=()=>this.proposals.add(project,snapshot,job.session.getLastAssistantText(),{outputLayout:'case-per-file'})
+      let result
+      try {result=add()}
+      catch(error){
+        event({type:'repairing',text:'正在整理单用例脚本…'});job.session.setActiveToolsByName([])
+        await prompt(`提案无效：${error.message}。只输出 {summary,specPath,updated,pageScript}，指定路径 ${args.spec}，一条静态用例，pageScript 为空。`)
+        job.controller.signal.throwIfAborted();result=add()
+      }
+      if(result.pageScript){this.proposals.proposals.delete(result.proposalId);throw new Error('QA 新用例不能包含产品页面调整脚本')}
+      result.qa={analysisId:args.analysisId,testPointId:point.id,reportIds:entry.result.reportIds,status:'待评审，未执行'}
+      event({type:'completed',proposalId:result.proposalId});return result
+    })
   }
 
   async projectGenerate(args, id) {
@@ -329,6 +415,8 @@ export class AiController {
   }
 
   async propose(command, args, id) {
+    // Only the report registry may supply report evidence to the model.
+    args={...args,reportContext:undefined}
     if (!['string', 'number'].includes(typeof id) || String(id).length > 200) throw new Error('AI 请求需要唯一 id')
     const key = String(id)
     if (this.active.has(key)) throw new Error('相同 id 的 AI 请求正在运行')
@@ -346,13 +434,30 @@ export class AiController {
       throw new Error(command === 'ai_adjust' ? '请填写用例调整要求或具体的页面/步骤说明（最多 50000 字符）' : '请填写 AI 调整或生成要求（最多 50000 字符）')
     }
     const project = projectRoot(args.project)
+    let reportContext=null
+    if(args.reportId!=null) {
+      if(command!=='ai_adjust' || typeof args.reportId!=='string' || !args.reportId) throw new Error('报告迭代仅支持调整已有用例')
+      const notes=args.explorationNotes ?? ''
+      if(typeof notes!=='string' || notes.length>50000) throw new Error('探索记录不能超过 50000 字符')
+      reportContext=this.reports.iterationEvidence(project,args.reportId,args.spec)
+      const current=args.sourceOverride ?? readSpec(project,args.spec,true).original
+      if(current!==reportContext.source) throw new Error('此轮用例版本与当前版本不同，请选择使用当前版本运行的轮次再迭代')
+      args={...args,sourceOverride:reportContext.source,reportContext:{...reportContext,source:undefined,
+        explorationNotes:{source:'用户补充',verification:'UNVERIFIED',text:notes.trim()}}}
+      if(args.analysisId) {
+        const qa=this.qa.get(project,args.analysisId).result
+        if(!qa.reportIds.includes(args.reportId))throw new Error('探索记录不属于所选轮次报告')
+        args.reportContext.qaAnalysis={analysisId:qa.analysisId,summary:qa.summary,records:qa.records,testPoints:qa.testPoints,replay:qa.replay}
+      }
+    }
     if (args.sources) {
       const evidence = validateGenerationSources(args, project)
       if (evidence.sources.includes('link') && JSON.stringify(args.pageContext || {}).length > 200000) throw new Error('页面探测内容过长')
       args = { ...args, sources: evidence.sources, requirementsText: evidence.requirements, manualText: evidence.manual, automationTests: evidence.tests,
         pageContext: evidence.sources.includes('link') ? args.pageContext : null }
     }
-    const outputLayout = command === 'ai_generate' && args.sources ? 'case-per-file' : undefined
+    let outputLayout = command === 'ai_generate' && args.sources ? 'case-per-file' : undefined
+    if(reportContext) {try {validateCasePath(args.spec);outputLayout='case-per-file'} catch {/* Historical flat scripts retain their existing layout. */}}
     const layoutGuidance = projectLayoutGuidance(outputLayout)
     const specPath = args.spec || (outputLayout ? 'cypress/e2e/generated/generated-case.cy.js' : 'cypress/e2e/ai-generated.cy.js')
     if (outputLayout) validateCasePath(specPath)
@@ -366,8 +471,12 @@ export class AiController {
       : args.skillPath === null ? null : skills.find(item => item.name === 'test-case-design')
     if (args.skillPath && !skill) throw new Error('所选 Skill 不在已发现的项目或配置目录内')
     if (command === 'ai_generate' && !skill) throw new Error('生成用例前请选择 Skill')
-    const composed = skill || args.sources ? composeGenerationSkills(skills, args.sources || ['project'], skill?.path) : []
-    const options = {project,skillPath:skill?.path,skillPaths:composed.map(item => item.path),includeProject:args.sources ? args.sources.includes('project') : true,spec:snapshot.relative,test:args.test || '',verify:() => {
+    const composed = reportContext ? ['test-case-design','existing-test-design','qa-only'].map(name=>{
+      const found=skills.find(item=>item.name===name)
+      if(!found)throw new Error(`缺少报告迭代 Skill：${name}`)
+      return found
+    }) : skill || args.sources ? composeGenerationSkills(skills, args.sources || ['project'], skill?.path) : []
+    const options = {project,skillPath:skill?.path,skillPaths:composed.map(item => item.path),includeProject:reportContext ? false : args.sources ? args.sources.includes('project') : true,spec:snapshot.relative,test:args.test || '',verify:() => {
       const current = readSpec(project,snapshot.relative,command === 'ai_adjust')
       if (current.exists !== diskSnapshot.exists || current.original !== diskSnapshot.original) throw new Error('规格已变化，请重试生成，不能继续旧快照。')
     }}
@@ -397,6 +506,10 @@ export class AiController {
         final = modelResponse(job.session, event)
         try { result = this.proposals.add(project, diskSnapshot, job.session.getLastAssistantText(), { overlay: command === 'ai_adjust', sourceOverride, outputLayout }) }
         catch (error) { if (final?.stopReason === 'length') throw outputLimitError(job.session, '规格提案'); throw error }
+      }
+      if(reportContext) {
+        if(result.pageScript) {this.proposals.proposals.delete(result.proposalId);throw new Error('报告迭代只能修改测试用例，不能包含页面调整脚本')}
+        result.iteration={reportId:reportContext.reportId,round:reportContext.round,evidencePath:reportContext.evidencePath}
       }
       if (final?.stopReason === 'length') result.summary += '\n注意：接口返回长度截止，提案结构完整；预期覆盖范围仍需人工核对。'
       event({ type: 'completed', proposalId: result.proposalId })
