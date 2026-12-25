@@ -102,9 +102,8 @@ pub(super) fn apply_call(
             }
         }
         "intercept" => {
-            let body = call.args.get(2).map(String::as_str).unwrap_or("{}");
             session
-                .stub(&call.args[0], &call.args[1], body)
+                .stub(&call.args[0], &call.args[1], &call.args[2])
                 .map_err(classify)?;
             *subject = None;
             Ok(())
@@ -161,22 +160,6 @@ pub(super) fn apply_call(
             other => Err(StepError::Failed(format!("不支持 invoke {other}"))),
         },
         "trigger" => {
-            // 允许派发的原生事件名：input/change 用 Event，鼠标类用 MouseEvent，focus/blur 单独处理。
-            if !matches!(
-                call.args[0].as_str(),
-                "input"
-                    | "change"
-                    | "mouseenter"
-                    | "mouseleave"
-                    | "mouseover"
-                    | "mouseout"
-                    | "mousedown"
-                    | "mouseup"
-                    | "focus"
-                    | "blur"
-            ) {
-                return Err(StepError::Failed(format!("不支持 trigger {}", call.args[0])));
-            }
             act(session, require_element(subject)?, &call.args[0], "", stop, true, budget)
         }
         "viewport" => {
@@ -194,12 +177,6 @@ pub(super) fn apply_call(
         }
         "location" => {
             let key = call.args.first().map(String::as_str).unwrap_or("href");
-            if !matches!(
-                key,
-                "href" | "pathname" | "hash" | "search" | "host" | "hostname" | "port" | "origin" | "protocol"
-            ) {
-                return Err(StepError::Failed(format!("不支持的 location {key}")));
-            }
             *subject = Some(Subject::Page(key.into()));
             Ok(())
         }

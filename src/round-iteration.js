@@ -135,7 +135,7 @@ export function createRoundIteration({ entry, runner, onBusy }) {
       try {
         const result=await call('ai_adjust',{request:{id:activeId,project:entry.project,spec,test,skillPath:null,
           reportId:entry.report.reportId,analysisId:value.analysisId,explorationNotes:notes.input.value,
-          instruction:instruction.input.value.trim() || '结合 qa-only 实际探索记录评审此轮失败并迭代用例；保留原业务预期，真实产品失败和缺失证据保留待确认。',
+          instruction:instruction.input.value.trim() || '结合 setup-test-qa 实际探索记录评审此轮失败并迭代用例；保留原业务预期，真实产品失败和缺失证据保留待确认。',
           sourceOverride:runner.getOverride(spec)?.updated || null}})
         if(cancelled)break
         const proposal=createProposal({runner,mode:'adjust',rerun:runner.rerun,
@@ -156,7 +156,7 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     root.open=true;busy=true;cancelled=false;onBusy(true);sync();newCases.replaceChildren();newReviews.length=0;proposals.replaceChildren();reviews.length=0;generationFailures.clear();failureEvidence.clear()
     const unsubscribe=subscriptions()
     try {
-      activeId=runRequestId();qaStatus.set('qa-only 正在分析本轮报告并选择只读观察点…')
+      activeId=runRequestId();qaStatus.set('setup-test-qa 正在分析本轮报告并选择只读观察点…')
       const value=await call('ai_qa_explore',{request:{id:activeId,project:entry.project,reportId:entry.report.reportId,specs,
         notes:[notes.input.value,instruction.input.value].filter(Boolean).join('\n')}})
       if(cancelled)return

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { artifactBytes, buildProjectArtifacts } from './project-artifacts.mjs'
 import { fileURLToPath } from 'node:url'
 import { projectOutputLayout, validateProjectLayout } from './project-layout.mjs'
+import { checkAutomationScope } from './generation-skills.mjs'
 
 function reportingFiles() {
   return [['ttt-report.mjs','reporting.mjs'],['report-format.mjs','report-format.mjs'],['output-files.mjs','output-files.mjs']]
@@ -38,6 +39,7 @@ export class GeneratedProjectStore {
   add(text, { baseUrl, source = 'url', sourceProject = '', pageContext = null, outputLayout = 'batch', designSkills = [] } = {}) {
     projectOutputLayout(outputLayout)
     const parsed = parseProject(text)
+    checkAutomationScope(parsed)
     if (!parsed || typeof parsed.summary !== 'string' || !parsed.summary.trim() || parsed.summary.length > 50000) throw new Error('项目提案缺少摘要')
     if (!Array.isArray(parsed.files) || !parsed.files.length || parsed.files.length > 50) throw new Error('项目需要 1 至 50 个规格文件')
     const seen = new Set()

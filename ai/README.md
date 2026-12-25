@@ -243,9 +243,9 @@ The five generation sources are independent checkboxes. At least one must be sel
 | --- | --- | --- |
 | 页面生成 | `link` | Required captured page snapshot; `page-test-design` |
 | 代码生成 | `project` | Opened local source project; `code-test-design` |
-| 用例生成 | `tests` | Only selected `automationSpecs`; `existing-test-design` |
-| 文档生成 | `requirements` | Pasted/uploaded `requirementsText`; `document-test-design` |
-| 手动生成 | `manual` | Separate, nonempty `manualText`; `manual-test-design` |
+| 用例生成 | `tests` | Only selected `automationSpecs`; `case-test-design` |
+| 文档生成 | `requirements` | Pasted/uploaded `requirementsText`; `docs-test-design` |
+| 手动生成 | `manual` | Separate, nonempty `manualText`; `manu-test-design` |
 
 `test-case-design` always merges evidence, rules, test points and cases, then reviews them.
 Source adapters load only for selected sources; a custom review Skill may be appended. Selecting
@@ -254,6 +254,25 @@ shows the composition. Rules and observed implementation remain distinct; confli
 stay visible rather than changing expected results to match code. Design methods include
 equivalence classes, boundaries, decision tables, state transitions and constrained pairwise
 combinations when relevant. General generation instructions remain separate from manual evidence.
+
+The host appends `runner-api`, `auto-generation` and `auto-review` whenever it asks for a
+script, including adjustments without a user-selected Skill, QA candidates and report iterations.
+The bundled [API manifest](../.agents/skills/runner-api/references/api.json) is injected as
+`runnerApi` independently of user Skill overrides and embedded in `ttt-core` at compile time.
+Update the manifest, implementation and behavior tests together, then rebuild both runtimes.
+`args` lists positional slots (`min` defaults to their count); `from` constrains the previous
+subject, `yields` sets the next one, and assertion arity excludes the assertion name.
+Only portable commands are eligible for drafts. Missing capabilities belong in the summary
+as 待支持, with the test point, expectation and missing API. This is distinct from missing evidence.
+If no point can be automated, `{"unsupportedOnly":true,"summary":"…"}` surfaces that explanation
+without registering an empty proposal or requesting a replacement script.
+
+The desktop checks proposals before applying, preparing or saving them. It rejects unsupported
+command variants, invalid subjects/options, dynamic command callbacks and cases without assertions.
+Historical design extraction can describe a broader subset than execution; `designMin` is for
+that purpose only. A two-argument `intercept` is not a passive listener and cannot run. Legacy
+`then` conversions are limited to known patterns; they are not a JavaScript runtime. Explicit
+`viewport` requires Chrome or Firefox. Static validation cannot establish a business result.
 
 Only `link` requires page probing. Document/manual-only generation needs no opened project;
 tests require an opened project but grant no general code-reading access. Unselected stale inputs
@@ -342,12 +361,11 @@ existing Markdown/HTML reports; they do not collect this desktop event evidence.
 During ordinary multi-round execution, each round saves its own original report and evidence.
 Only after the requested rounds finish, stop or interrupt does the UI request the trusted aggregate
 (including when only one round was requested). It adds `post-round-review.json`,
-`post-round-review.md` and a `qa-only-skill.md` snapshot. A row-level rerun is one execution;
-when history exists, it creates a new round and the UI then aggregates its report with the
-previous rounds. Legacy reruns without a round history get their review directly.
+`post-round-review.md` and a `setup-test-qa-skill.md` snapshot. Manual case and step runs
+update current results only; they do not create rounds, persist reports or trigger exploration.
 Export/aggregation failures remain visible without rewriting test counts.
 
-The `qa-only` workflow follows: evidence → rules/behavior → test points → cases → review →
+The `setup-test-qa` workflow follows: evidence → rules/behavior → test points → cases → review →
 requested execution → defects/revisions. Iteration follows: extract rules/cases → review →
 execute with evidence → add stable reproducible paths → rereview. Its boundary and evidence
 principles reference [gstack qa-only](https://github.com/garrytan/gstack/blob/8820500c42db437c2010899ab59409e2c4cd7761/qa-only/SKILL.md).
@@ -386,18 +404,18 @@ subsequent round; row-level case/step reruns remain single executions. `run_spec
 row IDs so repeated backend command IDs cannot overwrite earlier rounds. Older callers may omit it.
 The source sidebar and results panel have synchronized “当前 / 第 N 轮” tabs. Historical
 tabs show only that round's executed specs, captured source, logs, counts and original report.
-“当前” shows the runnable selection and cumulative results. Starting another batch or rerunning
-a case appends rounds instead of clearing prior results; the session supports up to 100 rounds.
+“当前” shows the runnable selection and cumulative results. Starting another batch appends
+rounds instead of clearing prior results; the session supports up to 100 rounds.
 Tabs and spec selection are locked during execution or iteration. Historical specs are read-only.
 
 Each completed round provides “根据本轮报告迭代”. Select up to 20 captured scripts, optionally
 add exploration observations and iteration requirements, then generate reviewable adjustments.
 The backend resolves the original report ID for the same project, verifies its evidence hash,
 and rejects absent snapshots or a source version that differs from the current version. It uses
-`test-case-design`, `existing-test-design` and `qa-only`, with no general project-read access.
+`test-case-design`, `case-test-design`, `setup-test-qa` and the three script Skills, with no general project-read access.
 User observations are marked unverified; unperformed exploration/replay remain explicit. The
 model must retain business expectations and failures needing classification. Page repair scripts
-are rejected and categorized scripts still require one case. Reviewed changes use memory overlays;
+are rejected and categorized scripts require one case unless backed by registered QA analysis. Reviewed changes use memory overlays;
 switch to “当前” and run to execute the next round. No automatic execution or product repair occurs.
 Historical source/report versions remain intact after applying an overlay. Round tabs and observations
 live in the current UI session and are cleared on reset, project switch or app restart; exported
@@ -405,13 +423,13 @@ report/evidence files remain on disk.
 
 The **每轮探索与迭代** switch is on by default. After each requested round, the runner awaits
 `ai_qa_explore`, new-case generation and failed-case revision before starting the next round.
-Turning it off performs only the requested tests. Individual reruns with round history use the same
-workflow. Stop cancels the current AI job and prevents the next test round. AI failures are visible
+Turning it off performs only the requested tests. Stop cancels the current AI job and prevents
+the next test round. AI failures are visible
 in the round panel without changing actual pass/fail counts. The original requested test scope
 continues until reviewed changes are saved/overlaid; generated drafts do not silently replace tests.
 
 `ai_qa_explore({id,project,reportId,specs,notes?})` loads trusted single-round evidence and composes
-`qa-only`, `test-case-design` and `existing-test-design`. It captures the held page first, then the
+`setup-test-qa`, `test-case-design`, `case-test-design` and `runner-api`. It captures the held page first, then the
 model may call `qa_observe` up to eight times to inspect page, links, controls, dialogs or a CSS
 element. The Node tool sends correlated observation events; the native `ai_qa_observe` command
 executes a fixed read-only script and returns its actual data through an internal reply. The model
@@ -422,7 +440,7 @@ non-WebView browsers and unavailable evidence remain BLOCKED. Current-page obser
 prove the original fixture or exact replay. Partial observations are preserved after cancellation.
 
 Each analysis writes a fresh `reports/qa-<id>/` directory containing `observations.json`,
-`qa-analysis.json`, `qa-analysis.md` and a `qa-only-skill.md` snapshot. The panel displays records,
+`qa-analysis.json`, `qa-analysis.md` and a `setup-test-qa-skill.md` snapshot. The panel displays records,
 candidate points, new-case proposals and revisions above the collapsed original source. Previous
 round analyses are included as reference data for subsequent analysis; they remain unverified.
 `ai_qa_generate({id,project,analysisId,testPointId,spec})` generates a script at a new categorized
@@ -632,7 +650,7 @@ or credential copying is performed by this service.
 Skills are discovered recursively in project `.agents/skills`, `.pi/skills`, `skills`,
 root `SKILL.md`, configured `skillPaths` (directory or `SKILL.md`), and the runner's bundled
 `.agents/skills`. Generation defaults to the bundled `test-case-design`, composed with the
-selected source adapters listed above. `qa-only` belongs after test rounds and is excluded from
+selected source adapters listed above. `setup-test-qa` belongs after test rounds and is excluded from
 the generation selector. The original code Skill's `reference.md`, XMind helper and standalone
 delivery guidance (`artifacts.md`) remain available.
 The case-adjustment drawer has no Skill selector; source-based updates on the generation page

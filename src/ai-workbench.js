@@ -1,3 +1,4 @@
+import { internalSkills } from './skill-names.js'
 import { call, subscribe } from './api.js'
 import { el, button, field, notice, option } from './ui.js'
 import { createProposal } from './proposal.js'
@@ -112,7 +113,7 @@ export function createAiWorkbench({ mode, runner, onRerun, onGenerated, onNaviga
     try {
       const result = await call('ai_skills', { project })
       if (project !== runner.getContext().project) return
-      skillEntries = Array.isArray(result) ? result : result.skills || []
+      skillEntries = (Array.isArray(result) ? result : result.skills || []).filter(item => !internalSkills.includes(item.name))
       const previous = skill.value
       skill.replaceChildren(option('', '选择一个 Skill'))
       for (const entry of skillEntries) {

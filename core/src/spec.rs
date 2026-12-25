@@ -84,8 +84,12 @@ struct Factory {
     fields: Vec<(String, FactoryValue)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Design, Run, Proposal }
+
 #[derive(Clone)]
 struct Env {
+    mode: Mode,
     bindings: HashMap<String, String>,
     static_values: HashMap<String, Value>,
     used_static_object: Rc<Cell<bool>>,
@@ -102,6 +106,18 @@ struct Cursor<'a> {
 }
 
 pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
+    parse(source, Mode::Design)
+}
+
+pub(crate) fn parse_run(source: &str) -> Result<Vec<TestCase>, String> {
+    parse(source, Mode::Run)
+}
+
+pub(crate) fn parse_proposal(source: &str) -> Result<Vec<TestCase>, String> {
+    parse(source, Mode::Proposal)
+}
+
+fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     let mut ctx = Ctx {
         tests: Vec::new(),
         suite: Vec::new(),
@@ -114,6 +130,7 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
         after: Vec::new(),
     };
     let mut env = Env {
+        mode,
         bindings: HashMap::new(),
         static_values: HashMap::new(),
         used_static_object: Rc::new(Cell::new(false)),
@@ -134,7 +151,7 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
         }
     }
     cursor.parse_items(&mut ctx, &mut env)?;
-    if env.used_static_object.get() {
+    if env.used_static_object.get() || mode == Mode::Proposal {
         if let Some(error) = env.unsupported_static_js.borrow().as_ref() { return Err(error.clone()); }
     }
     stamp(
@@ -146,6 +163,11 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
     );
     if ctx.saw_only {
         ctx.tests.retain(|test| test.only);
+    }
+    if mode != Mode::Design {
+        for test in &ctx.tests {
+            crate::runner_api::check_case(test, mode == Mode::Proposal)?;
+        }
     }
     Ok(ctx.tests)
 }
@@ -885,7 +907,13 @@ impl<'a> Cursor<'a> {
             if !modifier.is_empty() && modifier != "skip" && modifier != "only" {
                 return Err(self.err(&format!("不支持 {ident}.{modifier}")));
             }
+            if env.mode == Mode::Proposal && !modifier.is_empty() {
+                return Err(self.err("自动化草案不允许 skip/only"));
+            }
             match ident.as_str() {
+                "let" | "var" | "function" if env.mode == Mode::Proposal => {
+                    return Err(self.err("自动化草案只允许静态 const 与直接命令链"));
+                }
                 "const" | "let" | "var" => {
                     let _ = self.parse_binding(env)?;
                 }
@@ -987,11 +1015,13 @@ impl<'a> Cursor<'a> {
         loop {
             self.skip_ws();
             let Some(name) = self.read_ident() else {
+                if env.mode != Mode::Design { return Err(self.err("不支持解构声明")); }
                 self.skip_statement()?;
                 return Ok(spawned);
             };
             self.skip_ws();
             if !self.eat('=') {
+                if env.mode == Mode::Proposal { return Err(self.err("const 必须以静态值初始化")); }
                 self.skip_statement()?;
                 return Ok(spawned);
             }
@@ -1015,6 +1045,7 @@ impl<'a> Cursor<'a> {
                 env.bindings.insert(name.clone(), value.to_string());
                 env.static_values.insert(name, value);
             } else if self.peek() == Some('(') && self.looks_like_arrow() {
+                if env.mode == Mode::Proposal { return Err(self.err("自动化草案不支持函数初始化器")); }
                 if let Some(factory) = self.parse_factory()? {
                     env.factories.insert(name, factory);
                 } else {
@@ -1028,6 +1059,7 @@ impl<'a> Cursor<'a> {
                         self.i = mark;
                         spawned.extend(self.finish_invocation(&rhs, env)?);
                     } else if rhs == "new" {
+                        if env.mode != Mode::Design { return Err(self.err("不支持构造函数初始化器")); }
                         env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持构造函数初始化器"));
                         self.skip_ws();
                         let _ = self.read_ident();
@@ -1036,6 +1068,7 @@ impl<'a> Cursor<'a> {
                             let _ = self.capture_balanced('(', ')')?;
                         }
                     } else if self.peek() == Some('(') || self.peek() == Some('.') {
+                        if env.mode != Mode::Design { return Err(self.err(&format!("不支持动态初始化器 {rhs}，请使用独立静态命令链"))); }
                         env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持动态声明初始化器"));
                         self.i = mark;
                         self.skip_expression()?;
@@ -1049,6 +1082,7 @@ impl<'a> Cursor<'a> {
                         }
                     }
                 } else {
+                    if env.mode == Mode::Proposal { return Err(self.err("不支持动态声明初始化器")); }
                     env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持动态声明初始化器"));
                     self.skip_expression()?;
                     self.finish_binding();
@@ -1309,7 +1343,7 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             let args = if self.peek() == Some('(') {
                 self.expect('(')?;
-                let parsed = self.parse_args(env)?;
+                let parsed = self.parse_args(env, None)?;
                 self.skip_ws();
                 self.expect(')')?;
                 parsed.args
@@ -1378,6 +1412,9 @@ fn parse_commands(
             .read_ident()
             .ok_or_else(|| cursor.err("期望 cy 命令"))?;
         match ident.as_str() {
+            "let" | "var" | "function" if env.mode == Mode::Proposal => {
+                return Err(cursor.err("自动化草案只允许静态 const 与直接命令链"));
+            }
             "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
@@ -1385,6 +1422,7 @@ fn parse_commands(
                 if cursor.rest().starts_with("cy.") {
                     chains.extend(cursor.parse_invocation(env)?);
                 } else {
+                    if env.mode != Mode::Design { return Err(cursor.err("不支持返回动态 JavaScript 表达式")); }
                     env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象不支持返回 JavaScript 表达式"));
                     cursor.skip_statement()?;
                 }
@@ -1392,6 +1430,7 @@ fn parse_commands(
             "cy" => chains.push(cursor.parse_chain(env)?),
             _ => {
                 if !env.functions.contains_key(&ident) {
+                    if env.mode != Mode::Design { return Err(cursor.err(&format!("不支持的语句 {ident}"))); }
                     env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象只支持声明和命令参数，不支持修改或其他 JavaScript 语句"));
                 }
                 if !env.functions.contains_key(&ident) && cursor.peek() == Some('.') {
@@ -1402,7 +1441,7 @@ fn parse_commands(
             }
         }
     }
-    // Only newly consumed static objects tighten legacy callback handling; unused local objects do not change old specs.
+    // Unused objects in historical designs do not change legacy callback handling.
     if env.used_static_object.get() {
         if let Some(error) = env.unsupported_static_js.borrow().as_ref() { return Err(error.clone()); }
     }
@@ -1515,20 +1554,36 @@ impl<'a> Cursor<'a> {
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             self.skip_ws();
             if matches!(method.as_str(), "then" | "window" | "task" | "on") {
+                if env.mode == Mode::Proposal || (env.mode == Mode::Run && matches!(method.as_str(), "task" | "on")) {
+                    return Err(self.err(&format!("不支持的命令 {method}，请使用静态命令链")));
+                }
                 env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持 JavaScript 回调或 window/task/on 命令；请使用静态命令链"));
             }
             if method == "then" {
                 let (start, end) = self.capture_balanced('(', ')')?;
                 let body = &self.src[start..end];
-                calls.extend(sync_from_then(body));
+                let lowered = sync_from_then(body);
+                if env.mode == Mode::Run {
+                    let assertions = lowered.iter().filter(|c| c.method == "should").count();
+                    let cookies = lowered.iter().filter(|c| c.method == "setCookie").count();
+                    if lowered.is_empty() || body.matches("expect(").count() > assertions || body.matches("cy.").count() > cookies {
+                        return Err(self.err("无法执行此 then 回调，请改为静态命令或断言"));
+                    }
+                }
+                calls.extend(lowered);
             } else if matches!(method.as_str(), "window" | "task" | "on") {
-                let _ = self.capture_balanced('(', ')')?;
+                let (start, end) = self.capture_balanced('(', ')')?;
+                self.skip_ws();
+                if env.mode == Mode::Run && (!self.src[start..end].trim().is_empty() || !self.rest().starts_with(".then(")) {
+                    return Err(self.err("window 仅兼容可转换为静态步骤的旧 then 回调"));
+                }
             } else {
                 self.expect('(')?;
-                let parsed = self.parse_args(env)?;
+                let parsed = self.parse_args(env, Some(&method))?;
                 self.skip_ws();
                 self.expect(')')?;
-                check_arity(&method, &parsed.args).map_err(|message| self.err(&message))?;
+                crate::runner_api::check_arity(&method, parsed.args.len(), env.mode == Mode::Design)
+                    .map_err(|message| self.err(&message))?;
                 calls.push(Call {
                     method,
                     args: parsed.args,
@@ -1544,34 +1599,59 @@ impl<'a> Cursor<'a> {
         Ok(calls)
     }
 
-    fn parse_args(&mut self, env: &Env) -> Result<ParsedArgs, String> {
+    fn parse_args(&mut self, env: &Env, method: Option<&str>) -> Result<ParsedArgs, String> {
         let mut parsed = ParsedArgs {
             args: Vec::new(),
             timeout_ms: None,
             force: false,
         };
+        let mut has_options = false;
         loop {
             self.skip_ws();
             if self.peek() == Some(')') {
                 break;
             }
-            if !parsed.args.is_empty() || parsed.timeout_ms.is_some() || parsed.force {
+            if !parsed.args.is_empty() || has_options {
                 self.expect(',')?;
                 self.skip_ws();
                 if self.peek() == Some(')') {
                     break;
                 }
+                if has_options { return Err(self.err("命令选项必须放在最后")); }
             }
-            let saved = self.i;
+            if env.mode == Mode::Proposal && matches!(self.peek(), Some('(' | '/')) {
+                return Err(self.err("自动化草案仅支持静态参数，正则请使用 match 字符串"));
+            }
+            let mut probe = self.clone();
+            let named = probe.read_ident().and_then(|name| env.static_values.get(&name));
+            if let Some(method) = method.filter(|_| self.peek() == Some('{') || named.is_some_and(Value::is_object)) {
+                let value = if let Some(value) = named {
+                    env.used_static_object.set(true);
+                    self.i = probe.i;
+                    value.clone()
+                } else { self.parse_js_value(env)? };
+                if method == "intercept" && parsed.args.len() == 2 {
+                    parsed.args.push(value.to_string());
+                } else {
+                    if env.mode != Mode::Design {
+                        crate::runner_api::check_options(method, &value).map_err(|e| self.err(&e))?;
+                    }
+                    parsed.timeout_ms = value.get("timeout").and_then(Value::as_u64);
+                    parsed.force = value.get("force").and_then(Value::as_bool).unwrap_or(false);
+                    has_options = true;
+                }
+                continue;
+            }
+            if env.mode == Mode::Proposal && (self.peek() == Some('[') || named.is_some_and(Value::is_array)) {
+                return Err(self.err("命令位置参数不支持数组"));
+            }
+            if env.mode == Mode::Proposal && method == Some("intercept") && parsed.args.len() == 2 {
+                return Err(self.err("intercept 需要静态响应对象，不能用字符串替代"));
+            }
             let arg = self.parse_arg(env)?;
             if arg == SKIP_ARG {
-                let bag = &self.src[saved..self.i];
-                if let Some(value) = env.static_values.get(bag.trim()) {
-                    if let Some(ms) = value.get("timeout").and_then(Value::as_u64) { parsed.timeout_ms = Some(ms); }
-                    if value.get("force").and_then(Value::as_bool) == Some(true) { parsed.force = true; }
-                } else {
-                    if let Some(ms) = number_field(bag, "timeout") { parsed.timeout_ms = Some(ms); }
-                    if bag.contains("force") && bag.contains("true") { parsed.force = true; }
+                if env.mode != Mode::Design && method.is_some() {
+                    return Err(self.err("不支持此命令回调或参数"));
                 }
                 continue;
             }
@@ -1585,13 +1665,6 @@ struct ParsedArgs {
     args: Vec<String>,
     timeout_ms: Option<u64>,
     force: bool,
-}
-
-fn number_field(source: &str, name: &str) -> Option<u64> {
-    let token = format!("{name}:");
-    let rest = source.split(&token).nth(1)?.trim_start();
-    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    digits.parse().ok()
 }
 
 fn sync_from_then(body: &str) -> Vec<Call> {
@@ -1687,6 +1760,7 @@ fn storage_from_then(body: &str) -> Vec<Call> {
             end: rest.len(),
         };
         let env = Env {
+            mode: Mode::Design,
             bindings: HashMap::new(),
             static_values: HashMap::new(),
             used_static_object: Rc::new(Cell::new(false)),
@@ -1816,29 +1890,6 @@ fn number_after(body: &str, name: &str) -> Option<String> {
         None
     } else {
         Some(digits)
-    }
-}
-
-fn check_arity(method: &str, args: &[String]) -> Result<(), String> {
-    let valid = match method {
-        "visit" | "get" | "type" | "find" | "filter" | "parents" | "eq" | "select" | "go" | "wait" | "as"
-        | "getCookie" | "trigger" => args.len() == 1,
-        "intercept" => args.len() == 2 || args.len() == 3,
-        "invoke" => args.len() == 1 || args.len() == 2,
-        "setCookie" => args.len() == 2,
-        "contains" => args.len() == 1 || args.len() == 2,
-        "location" => args.len() <= 1,
-        "click" | "dblclick" | "rightclick" | "clear" | "check" | "uncheck" | "focus"
-        | "blur" | "scrollIntoView" | "submit" | "reload" | "title" | "url" | "first"
-        | "last" | "clearCookies" | "clearLocalStorage" => args.is_empty(),
-        "viewport" => args.len() == 2,
-        "should" | "and" => (1..=3).contains(&args.len()),
-        _ => return Err(format!("不支持的命令 {method}")),
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(format!("{method} 的参数数量不正确"))
     }
 }
 
@@ -3350,6 +3401,7 @@ mod tests {
         let body = r#"if (String(req.query.type) === '4') reqs.push(req.query)
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
+            mode: super::Mode::Design,
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
             used_static_object: std::rc::Rc::new(std::cell::Cell::new(false)),
@@ -3393,6 +3445,7 @@ mod tests {
         let body = r#"if (String(req.query.type) !== '4') reqs.push(req.query)
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
+            mode: super::Mode::Design,
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
             used_static_object: std::rc::Rc::new(std::cell::Cell::new(false)),

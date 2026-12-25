@@ -1,5 +1,5 @@
 ---
-name: document-test-design
+name: docs-test-design
 description: 从选中的需求文档提取验收规则、状态、边界和异常条件，用于文档生成来源。
 ---
 

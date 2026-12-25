@@ -42,7 +42,7 @@ function setup(t,{blocked=false,invalidRefs=false}={}) {
   return {root,spec,source,controller,report,sessions,packets,prompts,request:{id:'qa-1',project:root,reportId:report.reportId,specs:[spec]}}
 }
 
-test('qa-only runs actual observation tools, preserves evidence and generates a separate reviewed case without changing the old script',async t=>{
+test('setup-test-qa runs actual observation tools, preserves evidence and generates a separate reviewed case without changing the old script',async t=>{
   const f=setup(t)
   const result=await f.controller.dispatch('ai_qa_explore',{...f.request,notes:'观察入口，保留旧预期'})
   assert.equal(result.records.length,2)
@@ -55,13 +55,18 @@ test('qa-only runs actual observation tools, preserves evidence and generates a 
   assert.equal(result.userNotes.text,'观察入口，保留旧预期')
   assert.equal(f.sessions[0].includeProject,false)
   assert.equal(f.sessions[0].extraTools[0].name,'qa_observe')
-  assert.match(f.sessions[0].systemPromptOverride,/qa-only/)
+  assert.match(f.sessions[0].systemPromptOverride,/setup-test-qa/)
   for(const file of result.files)assert.equal(fs.readFileSync(file.path,'utf8'),file.content)
   assert.doesNotMatch(JSON.stringify(result),/secret-value/)
   const next='cypress/e2e/account/login-visible.cy.js'
   const proposal=await f.controller.dispatch('ai_qa_generate',{id:'qa-new',project:f.root,analysisId:result.analysisId,testPointId:'TP-1',spec:next})
   assert.equal(fs.existsSync(path.join(f.root,next)),false)
   assert.equal(proposal.qa.analysisId,result.analysisId)
+  const [explore,generate]=f.prompts.map(prompt=>JSON.parse(prompt.slice(prompt.indexOf('{'),prompt.lastIndexOf('}')+1)))
+  assert.deepEqual(explore.skills.map(skill=>skill.name),['test-case-design','case-test-design','setup-test-qa','runner-api'])
+  assert.deepEqual(generate.skills.slice(-3).map(skill=>skill.name),['runner-api','auto-generation','auto-review'])
+  assert.deepEqual(generate.runnerApi,explore.runnerApi)
+  assert.equal(generate.runnerApi.commands.click.from,'element')
   f.controller.proposals.apply({project:f.root,proposalId:proposal.proposalId})
   assert.equal(fs.readFileSync(path.join(f.root,next),'utf8'),f.source)
   assert.equal(fs.readFileSync(path.join(f.root,f.spec),'utf8'),f.source)

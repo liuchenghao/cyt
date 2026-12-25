@@ -434,7 +434,7 @@ impl ChromeSession {
             return Err("viewport 尺寸需要在 1 到 4000 之间".into());
         }
         if self.script.is_some() {
-            return Ok(());
+            return Err("系统 WebView 不支持 viewport，请选择 Chrome 或 Firefox".into());
         }
         if let Some(context) = self.context.clone() {
             self.call(

@@ -3,12 +3,14 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readSpec, projectRoot, specFile } from './files.mjs'
 import { validateProjectLayout } from './project-layout.mjs'
+import { checkAutomationScope } from './generation-skills.mjs'
 
 export function parseProposal(text, { original } = {}) {
   if (typeof text !== 'string') throw new Error('AI 未返回提案')
   const json = text.trim().replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '')
   let proposal
   try { proposal = JSON.parse(json) } catch { throw new Error('AI 返回的提案不是有效 JSON，请重试') }
+  checkAutomationScope(proposal)
   if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) throw new Error('提案必须是 JSON 对象')
   if (original !== undefined && !Object.hasOwn(proposal, 'original')) proposal.original = original
   for (const key of ['summary', 'specPath', 'original', 'updated', 'pageScript']) {

@@ -75,7 +75,7 @@ test('skills discover project and configured SKILL.md, deduplicate and skip syml
   fs.symlinkSync(path.dirname(configured), path.join(path.dirname(configured), 'loop'))
   const skills = discoverSkills(f.project, [configured, path.dirname(configured), f.skillPath])
   assert.equal(new Set(skills.map(item => item.path)).size, skills.length)
-  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design', 'frontend-feedback-fix', 'test-case-design', 'page-test-design', 'existing-test-design', 'document-test-design', 'manual-test-design', 'qa-only']))
+  assert.deepEqual(new Set(skills.map(item => item.name)), new Set(['cypress', 'configured', 'code-test-design', 'frontend-feedback-fix', 'test-case-design', 'page-test-design', 'case-test-design', 'docs-test-design', 'manu-test-design', 'setup-test-qa','runner-api','auto-generation','auto-review']))
 })
 
 test('review-only generation streams client id, preserves snapshot and applies exact stored proposal with backup', async t => {
@@ -109,6 +109,7 @@ test('adjusted cases are memory overlays and cannot be applied to the source fil
   })
   assert.equal(proposal.original, overlay)
   assert.equal(sessionOptions.skillPath, undefined)
+  assert.deepEqual(sessionOptions.skillPaths.map(file=>path.basename(path.dirname(file))),['runner-api','auto-generation','auto-review'])
   assert.equal(fs.readFileSync(path.join(f.project, f.spec), 'utf8'), f.original)
   assert.throws(() => controller.proposals.apply({ project: f.project, proposalId: proposal.proposalId }), /不会写入源文件/)
 })

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const skillPath = fileURLToPath(new URL('../.agents/skills/qa-only/SKILL.md', import.meta.url))
+const skillPath = fileURLToPath(new URL('../.agents/skills/setup-test-qa/SKILL.md', import.meta.url))
 const jsonFile = (name, value) => ({ name, bytes: Buffer.from(JSON.stringify(value, null, 2) + '\n') })
 const cell = value => String(value ?? '').replaceAll('|', '\\|').replace(/[<>]/g, c => c === '<' ? '&lt;' : '&gt;').replace(/\r?\n/g, '<br>')
 
@@ -47,7 +47,7 @@ export function postRoundReview({ summary, runId, round, evidence, sourceReports
     revision: null, review: '待评审',
   }))
   const review = {
-    version: 1, skill: 'qa-only', phase: 'after-rounds', runId, round, incomplete,
+    version: 1, skill: 'setup-test-qa', phase: 'after-rounds', runId, round, incomplete,
     workflow: ['来源证据', '规则与行为', '测试点', '用例', '评审', '按需执行', '缺陷或修订记录'],
     iteration: ['提炼规则与用例', '评审', '执行并留证', '补充稳定复现的新路径', '再评审'],
     evidence: { path: 'evidence.json', sourceReports, truncated: Boolean(evidence?.truncated || sourceReports.some(report => report.truncated)),
@@ -57,10 +57,10 @@ export function postRoundReview({ summary, runId, round, evidence, sourceReports
     replay: { status: '待核验', verified: false, reason: '重复运行不能证明相同身份、数据与初始状态；未自动重放副作用操作。' },
     finalStates, findings: failures, newPaths: [], rereview: '新增或修订用例需评审后再纳入用户请求的下一轮',
   }
-  const markdown = ['# 测试轮次后复盘（qa-only）', '',
+  const markdown = ['# 测试轮次后复盘（setup-test-qa）', '',
     '仅整理证据和待处理项，不修改产品、不自动应用用例修订、不增加执行轮次。', '',
     `- 流程：${review.workflow.join(' → ')}`, `- 迭代：${review.iteration.join(' → ')}`,
-    '- 原始证据：evidence.json；Skill 快照：qa-only-skill.md。敏感字段已脱敏。',
+    '- 原始证据：evidence.json；Skill 快照：setup-test-qa-skill.md。敏感字段已脱敏。',
     `- 证据截断：${review.evidence.truncated ? '是；覆盖不完整' : '否'}`,
     '- 探索记录：未执行，保留 observationCommand / observed / hypothesis / nextCommand / evidenceRef。',
     '- 准确重放：待核验；未证明初始状态恢复，不能把重复运行当作准确重放。',
@@ -74,7 +74,7 @@ export function postRoundReview({ summary, runId, round, evidence, sourceReports
     '## 新路径与再评审', '', '未进行自动探索，没有可声明稳定复现的新路径。后续按证据补充候选用例，评审后按需执行。', '',
     ...sourceReports.map(report => `- 第 ${report.round} 轮原始证据：${cell(report.evidencePath)}`), ''].join('\n')
   return { review, files: [jsonFile('post-round-review.json', review), { name: 'post-round-review.md', bytes: Buffer.from(markdown) },
-    { name: 'qa-only-skill.md', bytes: fs.readFileSync(skillPath) }] }
+    { name: 'setup-test-qa-skill.md', bytes: fs.readFileSync(skillPath) }] }
 }
 
 export function evidenceFile(value, secret, redact) {

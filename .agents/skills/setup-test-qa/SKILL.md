@@ -1,9 +1,9 @@
 ---
-name: qa-only
+name: setup-test-qa
 description: 在测试轮次后整理原始证据、探索记录、准确重放与逐条终态核验，输出缺陷或用例修订建议；不修复产品。
 ---
 
-# 轮次后的 qa-only
+# 轮次后的 setup-test-qa
 
 参考 [gstack qa-only](https://github.com/garrytan/gstack/tree/main/qa-only) 的只测试与报告边界。复盘在已请求的测试轮次结束后进行，不改变轮次计数；停止、阻塞和中断也保留已取得的证据。
 只记录结果、缺陷和用例修订建议，不改产品代码，不自动应用测试修订，不提交。现有 Cypress/ttt 工具可用时复用，不强制安装另一套浏览器。

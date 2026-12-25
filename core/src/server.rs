@@ -53,6 +53,9 @@ fn serve(listener: TcpListener, root: PathBuf, stop: Arc<AtomicBool>) {
 }
 
 fn handle(mut stream: TcpStream, root: &Path) -> Result<(), String> {
+    // Accepted sockets can inherit the listener's nonblocking mode on macOS.
+    // Wait for the request instead of dropping the connection on WouldBlock.
+    stream.set_nonblocking(false).map_err(|err| err.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|err| err.to_string())?;

@@ -1,5 +1,5 @@
 ---
-name: existing-test-design
+name: case-test-design
 description: 从选中的现有自动化用例提取前置条件、步骤、断言与覆盖缺口，用于用例生成来源。
 ---
 

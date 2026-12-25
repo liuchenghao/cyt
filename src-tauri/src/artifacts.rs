@@ -19,6 +19,14 @@ fn analyze(project: &Value) -> Result<(Vec<Value>, Value), String> {
 
 pub(super) fn prepare_project(state: &AppState, project_id: &str) -> Result<Value, String> {
     let project = state.ai.request(state,"ai_project_get",json!({"projectId":project_id}))?;
+    // A direct prepare request must not turn a documentation-only parse into approval to save.
+    for file in project["files"].as_array().ok_or("项目未包含文件")? {
+        let path = file["path"].as_str().ok_or("项目文件路径无效")?;
+        if path.contains(".cy.") {
+            ttt_core::validate_spec(file["content"].as_str().ok_or("规格内容无效")?)
+                .map_err(|error| format!("{path}: {error}"))?;
+        }
+    }
     let (design, validation) = analyze(&project)?;
     let mut result = if project["artifacts"].as_array().is_some_and(|files|files.len()==4) { project }
         else { state.ai.request(state,"ai_project_build",json!({"projectId":project_id,"design":design}))? };

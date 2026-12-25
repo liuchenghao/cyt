@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { openBrowser } from './browser.mjs'
 import { fixture } from './ui-fixture.mjs'
 
-const names=['test-case-design','page-test-design','code-test-design','existing-test-design','document-test-design','manual-test-design','qa-only']
+const names=['test-case-design','page-test-design','code-test-design','case-test-design','docs-test-design','manu-test-design','setup-test-qa','runner-api','auto-generation','auto-review']
 const sources=['link','project','tests','requirements','manual']
 const adapters=names.slice(1,6)
 const multiSkillFixture=fixture.replace(
@@ -23,7 +23,7 @@ test('five independent multiselect sources compose Skills, and manual generation
     for(let mask=1;mask<32;mask++) {
       const selected=sources.filter((_,index)=>mask & 1<<index)
       const composition=await js(`(()=>{for(const input of document.querySelectorAll('.generation-source input')){const checked=${JSON.stringify(selected)}.includes(input.value);if(input.checked!==checked)input.click()}return document.querySelector('.generation-skill-composition').textContent})()`)
-      assert.equal(composition,`组合：${['test-case-design',...selected.map(source=>adapters[sources.indexOf(source)])].join(' + ')}`)
+      assert.equal(composition,`组合：${['test-case-design',...selected.map(source=>adapters[sources.indexOf(source)]),'runner-api','auto-generation','auto-review'].join(' + ')}`)
     }
     await js(`{
       for(const input of document.querySelectorAll('.generation-source input'))if(input.checked!==(input.value==='manual'))input.click();

@@ -11,35 +11,9 @@ pub(super) fn assert_should(
     let chainer = call.args[0].as_str();
     let expected = call.args.get(1).map(String::as_str);
     let third = call.args.get(2).map(String::as_str);
-    if matches!(chainer, "be.visible" | "exist" | "not.exist" | "be.null" | "not.be.null" | "be.disabled" | "be.enabled" | "be.checked" | "not.be.checked" | "be.empty" | "not.be.empty")
-        && expected.is_some()
-    {
-        return Err(StepError::Failed("这个断言不接受第二个参数".into()));
-    }
-    if matches!(
-        chainer,
-        "contain" | "include" | "not.contain" | "not.include" | "have.text" | "have.value" | "eq" | "match"
-            | "have.class" | "not.have.class" | "be.lessThan" | "be.greaterThan"
-    ) && expected.is_none()
-    {
-        return Err(StepError::Failed("缺少期望值".into()));
-    }
-    if chainer == "have.length" && expected.is_none() {
-        return Err(StepError::Failed("缺少期望数量".into()));
-    }
-    if chainer == "have.attr" && expected.is_none() {
-        return Err(StepError::Failed("缺少属性名".into()));
-    }
     let expected = expand_base(expected.unwrap_or(""), base_url);
     let third = expand_base(third.unwrap_or(""), base_url);
-    // `contain.text` / `not.contain.text` / `include.text` / `not.include.text`
-    // 是 `contain` 等的文本变体，断言语义完全一致，这里归一化成基础形式。
-    let chainer = match chainer.strip_suffix(".text") {
-        Some(base) if matches!(base, "contain" | "not.contain" | "include" | "not.include") => {
-            base.to_string()
-        }
-        _ => chainer.to_string(),
-    };
+    let chainer = crate::runner_api::assertion_name(chainer).to_owned();
     if let Subject::Text(actual) = &subject {
         return judge_yielded(&chainer, &expected, actual).map_err(StepError::Failed);
     }

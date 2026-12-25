@@ -1,5 +1,5 @@
 ---
-name: manual-test-design
+name: manu-test-design
 description: 将用户手动填写的场景、步骤和预期整理成测试点，用于手动生成来源。
 ---
 

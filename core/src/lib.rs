@@ -6,6 +6,7 @@ mod project;
 mod platform;
 pub use platform::stop_browser_process;
 mod runner;
+mod runner_api;
 mod server;
 mod spec;
 mod design;
@@ -18,7 +19,7 @@ pub use runner::{
 
 /// Validate an AI proposal against the same static command parser used for execution.
 pub fn validate_spec(source: &str) -> Result<Vec<String>, String> {
-    let tests = spec::parse_spec(source)?;
+    let tests = spec::parse_proposal(source)?;
     if tests.is_empty() {
         return Err("规格没有可运行的用例".into());
     }

@@ -67,7 +67,7 @@ const autoQa=el('input')
 autoQa.type='checkbox';autoQa.checked=true;autoQa.setAttribute('role','switch');autoQa.setAttribute('aria-label','每轮后 AI 探索与迭代')
 autoQa.setAttribute('aria-checked','true');autoQa.addEventListener('change',()=>autoQa.setAttribute('aria-checked',String(autoQa.checked)))
 const autoQaLabel=el('label','check-label auto-qa')
-autoQaLabel.title='每测试完一轮，先由 qa-only 与 AI 生成探索记录、测试点和新用例草案，再进入下一轮。关闭时仅执行测试。'
+autoQaLabel.title='每测试完一轮，先由 setup-test-qa 与 AI 生成探索记录、测试点和新用例草案，再进入下一轮。关闭时仅执行测试。'
 autoQaLabel.append(autoQa,el('span',null,'每轮探索与迭代'))
 runBtn.disabled = true
 stopBtn.disabled = true

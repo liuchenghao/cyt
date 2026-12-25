@@ -1,3 +1,4 @@
+import { automationSkills, internalSkills, sourceSkillNames as SOURCE_SKILLS } from './skill-names.js'
 import { call, subscribe } from './api.js'
 import { el, button, field, notice, option } from './ui.js'
 import { createProjectReview } from './project-review.js'
@@ -11,7 +12,6 @@ const SOURCES = [
   ['link', '页面生成'], ['project', '代码生成'],
   ['tests', '用例生成'], ['requirements', '文档生成'], ['manual', '手动生成'],
 ]
-const SOURCE_SKILLS = { link: 'page-test-design', project: 'code-test-design', tests: 'existing-test-design', requirements: 'document-test-design', manual: 'manual-test-design' }
 const projectMode = value => value === 'batch' || value === 'grouped'
 
 export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
@@ -214,7 +214,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     refresh.hidden = mode.value === 'update'
     skillDescription.hidden = mode.value === 'update'
     skillDescription.textContent = skillDescriptions.get(skill.value) || ''
-    composition.textContent = `组合：${['test-case-design', ...sources.map(source => SOURCE_SKILLS[source])].join(' + ')}${mode.value === 'update' ? '（用于所选依据的提取与评审）' : ''}`
+    composition.textContent = `组合：${['test-case-design', ...sources.map(source => SOURCE_SKILLS[source]), ...automationSkills].join(' + ')}${mode.value === 'update' ? '（用于所选依据的提取与评审）' : ''}`
     visible(outputPath, mode.value === 'single')
     targetField.hidden = mode.value !== 'update'
     const target = mode.value !== 'update' || Boolean(selectedTarget())
@@ -243,7 +243,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       skill.replaceChildren(option('', '选择一个 Skill'))
       skillDescriptions = new Map(skills.map(entry => [entry.path || entry.filePath, entry.description || '']))
       const hasCommon = skills.some(item => item.name === 'test-case-design')
-      for (const entry of skills.filter(item => !['qa-only', ...Object.values(SOURCE_SKILLS).filter(name => hasCommon || name !== 'code-test-design')].includes(item.name))) skill.append(option(entry.path || entry.filePath, entry.name))
+      for (const entry of skills.filter(item => ![...internalSkills, ...Object.values(SOURCE_SKILLS).filter(name => hasCommon || name !== 'code-test-design')].includes(item.name))) skill.append(option(entry.path || entry.filePath, entry.name))
       const exists = [...skill.options].some(item => item.value === previous)
       const defaultSkill = skills.find(item => item.name === 'test-case-design') || skills.find(item => item.name === 'code-test-design')
       skill.value = skillChosen && exists ? previous : defaultSkill?.path || defaultSkill?.filePath || ''

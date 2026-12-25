@@ -27,7 +27,7 @@ use url::Url;
 use crate::cdp::{ChromeSession, Locator, QueryState, Subject};
 use crate::project::load_project;
 use crate::server::StaticServer;
-use crate::spec::{parse_spec, Call, TestCase};
+use crate::spec::{parse_run as parse_spec, Call, TestCase};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(4_000);
 

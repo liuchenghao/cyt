@@ -200,7 +200,7 @@ test('post-round review retains redacted raw structure without fabricating obser
   assert.equal(review.finalStates[1].executionStatus,'unreported')
   assert.deepEqual(review.newPaths,[])
   assert.deepEqual(review.findings,[])
-  assert.ok(report.files.some(file=>file.path.endsWith('/qa-only-skill.md')))
+  assert.ok(report.files.some(file=>file.path.endsWith('/setup-test-qa-skill.md')))
 })
 
 test('normal rounds defer QA until aggregation and each original evidence file stays unchanged',t=>{
