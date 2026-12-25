@@ -262,6 +262,14 @@ The bundled [API manifest](../.agents/skills/runner-api/references/api.json) is 
 Update the manifest, implementation and behavior tests together, then rebuild both runtimes.
 `args` lists positional slots (`min` defaults to their count); `from` constrains the previous
 subject, `yields` sets the next one, and assertion arity excludes the assertion name.
+Manifest v2 uses `note` for argument-dependent results. DOM traversals are replayed in
+chain order when checking an assertion; earlier actions are not replayed. `its('length')`
+yields a number, including zero. `invoke('text')` reads concatenated text, `invoke('val')`
+and `invoke('attr', name)` read the first match, and `invoke('val', value)` sets the
+collection without dispatching input/change. `have.attr` with only a name yields text;
+the negated form yields undefined. Supplying a comparison value, even `''`, preserves
+the element subject. Test missing attributes with `be.undefined` after `invoke('attr', name)`.
+
 Only portable commands are eligible for drafts. Missing capabilities belong in the summary
 as 待支持, with the test point, expectation and missing API. This is distinct from missing evidence.
 If no point can be automated, `{"unsupportedOnly":true,"summary":"…"}` surfaces that explanation

@@ -83,6 +83,10 @@ pub(crate) fn assertion_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+pub(crate) fn yields_attribute(args: &[String]) -> bool {
+    matches!(args, [name, _] if matches!(name.as_str(), "have.attr" | "not.have.attr"))
+}
+
 fn assertion(subject: &str, args: &[String]) -> Result<(), String> {
     let name = assertion_name(&args[0]);
     let count = (args.len() - 1) as u64;
@@ -99,8 +103,11 @@ fn assertion(subject: &str, args: &[String]) -> Result<(), String> {
         return Err(format!("{name} 需要 {arity} 个断言参数"));
     }
     match name {
-        "have.attr" if args.get(2).is_some_and(String::is_empty) => {
-            return Err("have.attr 暂不支持比较空字符串".into())
+        "have.attr" | "not.have.attr" if args[1].trim().is_empty() => {
+            return Err("属性名不能为空".into())
+        }
+        "eq" | "not.eq" if subject == "number" && args[1].parse::<i64>().is_err() => {
+            return Err("期望数量必须是整数".into())
         }
         "have.property" if subject == "cookie" && args[1] != "value" => {
             return Err("cookie 仅支持 have.property, value, 期望值".into())
@@ -170,7 +177,23 @@ fn next_subject(
         ));
     }
     match method {
-        "should" | "and" => assertion(subject, args)?,
+        "should" | "and" => {
+            assertion(subject, args)?;
+            if yields_attribute(args) {
+                return Ok(if args[0] == "have.attr" { "text" } else { "undefined" });
+            }
+        }
+        "contains" if !matches!(subject, "none" | "element") => {
+            return Err(format!("contains 需要 element 或从 cy 开始，当前为 {subject}"));
+        }
+        "contains" if args.len() == 2 && args[0].trim().is_empty() => {
+            return Err("contains 需要非空 CSS 选择器".into());
+        }
+        "get" | "find" | "filter" | "not" | "children" | "closest" | "siblings" | "parent" | "parents"
+        | "parentsUntil" | "next" | "nextAll" | "nextUntil" | "prev" | "prevAll" | "prevUntil"
+            if args.iter().any(|arg| arg.trim().is_empty() || arg.starts_with('\u{2}')) => {
+            return Err(format!("{method} 需要非空 CSS 选择器"));
+        }
         "get" if args[0].starts_with('@') => return Ok("hits"),
         "wait" if args[0].starts_with('@') => return Ok("exchange"),
         "wait" if !args[0].parse::<u64>().is_ok_and(|n| n <= 10000) => {
@@ -183,9 +206,10 @@ fn next_subject(
             return Err("go 需要 back、forward 或非零整数".into())
         }
         "invoke" => match (args[0].as_str(), args.len()) {
-            ("text", 1) => return Ok("text"),
-            ("val", 2) => (),
-            _ => return Err("仅支持 invoke('text') 与 invoke('val', value)".into()),
+            ("text" | "val", 1) => (),
+            ("attr", 2) if !args[1].trim().is_empty() => (),
+            ("val", 2) => return Ok("element"),
+            _ => return Err("仅支持 invoke('text')、invoke('val')、invoke('val', value) 与 invoke('attr', name)".into()),
         },
         "type" => {
             let text = args[0].strip_suffix("{enter}").unwrap_or(&args[0]);
@@ -214,7 +238,7 @@ pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> 
     ] {
         for chain in phase {
             let mut subject = "none";
-            for (index, call) in chain.iter().enumerate() {
+            for call in chain {
                 if proposal {
                     match call.method.as_str() {
                         "as" => {
@@ -241,16 +265,6 @@ pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> 
                                     test.title()
                                 ));
                             }
-                        }
-                        "should" | "and"
-                            if call.args[0] == "have.attr"
-                                && call.args.len() == 2
-                                && index + 1 < chain.len() =>
-                        {
-                            return Err(format!(
-                                "{}：have.attr 不产出属性字符串，请直接传入属性名和期望值",
-                                test.title()
-                            ));
                         }
                         _ => (),
                     }
@@ -318,12 +332,25 @@ mod tests {
             ("cy.visit('/')", "明确断言"),
             ("cy.click().should('exist')", "element"),
             (
-                "cy.get('a').should('have.attr','href').and('include','/home')",
-                "属性字符串",
+                "cy.get('a').should('have.attr','href').click()",
+                "element",
             ),
             ("cy.get('a').should('exist','extra')", "断言参数"),
             ("cy.get('a').should('contain.text')", "断言参数"),
-            ("cy.get('a').invoke('val').should('eq','')", "invoke"),
+            ("cy.get('a').invoke('attr').should('eq','')", "invoke"),
+            ("cy.get('').should('not.exist')", "CSS"),
+            ("cy.get('a').should('not.have.attr','href').click()", "element"),
+            ("cy.get('a').invoke('attr','href').contains('detail')", "element"),
+            ("cy.get('a').invoke('val').should('have.value','x')", "text"),
+            ("cy.get('a').its('length').should('eq','many')", "整数"),
+            ("cy.get('a').its('length').should('include','2')", "number"),
+            ("cy.get('a').parentsUntil('main','')", "CSS"),
+            ("cy.get('a').invoke('val').click()", "element"),
+            ("cy.get('a').its('length').children()", "element"),
+            ("cy.get('a').its('href')", "length"),
+            ("cy.get('a').closest()", "closest"),
+            ("cy.get('a').not('')", "CSS"),
+            ("cy.get('a').prev('x','y')", "prev"),
             ("cy.get('a').invoke('text').click()", "element"),
             ("cy.get('a').trigger('paste')", "trigger"),
             ("cy.get('a').click({multiple:true})", "multiple"),

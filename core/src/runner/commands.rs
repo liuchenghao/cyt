@@ -29,6 +29,7 @@ pub(super) fn exec_chain(
     stop_at: &mut Option<StopAt>,
 ) -> Result<(), StepError> {
     let mut subject: Option<Subject> = None;
+    let mut query_timeout = None;
     for (index, call) in chain.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(StepError::Stopped);
@@ -44,7 +45,14 @@ pub(super) fn exec_chain(
         let defer_exist = chain.get(index + 1).is_some_and(expects_absence);
         emit(report, event(id, "command", "running", spec, title, &label, ""));
         if stop.load(Ordering::Relaxed) { return Err(StepError::Stopped); }
-        match apply_call(session, base_url, call, &mut subject, stop, defer_exist) {
+        // A query's timeout also bounds retrying the assertions on its result.
+        match call.method.as_str() {
+            "should" | "and" => (),
+            "its" | "invoke" => query_timeout = call.timeout_ms.or(query_timeout),
+            _ => query_timeout = call.timeout_ms,
+        }
+        let budget = call.timeout_ms.or(query_timeout).map(Duration::from_millis).unwrap_or(COMMAND_TIMEOUT);
+        match apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget) {
             Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, "")),
             Err(StepError::Stopped) => {
                 emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
@@ -61,8 +69,12 @@ pub(super) fn exec_chain(
 }
 
 pub(super) fn expects_absence(call: &Call) -> bool {
-    matches!(call.method.as_str(), "should" | "and")
-        && call.args.first().map(String::as_str) == Some("not.exist")
+    match (call.method.as_str(), call.args.as_slice()) {
+        ("should" | "and", [name]) => name == "not.exist",
+        ("should" | "and", [name, count]) => name == "have.length" && count == "0",
+        ("its", [key]) => key == "length",
+        _ => false,
+    }
 }
 
 pub(super) fn apply_call(
@@ -72,8 +84,8 @@ pub(super) fn apply_call(
     subject: &mut Option<Subject>,
     stop: &AtomicBool,
     defer_exist: bool,
+    budget: Duration,
 ) -> Result<(), StepError> {
-    let budget = Duration::from_millis(call.timeout_ms.unwrap_or(COMMAND_TIMEOUT.as_millis() as u64));
     match call.method.as_str() {
         "visit" => {
             let target = expand_base(&call.args[0], base_url);
@@ -145,20 +157,27 @@ pub(super) fn apply_call(
             *subject = Some(Subject::Cookie(call.args[0].clone()));
             Ok(())
         }
-        "invoke" => match call.args[0].as_str() {
-            "val" if call.args.len() >= 2 => {
-                act(session, require_element(subject)?, "set", &call.args[1], stop, true, budget)
-            }
-            "text" if call.args.len() == 1 => {
-                let state = session.query(&require_element(subject)?).map_err(classify)?;
-                if !state.found {
-                    return Err(StepError::Failed("找不到元素".into()));
+        "invoke" if call.args[0] == "val" && call.args.len() == 2 => {
+            act(session, require_element(subject)?, "set", &call.args[1], stop, false, budget)
+        }
+        "invoke" | "its" => {
+            let Some(Subject::Element(locator)) = subject.take() else {
+                return Err(StepError::Failed("读取属性需要元素".into()));
+            };
+            let mut locator = locator;
+            let field = match (call.method.as_str(), call.args[0].as_str()) {
+                ("its", "length") => DomField::Length,
+                ("invoke", "text") => DomField::Text,
+                ("invoke", "val") => DomField::Value,
+                ("invoke", "attr") => {
+                    locator.attr = Some(expand_base(&call.args[1], base_url));
+                    DomField::Attribute
                 }
-                *subject = Some(Subject::Text(state.text));
-                Ok(())
-            }
-            other => Err(StepError::Failed(format!("不支持 invoke {other}"))),
-        },
+                _ => return Err(StepError::Failed("不支持的元素取值方式".into())),
+            };
+            *subject = Some(Subject::DomValue(locator, field));
+            Ok(())
+        }
         "trigger" => {
             act(session, require_element(subject)?, &call.args[0], "", stop, true, budget)
         }
@@ -180,33 +199,25 @@ pub(super) fn apply_call(
             *subject = Some(Subject::Page(key.into()));
             Ok(())
         }
-        "get" => {
-            if let Some(alias) = call.args[0].strip_prefix('@') {
-                let alias = alias.strip_suffix(".all").unwrap_or(alias);
-                *subject = Some(Subject::Hits(alias.to_string()));
-                return Ok(());
-            }
-            *subject = Some(Subject::Element(Locator::css(call.args[0].clone())));
-            if defer_exist {
-                Ok(())
-            } else {
-                wait_found(session, subject.as_ref().unwrap(), stop, budget)
-            }
+        "get" if call.args[0].starts_with('@') => {
+            let alias = &call.args[0][1..];
+            *subject = Some(Subject::Hits(alias.strip_suffix(".all").unwrap_or(alias).into()));
+            Ok(())
         }
-        "contains" => {
-            *subject = Some(contains_subject(call, subject.as_ref()));
-            if defer_exist {
-                Ok(())
-            } else {
-                wait_found(session, subject.as_ref().unwrap(), stop, budget)
+        "get" | "contains" | "find" | "filter" | "not" | "children" | "closest" | "siblings" | "parent" | "parents"
+        | "parentsUntil" | "next" | "nextAll" | "nextUntil" | "prev" | "prevAll" | "prevUntil"
+        | "eq" | "first" | "last" => {
+            match call.method.as_str() {
+                "get" => *subject = Some(Subject::Element(Locator::css(call.args[0].clone()))),
+                "contains" => *subject = Some(contains_subject(call, subject.as_ref())),
+                _ => refine(subject, call)?,
             }
-        }
-        "find" | "filter" | "parents" | "eq" | "first" | "last" => {
-            refine(subject, call)?;
+            let element = subject.as_ref().unwrap();
             if defer_exist {
-                Ok(())
+                // Still evaluate the selector before reporting this command as passed.
+                session.query(element).map(|_| ()).map_err(classify)
             } else {
-                wait_found(session, subject.as_ref().unwrap(), stop, budget)
+                wait_found(session, element, stop, budget)
             }
         }
         "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "focus" | "blur" | "submit" => {
@@ -218,7 +229,16 @@ pub(super) fn apply_call(
         "select" => act(session, require_element(subject)?, "select", &call.args[0], stop, true, budget),
         "type" => act(session, require_element(subject)?, "type", &call.args[0], stop, true, budget),
         "clear" => act(session, require_element(subject)?, "clear", "", stop, true, budget),
-        "should" | "and" => assert_should(session, require_subject(subject)?, call, stop, base_url, budget),
+        "should" | "and" => {
+            assert_should(session, require_subject(subject)?, call, stop, base_url, budget)?;
+            if crate::runner_api::yields_attribute(&call.args) {
+                if let Some(Subject::Element(mut locator)) = subject.take() {
+                    locator.attr = Some(expand_base(&call.args[1], base_url));
+                    *subject = Some(Subject::DomValue(locator, DomField::Attribute));
+                }
+            }
+            Ok(())
+        }
         other => Err(StepError::Failed(format!("不支持的命令 {other}"))),
     }
 }
@@ -259,58 +279,26 @@ pub(super) fn refine(subject: &mut Option<Subject>, call: &Call) -> Result<(), S
     let Some(Subject::Element(locator)) = subject else {
         return Err(StepError::Failed("前面没有可作用的元素".into()));
     };
-    match call.method.as_str() {
-        "find" => {
-            locator.finds.push(call.args[0].clone());
-            locator.ops.push(json!({ "op": "find", "sel": call.args[0] }));
-        }
-        "filter" => {
-            locator.filter = Some(call.args[0].clone());
-            locator.ops.push(json!({ "op": "filter", "arg": call.args[0] }));
-        }
-        "parents" => {
-            locator.parents = Some(call.args[0].clone());
-            locator.ops.push(json!({ "op": "parents", "sel": call.args[0] }));
-        }
-        "eq" => {
-            let i = number_arg(&call.args[0])?;
-            locator.index = Some(i);
-            locator.ops.push(json!({ "op": "index", "i": i }));
-        }
-        "first" => {
-            locator.index = Some(0);
-            locator.ops.push(json!({ "op": "index", "i": 0 }));
-        }
-        "last" => {
-            locator.index = Some(-1);
-            locator.ops.push(json!({ "op": "index", "i": -1 }));
-        }
-        _ => {}
-    }
+    let op = match call.method.as_str() {
+        "eq" => json!({ "op": "index", "i": number_arg(&call.args[0])? }),
+        "first" => json!({ "op": "index", "i": 0 }),
+        "last" => json!({ "op": "index", "i": -1 }),
+        _ => json!({ "op": call.method, "sel": call.args.first(), "filter": call.args.get(1) }),
+    };
+    locator.ops.push(op);
     Ok(())
 }
 
 pub(super) fn contains_subject(call: &Call, current: Option<&Subject>) -> Subject {
-    match call.args.as_slice() {
-        [selector, text] => Subject::Element(Locator::text(Some(selector.clone()), text.clone())),
-        [text] => {
-            if let Some(Subject::Element(locator)) = current {
-                let mut next = locator.clone();
-                let (text, text_regex) = match text.strip_prefix('\u{2}') {
-                    Some(pattern) => (pattern.to_string(), true),
-                    None => (text.clone(), false),
-                };
-                // contains 的文本收窄作用在前面链式（get/filter/find/parents）产出的节点集上，
-                // 由 JS 末尾的 spec.innerText 统一处理；这里不再重置 index/ops，
-                // 否则会丢掉链式顺序（如 contains→parents→contains）。
-                next.inner_text = Some(text);
-                next.text_regex = text_regex;
-                Subject::Element(next)
-            } else {
-                Subject::Element(Locator::text(None, text.clone()))
-            }
-        }
-        _ => Subject::Element(Locator::text(None, String::new())),
+    let selector = (call.args.len() == 2).then(|| call.args[0].clone());
+    let text = call.args.last().expect("contains requires text");
+    if let Some(Subject::Element(locator)) = current {
+        let mut next = locator.clone();
+        let regex = text.strip_prefix('\u{2}');
+        next.ops.push(json!({ "op": "contains", "sel": selector, "text": regex.unwrap_or(text), "regex": regex.is_some() }));
+        Subject::Element(next)
+    } else {
+        Subject::Element(Locator::text(selector, text.clone()))
     }
 }
 

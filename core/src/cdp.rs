@@ -12,63 +12,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Locator {
-    pub kind: String,
     pub selector: Option<String>,
     pub text: Option<String>,
-    pub finds: Vec<String>,
-    pub filter: Option<String>,
-    pub parents: Option<String>,
-    pub index: Option<i64>,
-    pub inner_text: Option<String>,
     pub attr: Option<String>,
     pub text_regex: bool,
-    /// 链式操作序列：find/filter/parents/eq/first/last 按调用顺序记录，
-    /// 查询时严格按此顺序执行。Cypress 的这些命令语义依赖先后顺序
-    /// （如 `get(A).filter(B).first().find(C)` 是先筛卡片再在卡片内找），
-    /// 不能像旧实现那样固定按 finds→filter→parents→index 执行。
+    // Keep queries ordered so an assertion can replay them without repeating actions.
     pub ops: Vec<Value>,
 }
 
 impl Locator {
     pub(crate) fn css(selector: String) -> Self {
-        Self {
-            kind: "css".into(),
-            selector: Some(selector),
-            text: None,
-            finds: Vec::new(),
-            filter: None,
-            parents: None,
-            index: None,
-            inner_text: None,
-            attr: None,
-            text_regex: false,
-            ops: Vec::new(),
-        }
+        Self { selector: Some(selector), text: None, attr: None, text_regex: false, ops: Vec::new() }
     }
 
     pub(crate) fn text(selector: Option<String>, text: String) -> Self {
         let (text, text_regex) = split_text_pattern(text);
-        Self {
-            kind: "text".into(),
-            selector,
-            text: Some(text),
-            finds: Vec::new(),
-            filter: None,
-            parents: None,
-            index: None,
-            inner_text: None,
-            attr: None,
-            text_regex,
-            ops: Vec::new(),
-        }
+        Self { selector, text: Some(text), attr: None, text_regex, ops: Vec::new() }
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DomField { Text, Value, Attribute, Length }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Subject {
     Element(Locator),
+    DomValue(Locator, DomField),
     Page(String),
     Cookie(String),
     Text(String),
@@ -172,6 +144,7 @@ pub(crate) struct QueryState {
     pub found: bool,
     pub visible: bool,
     pub text: String,
+    pub collection_text: String,
     pub value: String,
     pub disabled: bool,
     pub checked: bool,
@@ -1302,29 +1275,9 @@ fn transient(err: &str) -> bool {
         || text.contains("未能完成")
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FinderSpec<'a> {
-    kind: &'a str,
-    selector: Option<&'a str>,
-    text: Option<&'a str>,
-    ops: &'a [Value],
-    inner_text: Option<&'a str>,
-    attr: Option<&'a str>,
-    text_regex: bool,
-}
-
 fn script(locator: &Locator, action: &str, extra: &str) -> String {
-    let spec = FinderSpec {
-        kind: &locator.kind,
-        selector: locator.selector.as_deref(),
-        text: locator.text.as_deref(),
-        ops: &locator.ops,
-        inner_text: locator.inner_text.as_deref(),
-        attr: locator.attr.as_deref(),
-        text_regex: locator.text_regex,
-    };
-    let spec = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+    let spec = serde_json::to_string(locator).unwrap_or_else(|_| "{}".into());
+    let query = include_str!("dom-query.js");
     let action = serde_json::to_string(action).unwrap_or_else(|_| "\"query\"".into());
     let extra = serde_json::to_string(extra).unwrap_or_else(|_| "\"\"".into());
     format!(
@@ -1333,115 +1286,22 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
   const action = {action};
   const extra = {extra};
   function textOf(el) {{ return (el.innerText || el.textContent || ''); }}
-  function depthOf(el) {{
-    let d = 0;
-    let cur = el;
-    while (cur) {{ d++; cur = cur.parentElement; }}
-    return d;
-  }}
-  function smallest(list, needle) {{
-    let best = null;
-    let bestLen = Infinity;
-    let bestVisible = false;
-    let bestDepth = -1;
-    for (const el of list) {{
-      if (!el) continue;
-      const t = textOf(el);
-      const matched = spec.textRegex ? new RegExp(needle).test(t) : t.includes(needle);
-      if (!matched) continue;
-      const shown = visible(el);
-      const d = depthOf(el);
-      // 优先可见；其次文本更短；长度完全相同则优先更深（内层）元素。
-      // Cypress 的 contains 返回最内层匹配：如 td 只含一个 span，两者文本等长，
-      // 应返回 span 而非 td，否则后续 .parents('td') 找不到祖先。
-      if (!best
-        || (shown && !bestVisible)
-        || (shown === bestVisible && t.length < bestLen)
-        || (shown === bestVisible && t.length === bestLen && d > bestDepth)) {{
-        best = el;
-        bestLen = t.length;
-        bestVisible = shown;
-        bestDepth = d;
-      }}
-    }}
-    return best;
-  }}
-  function visible(el) {{
-    if (!el) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  }}
-  function queryAll(root, sel) {{
-    if (!sel) return [];
-    const visibleOnly = sel.indexOf(':visible') !== -1;
-    const parts = sel.replace(/:visible/g, '').split(',').map((item) => item.trim()).filter(Boolean);
-    const nodes = [];
-    const scope = root || document;
-    for (const part of parts) {{
-      try {{ nodes.push(...scope.querySelectorAll(part)); }} catch (e) {{}}
-    }}
-    return visibleOnly ? nodes.filter((node) => visible(node)) : nodes;
-  }}
-  function base() {{
-    if (spec.kind === 'text') {{
-      const pool = spec.selector
-        ? queryAll(document, spec.selector)
-        : [document.body, ...document.querySelectorAll('body *')];
-      const best = smallest(pool, spec.text || '');
-      return best ? [best] : [];
-    }}
-    if (!spec.selector) return [];
-    return queryAll(document, spec.selector);
-  }}
-  let nodes = base();
-  // 严格按链式调用顺序执行 find/filter/parents/index。Cypress 这些命令的语义
-  // 依赖先后：如 get(卡).filter(文本).first().find(输入) 是先筛出卡片、取第一张、
-  // 再在卡片内找输入；若固定先 find 后 filter 会把 filter 作用到错误的节点集上。
-  for (const op of spec.ops || []) {{
-    if (op.op === 'find') {{
-      nodes = nodes.flatMap((node) => queryAll(node, op.sel));
-    }} else if (op.op === 'filter') {{
-      const arg = op.arg || '';
-      if (arg === ':visible') nodes = nodes.filter((node) => visible(node));
-      else if (arg.charCodeAt(0) === 5) {{
-        const needle = arg.slice(1);
-        nodes = nodes.filter((node) => (node.textContent || '').includes(needle));
-      }}
-      else nodes = nodes.filter((node) => node.matches(arg));
-    }} else if (op.op === 'parents') {{
-      nodes = nodes.map((node) => {{
-        let cur = node && node.parentElement;
-        while (cur) {{
-          if (cur.matches(op.sel)) return cur;
-          cur = cur.parentElement;
-        }}
-        return null;
-      }}).filter(Boolean);
-    }} else if (op.op === 'index') {{
-      const i = op.i < 0 ? nodes.length + op.i : op.i;
-      nodes = i >= 0 && nodes[i] ? [nodes[i]] : [];
-    }}
-  }}
-  if (spec.innerText) {{
-    const pool = nodes.flatMap((node) => [node, ...node.querySelectorAll('*')]);
-    const best = smallest(pool, spec.innerText);
-    nodes = best ? [best] : [];
-  }}
+  {query}
+  const nodes = locate(spec);
   const el = nodes[0] || null;
   const matchCount = nodes.length;
   function pack(reason) {{
     const attrFound = !!(el && spec.attr && el.hasAttribute(spec.attr));
     return {{
       found: !!el,
-      visible: visible(el),
+      visible: action === 'query' ? nodes.some(visible) : visible(el),
       text: el ? textOf(el).trim() : '',
+      collectionText: nodes.map(node => node.textContent || '').join(''),
       value: el && ('value' in el) ? String(el.value) : '',
       disabled: !!(el && (el.disabled || el.getAttribute('aria-disabled') === 'true')),
       checked: !!(el && el.checked),
       classes: el && el.classList ? [...el.classList].join(' ') : '',
-      empty: el ? (textOf(el).trim() === '' && (!('value' in el) || String(el.value) === '')) : false,
+      empty: nodes.some(node => node.matches(':empty')),
       attr: attrFound ? String(el.getAttribute(spec.attr) ?? '') : '',
       attrFound,
       length: matchCount,
@@ -1461,6 +1321,14 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     node.dispatchEvent(new InputEvent('input', {{ bubbles:true }}));
   }}
   if (action === 'query') return pack(null);
+  if (action === 'set') {{
+    // jQuery val(value) sets the collection without focusing or firing input/change.
+    if (!nodes.every(node => node.matches('input:not([type=file]), textarea, select:not([multiple])'))) {{
+      return pack('val 写入仅支持普通输入框、文本域和单选下拉框');
+    }}
+    for (const node of nodes) node.value = extra;
+    return pack(null);
+  }}
   if (!el || (!visible(el) && action !== 'force')) return pack(null);
   if (action === 'force') {{
     const opts = {{ bubbles: true, cancelable: true, view: window }};
@@ -1516,12 +1384,6 @@ fn script(locator: &Locator, action: &str, extra: &str) -> String {
     if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
     el.focus();
     writeValue(el, '', '');
-    return pack(null);
-  }}
-  if (action === 'set') {{
-    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
-    el.focus();
-    writeValue(el, extra, extra);
     return pack(null);
   }}
   if (action === 'input' || action === 'change') {{
@@ -1667,6 +1529,7 @@ fn state_from(value: &Value) -> QueryState {
         found: value.get("found").and_then(|item| item.as_bool()).unwrap_or(false),
         visible: value.get("visible").and_then(|item| item.as_bool()).unwrap_or(false),
         text: value.get("text").and_then(|item| item.as_str()).unwrap_or("").to_string(),
+        collection_text: value["collectionText"].as_str().unwrap_or_default().to_owned(),
         value: value.get("value").and_then(|item| item.as_str()).unwrap_or("").to_string(),
         disabled: value.get("disabled").and_then(|item| item.as_bool()).unwrap_or(false),
         checked: value.get("checked").and_then(|item| item.as_bool()).unwrap_or(false),

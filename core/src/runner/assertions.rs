@@ -12,8 +12,16 @@ pub(super) fn assert_should(
     let expected = call.args.get(1).map(String::as_str);
     let third = call.args.get(2).map(String::as_str);
     let expected = expand_base(expected.unwrap_or(""), base_url);
-    let third = expand_base(third.unwrap_or(""), base_url);
+    let third = third.map(|value| expand_base(value, base_url));
     let chainer = crate::runner_api::assertion_name(chainer).to_owned();
+    if let Subject::DomValue(locator, field) = subject {
+        let element = Subject::Element(locator);
+        return poll(
+            stop, budget,
+            || session.query(&element).map_err(classify),
+            |state| judge_dom_value(field, state, &chainer, &expected),
+        ).map(|_| ());
+    }
     if let Subject::Text(actual) = &subject {
         return judge_yielded(&chainer, &expected, actual).map_err(StepError::Failed);
     }
@@ -71,7 +79,7 @@ pub(super) fn assert_should(
             stop,
             budget,
             || session.cookie(&name).map_err(classify),
-            |value| judge_cookie(&chainer, &expected, &third, value.as_deref()),
+            |value| judge_cookie(&chainer, &expected, third.as_deref().unwrap_or_default(), value.as_deref()),
         )
         .map(|_| ());
     }
@@ -86,7 +94,7 @@ pub(super) fn assert_should(
         .map(|_| ());
     }
     let mut queried = subject.clone();
-    if chainer == "have.attr" {
+    if matches!(chainer.as_str(), "have.attr" | "not.have.attr") {
         if let Subject::Element(locator) = &mut queried {
             locator.attr = Some(expected.clone());
         }
@@ -95,12 +103,47 @@ pub(super) fn assert_should(
         stop,
         budget,
         || session.query(&queried).map_err(classify),
-        |state| judge(&chainer, &expected, &third, state),
+        |state| judge(&chainer, &expected, third.as_deref(), state),
     )
     .map(|_| ())
 }
 
-pub(super) fn judge(chainer: &str, expected: &str, third: &str, state: &QueryState) -> Attempt {
+// Re-evaluate the locator on retry, never the preceding click/type/set actions.
+fn judge_dom_value(field: DomField, state: &QueryState, chainer: &str, expected: &str) -> Attempt {
+    if let Some(reason) = &state.reason { return Attempt::Fail(reason.clone()); }
+    if matches!(field, DomField::Length) {
+        let Ok(n) = expected.parse::<i64>() else { return Attempt::Fail("期望数量不是整数".into()); };
+        let ok = match chainer {
+            "eq" => state.length == n,
+            "not.eq" => state.length != n,
+            "be.lessThan" => state.length < n,
+            "be.greaterThan" => state.length > n,
+            _ => return Attempt::Fail(format!("数量不支持断言 {chainer}")),
+        };
+        return if ok { Attempt::Done } else { Attempt::Retry(format!("数量是 {}，期望 {chainer} {n}", state.length)) };
+    }
+    if !state.found { return Attempt::Retry("找不到元素".into()); }
+    let actual = match field {
+        DomField::Attribute if !state.attr_found => return if matches!(chainer, "not.exist" | "be.undefined") {
+            Attempt::Done
+        } else { Attempt::Retry("属性不存在".into()) },
+        DomField::Attribute => &state.attr,
+        DomField::Text => &state.collection_text,
+        DomField::Value => &state.value,
+        DomField::Length => unreachable!(),
+    };
+    match chainer {
+        "exist" | "not.be.null" => Attempt::Done,
+        "not.exist" | "be.undefined" | "be.null" => Attempt::Retry(format!("值存在：「{actual}」")),
+        "match" | "not.eq" | "be.empty" | "not.be.empty" => judge_text(chainer, expected, actual),
+        _ => match judge_yielded(chainer, expected, actual) {
+            Ok(()) => Attempt::Done,
+            Err(message) => Attempt::Retry(message),
+        },
+    }
+}
+
+pub(super) fn judge(chainer: &str, expected: &str, third: Option<&str>, state: &QueryState) -> Attempt {
     if let Some(reason) = &state.reason {
         return Attempt::Fail(reason.clone());
     }
@@ -118,22 +161,25 @@ pub(super) fn judge(chainer: &str, expected: &str, third: &str, state: &QuerySta
         "exist" => state.found,
         "not.exist" => !state.found,
         "be.visible" => state.found && state.visible,
+        "not.be.visible" | "be.hidden" => state.found && !state.visible,
         "be.disabled" => state.found && state.disabled,
         "be.enabled" => state.found && !state.disabled,
         "be.checked" => state.found && state.checked,
         "not.be.checked" => state.found && !state.checked,
         "be.empty" => state.found && state.empty,
         "not.be.empty" => state.found && !state.empty,
-        "contain" | "include" => state.found && state.text.contains(expected),
-        "not.contain" | "not.include" => state.found && !state.text.contains(expected),
-        "have.text" | "eq" => state.found && state.text == expected,
+        "contain" | "include" => state.found && state.collection_text.contains(expected),
+        "not.contain" | "not.include" => state.found && !state.collection_text.contains(expected),
+        "have.text" => state.found && state.collection_text == expected,
+        "eq" => state.found && state.text == expected,
         "have.value" => state.found && state.value == expected,
+        "not.have.value" => state.found && state.value != expected,
+        "not.have.text" => state.found && state.collection_text != expected,
         "have.class" => state.found && has_class(&state.classes, expected),
         "not.have.class" => state.found && !has_class(&state.classes, expected),
-        "have.attr" => {
-            state.found
-                && state.attr_found
-                && (third.is_empty() || state.attr == third)
+        "have.attr" | "not.have.attr" => {
+            let matched = state.attr_found && third.is_none_or(|value| state.attr == value);
+            state.found && matched == (chainer == "have.attr")
         }
         "match" => match regex::Regex::new(expected) {
             Ok(pattern) => state.found && pattern.is_match(&state.text),
@@ -144,7 +190,7 @@ pub(super) fn judge(chainer: &str, expected: &str, third: &str, state: &QuerySta
     if ok {
         Attempt::Done
     } else {
-        Attempt::Retry(failure_reason(chainer, expected, third, state))
+        Attempt::Retry(failure_reason(chainer, expected, third.unwrap_or_default(), state))
     }
 }
 
@@ -271,6 +317,9 @@ pub(super) fn judge_exchange(chainer: &str, expected: &str, url: &str, body: &st
 pub(super) fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {
     let ok = match chainer {
         "eq" | "have.text" => actual == expected,
+        "not.eq" => actual != expected,
+        "be.empty" => actual.is_empty(),
+        "not.be.empty" => !actual.is_empty(),
         "contain" | "include" => actual.contains(expected),
         "not.contain" | "not.include" => !actual.contains(expected),
         "match" => match regex::Regex::new(expected) {
@@ -320,6 +369,7 @@ pub(super) fn failure_reason(chainer: &str, expected: &str, third: &str, state: 
     }
     match chainer {
         "be.visible" => "元素不可见".into(),
+        "not.be.visible" | "be.hidden" => "元素仍可见".into(),
         "exist" => "找不到元素".into(),
         "not.exist" => "元素仍然存在".into(),
         "be.disabled" => "元素没有禁用".into(),
@@ -328,14 +378,18 @@ pub(super) fn failure_reason(chainer: &str, expected: &str, third: &str, state: 
         "not.be.checked" => "元素仍然勾选".into(),
         "be.empty" => format!("内容是「{}」", state.text),
         "not.be.empty" => "元素是空的".into(),
-        "contain" | "include" => format!("文本是「{}」，不包含「{expected}」", state.text),
-        "not.contain" | "not.include" => format!("文本是「{}」，仍包含「{expected}」", state.text),
-        "have.text" | "eq" => format!("文本是「{}」，期望「{expected}」", state.text),
+        "contain" | "include" => format!("文本是「{}」，不包含「{expected}」", state.collection_text),
+        "not.contain" | "not.include" => format!("文本是「{}」，仍包含「{expected}」", state.collection_text),
+        "have.text" => format!("文本是「{}」，期望「{expected}」", state.collection_text),
+        "eq" => format!("文本是「{}」，期望「{expected}」", state.text),
         "have.value" => format!("值是「{}」，期望「{expected}」", state.value),
+        "not.have.value" => format!("值仍为「{expected}」"),
+        "not.have.text" => format!("文本仍为「{expected}」"),
         "have.class" => format!("类名是「{}」，没有「{expected}」", state.classes),
         "not.have.class" => format!("类名是「{}」，仍有「{expected}」", state.classes),
         "have.attr" if !state.attr_found => format!("没有属性「{expected}」"),
         "have.attr" => format!("属性 {expected} 是「{}」，期望「{third}」", state.attr),
+        "not.have.attr" => format!("属性 {expected} 仍存在，值为「{}」", state.attr),
         "match" => format!("文本是「{}」，不匹配「{expected}」", state.text),
         _ => format!("断言失败: {chainer}"),
     }

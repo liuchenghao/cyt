@@ -164,6 +164,95 @@ fn named_static_responses_reach_the_browser_and_preserve_real_failures() {
 }
 
 #[test]
+fn dom_queries_and_yielded_values_in_browsers() {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let root = Fixture(std::env::temp_dir().join(format!("ttt-dom-{}-{}", std::process::id(), free_port().unwrap())));
+    std::fs::create_dir_all(root.0.join("cypress/e2e")).unwrap();
+    std::fs::write(root.0.join("index.html"), r#"<!doctype html><html><body>
+        <a href="/other">Open</a>
+        <main class="box"><section class="box" id="inner">
+          <a href="/detail" data-empty=""><span>Open</span></a>
+          <ol><li class="on">A</li> text <li>B</li><li class="on">C</li><li>D</li></ol>
+          <input id="name" oninput="this.dataset.changed='yes'"><input type="hidden"><div hidden>Hidden</div>
+          <p data-label="x,y"> padded </p><aside><i></i></aside>
+          <button data-state="idle" onclick="this.textContent=String(+this.textContent+1);setTimeout(()=>this.dataset.state='ready',180)">0</button>
+        </section></main></body></html>"#).unwrap();
+    let source = r#"
+        beforeEach(()=>{cy.visit('/')})
+        it('scope and ancestors',()=>{
+          cy.get('main').contains('a','Open').should('have.attr','href','/detail').children('span').should('have.text','Open')
+          cy.get('main').contains('Open').parent('a').closest('a').should('have.attr','href').and('include','detail')
+          cy.get('span').closest('.box').should('have.attr','id','inner')
+          cy.get('span').parents('.box').should('have.length',2).first().should('have.attr','id','inner')
+          cy.get('span').parentsUntil('main','.box').should('have.length',1)
+          cy.get('li').parent().should('have.length',1).children('.on').should('have.length',2)
+          cy.get('li').closest('ol').should('have.length',1)
+          cy.get('main,section').find('li').should('have.length',4)
+          cy.get('section').children('li').should('have.length',0)
+          cy.get('[data-label="x,y"]').should('have.text',' padded ')
+          cy.get('section').children(':is(ol,p):visible').should('have.length',2)
+          cy.get('aside').should('not.be.empty').children().should('be.empty')
+          cy.get('div,button').should('be.visible').filter(':visible').should('have.length',1)
+        })
+        it('sibling order, exclusions and limits',()=>{
+          cy.get('ol').children().not('.on').invoke('text').should('equal','BD')
+          cy.get('li').first().next().should('have.text','B').prev('.on').should('have.text','A')
+          cy.get('li').first().next('.on').should('not.exist')
+          cy.get('li').last().prev().prev('.on').should('not.exist')
+          cy.get('li').first().nextAll('.on').should('have.text','C')
+          cy.get('li').last().prevAll().invoke('text').should('eq','CBA')
+          cy.get('li').first().nextUntil('.on').invoke('text').should('eq','B')
+          cy.get('li').last().prevUntil(':first-child','.on').invoke('text').should('eq','C')
+          cy.get('li.on').siblings().its('length').should('eq',4).and('be.gt',3)
+          cy.get('li').eq(-1).siblings('.on').should('have.length',2)
+          cy.get('li').last().next().its('length').should('eq',0)
+          cy.get('li').should('have.text','ABCD').and('not.have.text','A').and('contain.text','D')
+          cy.get('li').filter('.on').prevAll().should('have.text','BA')
+          cy.get('li').not('.on').its('length',{timeout:250}).should('be.lt',3).and('not.equal',0)
+        })
+        it('attributes and form values',()=>{
+          cy.get('main a').should('have.attr','data-empty','').and('not.have.attr','href','/other')
+          cy.get('main a').should('have.attr','data-empty').and('eq','').and('exist')
+          cy.get('main a').invoke('attr','data-empty').should('be.empty').and('not.be.null')
+          cy.get('main a').invoke('attr','missing').should('be.undefined')
+          cy.get('main a').invoke('attr','href').should('match','^/detail$')
+          cy.get('div').should('not.be.visible').and('be.hidden').and('not.have.attr','title').and('be.undefined')
+          cy.get('input').invoke('val','Ada').should('not.have.value','').invoke('val').should('eq','Ada')
+          cy.get('input').last().should('have.value','Ada')
+          cy.get('#name').should('not.have.attr','data-changed')
+          cy.get('#name').trigger('input').should('have.attr','data-changed','yes')
+        })
+        it('retries the read without repeating the click',()=>{
+          cy.get('button').click().should('have.attr','data-state').and('eq','ready')
+          cy.get('button').should('have.text','1')
+        })
+        it('missing is not empty',()=>{cy.get('a').invoke('attr','missing').should('eq','',{timeout:50})})
+        it('nonempty is not empty',()=>{cy.get('a').should('have.attr','href','',{timeout:50})})
+        it('invalid selector cannot prove absence',()=>{cy.get('[').should('not.exist',{timeout:50})})
+        it('invalid filter with no siblings',()=>{cy.get('li').last().next('[').should('not.exist')})
+    "#;
+    assert_eq!(crate::validate_spec(source).unwrap().len(), 8);
+    std::fs::write(root.0.join("cypress/e2e/dom.cy.js"), source).unwrap();
+    let mut ran = false;
+    for browser in browsers().into_iter().filter(|b| matches!(b.name.as_str(), "chrome" | "firefox")) {
+        let summary = run_project(RunOptions {
+            project: root.0.clone(), specs: Vec::new(), overrides: Default::default(), browser: PathBuf::from(browser.path),
+            headless: true, ignore_certificate_errors: false, viewport: None, base_url: None,
+            stop: Arc::new(AtomicBool::new(false)), pid: Arc::new(Mutex::new(None)), page: None, until: None, hold: None,
+        }, &|_| {}).unwrap();
+        let statuses: Vec<_> = summary.tests.iter().map(|t| t.status.as_str()).collect();
+        assert_eq!(statuses, ["passed", "passed", "passed", "passed", "failed", "failed", "failed", "failed"], "{}: {summary:?}", browser.name);
+        assert!(summary.tests[4].error.as_deref().unwrap_or_default().contains("属性不存在"));
+        assert!(summary.tests[5].error.as_deref().unwrap_or_default().contains("/other"));
+        ran = true;
+    }
+    assert!(ran, "需要 Chrome 或 Firefox");
+}
+
+#[test]
 fn kitchen_reports_two_passes_and_one_failure() {
     let browser = browsers()
         .into_iter()

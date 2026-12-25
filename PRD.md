@@ -71,19 +71,21 @@
 
 ### 6.3 命令
 
-默认命令超时 4000 毫秒。`{ timeout: N }` 和 `{ force: true }` 生效。选项对象里的 `log`、`multiple`、`withinSubject` 忽略。
+生成与执行以[项目 API 清单](.agents/skills/runner-api/references/api.json)为准。默认命令超时 4000 毫秒。仅清单标注的命令接受 `{ timeout: N }`，`{ force: true }` 限 `click`。不支持的选项（如 `log`、`multiple`、`withinSubject`）会被预检拒绝。
 
 | 类别 | 支持 |
 | --- | --- |
 | 导航 | `visit`、`reload`、`go`、`url`、`title`、`location`、`viewport` |
-| 查询 | `get`、`contains`（1 或 2 个参数）、`find`、`filter`、`parents`、`eq`、`first`、`last` |
+| 查询与筛选 | `get`、`contains`（1 或 2 个参数）、`find`、`filter`、`not`、`eq`、`first`、`last` |
+| 层级遍历 | `children`、`closest`、`parent`、`parents`、`parentsUntil` |
+| 同级遍历 | `siblings`、`next`、`nextAll`、`nextUntil`、`prev`、`prevAll`、`prevUntil` |
 | 动作 | `click`、`dblclick`、`rightclick`、`type`、`clear`、`check`、`uncheck`、`focus`、`blur`、`select`、`submit`、`scrollIntoView`、`trigger` |
 | 别名与等待 | `as`、`wait`（毫秒或 `@别名`）、`get('@别名')`、`get('@别名.all')` |
 | 网络 | `intercept` 后 `.as()`。后注册的同路径拦截覆盖先注册的。可带延迟 |
 | Cookie 与存储 | `getCookie`、`setCookie`、`clearCookies`、`clearLocalStorage` |
-| 其它 | `invoke('text')`、`invoke('val', 值)` |
+| 集合与属性 | `its('length')`、`invoke('text')`、`invoke('attr', 属性名)`、`invoke('val')`、`invoke('val', 值)` |
 
-`filter` 接受 `:visible`、CSS 选择器，或 `(i, el) => el.textContent.includes('…')` 这种正文包含判断。`parents` 从当前元素向上找匹配祖先，不包含自身。
+选择器使用原生 CSS，可在末尾添加 `:visible`。历史脚本的 `filter` 还兼容 `(i, el) => el.textContent.includes('…')` 这种固定判断。`closest` 包含自身，`parents` 返回全部匹配祖先。`next`、`prev` 只检查相邻元素，`*Until` 不含截止元素。非法选择器不能证明元素不存在。
 
 `contains` 在多个匹配里优先可见、文本更短的那个。`type` 的 `{enter}` 会发出 `keydown`、`keypress`、`keyup`。`{ force: true }` 的点击用鼠标事件，禁用按钮也能收到。
 
@@ -91,16 +93,19 @@
 
 `should` 与 `and` 相同。元素上支持：
 
-`be.visible`、`exist`、`not.exist`、`be.disabled`、`be.enabled`、`be.checked`、`not.be.checked`、`be.empty`、`not.be.empty`、`contain`、`include`、`not.contain`、`not.include`、`have.text`、`eq`、`have.value`、`have.class`、`not.have.class`、`have.attr`、`have.length`、`match`。
+`be.visible`、`not.be.visible`、`be.hidden`、`exist`、`not.exist`、`be.disabled`、`be.enabled`、`be.checked`、`not.be.checked`、`be.empty`、`not.be.empty`、`contain`、`include`、`not.contain`、`not.include`、`have.text`、`not.have.text`、`eq`、`have.value`、`not.have.value`、`have.class`、`not.have.class`、`have.attr`、`not.have.attr`、`have.length`、`match`。
 
 另外：
 
-- `invoke('text')` 之后可比较数字：`be.lessThan`、`be.greaterThan`。
+- `have.text`、`invoke('text')` 使用集合拼接的原始文本，保留空白。`be.empty` 检查 DOM `:empty`，空输入值用 `have.value, ''`。
+- `have.attr` 只传属性名时返回文本，`not.have.attr` 只传属性名时返回 `undefined`，附带期望值则保留元素。缺失属性与空字符串不同。
+- `its('length')` 返回整数，支持 `eq`、`not.eq`、`be.lessThan`、`be.greaterThan`，包括别名 `equal`、`not.equal`、`be.lt`、`be.gt`。`invoke('text')` 也支持提取开头整数比较大小。
+- `invoke('val')` 读取首个表单值；`invoke('val', 值)` 对匹配控件写值并保留元素，不自动触发 `input` 或 `change`。
 - `wait('@别名')` 之后可检查这次请求的 URL 是否包含某段，以及 JSON body 是否有某个字段。
 - Cookie 可读值并做相等、包含、空值判断。
 - `@别名.all` 用命中次数做 `have.length`。
 
-可见性、存在性和文本类断言会在超时内重试。
+DOM 断言在超时内按调用顺序重新查询与取值，不重复点击、输入或写值动作。
 
 ### 6.5 从回调里提取的固定写法
 

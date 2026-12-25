@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::json;
 use url::Url;
 
-use crate::cdp::{ChromeSession, Locator, QueryState, Subject};
+use crate::cdp::{ChromeSession, DomField, Locator, QueryState, Subject};
 use crate::project::load_project;
 use crate::server::StaticServer;
 use crate::spec::{parse_run as parse_spec, Call, TestCase};
