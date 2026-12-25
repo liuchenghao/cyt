@@ -45,3 +45,30 @@ fn empty_or_oversized_request_ids_do_not_start_a_run() {
     let request: RunRequest = serde_json::from_value(json!({"project":"/unused", "specs":[], "browser":"webview://tauri", "headless":false})).unwrap();
     assert!(request.run_id.is_none());
 }
+
+#[test]
+fn manual_runs_return_real_results_without_persisting_round_reports() {
+    let Some(browser)=browsers().into_iter().find(|browser|browser.name=="chrome") else { return; };
+    let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let project=std::env::temp_dir().join(format!("ttt-manual-run-{}-{nonce}",std::process::id()));
+    let spec="cypress/e2e/manual.cy.js";
+    std::fs::create_dir_all(project.join("cypress/e2e")).unwrap();
+    let results=[200,0].into_iter().map(|width| {
+        std::fs::write(project.join(spec),format!("it('manual',()=>{{cy.viewport({width},100)}})")).unwrap();
+        let request:RunRequest=serde_json::from_value(json!({"project":project,"specs":[spec],"browser":browser.path,
+            "headless":true,"manual":true,"untilSpec":spec,"untilTest":"manual","untilCommand":0})).unwrap();
+        let result=execute_run(None,&state(),request);
+        let recorded=project.join("reports").exists();
+        (result,recorded)
+    }).collect::<Vec<_>>();
+    std::fs::remove_dir_all(&project).unwrap();
+    for (index,(result,recorded)) in results.into_iter().enumerate() {
+        let result=result.unwrap();
+        assert_eq!(result["passed"],if index==0 {1} else {0},"{result}");
+        assert_eq!(result["failed"],if index==0 {0} else {1},"{result}");
+        assert_eq!(result["tests"][0]["name"],"manual");
+        assert!(result.get("report").is_none());
+        assert!(result.get("reportError").is_none());
+        assert!(!recorded,"manual execution must not persist reports or post-round exploration records");
+    }
+}

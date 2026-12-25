@@ -81,6 +81,62 @@ test('turning exploration off runs only requested test rounds without AI calls',
   }finally {await browser.close()}
 })
 
+test('manual case and step execution preserves rounds and exploration, and the next batch continues the round count',{timeout:30000},async()=>{
+  const browser=await openBrowser(qaFixture),{evaluate:js,waitFor}=browser
+  try {
+    await js(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length===1')
+    await js(`__click('运行',document.querySelector('.bar'))`)
+    await waitFor('__calls.filter(call=>call.command==="run_specs").length===1')
+    await js(`__runEvent('passed');__commandEvent('passed');__finishRun({passed:1,failed:0,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'首页 / case',status:'passed'}]})`)
+    await waitFor('Boolean(window.__finishQa)')
+    await js('__finishQa()')
+    await waitFor('!document.querySelector(".result-round-tabs [role=tab]").disabled')
+    await js(`document.querySelector('.result-round-tabs [data-round="1"]').click()`)
+    const original=await js(`({log:document.querySelector('.group[data-round="1"]').innerHTML,exploration:document.querySelector('.round-qa').innerHTML,qaCalls:__calls.filter(call=>call.command.startsWith('ai_qa_')).length,batchCalls:__calls.filter(call=>call.command==='ai_report_batch').length})`)
+
+    await js(`__click('运行',document.querySelector('.group[data-round="1"] .case'))`)
+    await waitFor('__calls.filter(call=>call.command==="run_specs").length===2')
+    const manual=await js('__calls.filter(call=>call.command==="run_specs")[1].args.request')
+    assert.equal(manual.manual,true);assert.equal(manual.round,undefined);assert.equal(manual.untilCommand,0)
+    assert.equal(await js('document.querySelector(".result-round-tabs [aria-selected=true]").dataset.round'),'current')
+    assert.equal(await js('document.querySelector(".round-iteration-host").hidden'),true)
+    assert.equal(await js(`document.querySelector('[aria-label="每轮后 AI 探索与迭代"]').checked`),true)
+    await js(`__runEvent('running');__commandEvent('running');__commandEvent('failed');__runEvent('failed');__finishRun({passed:0,failed:1,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'首页 / case',status:'failed',error:'手动核验失败'}]})`)
+    await waitFor('document.querySelector(".status").textContent==="有失败"')
+    assert.equal(await js('document.querySelectorAll(".result-round-tabs [role=tab]").length'),2)
+    assert.equal(await js('__calls.filter(call=>call.command.startsWith("ai_qa_")).length'),original.qaCalls)
+    assert.equal(await js('__calls.filter(call=>call.command==="ai_report_batch").length'),original.batchCalls)
+    assert.equal(await js(`document.querySelector('.group[data-round="1"]').innerHTML`),original.log)
+    assert.equal(await js('document.querySelectorAll(".metric b")[1].textContent'),'1')
+    await js(`document.querySelector('.result-round-tabs [data-round="1"]').click()`)
+    assert.equal(await js('document.querySelector(".round-qa").innerHTML'),original.exploration)
+    assert.equal(await js('document.querySelector(".metric b").textContent'),'1')
+    assert.equal(await js('document.querySelectorAll(".metric b")[1].textContent'),'0')
+    await js(`document.querySelector('.result-round-tabs [data-round="current"]').click()`)
+    assert.equal(await js('document.querySelector(".status").textContent'),'有失败')
+    assert.equal(await js('document.querySelector(".round-iteration-host").hidden'),true)
+
+    await js(`document.querySelector('.result-round-tabs [data-round="1"]').click();__click('运行',document.querySelector('.group[data-round="1"] .cmd'))`)
+    await waitFor('__calls.filter(call=>call.command==="run_specs").length===3')
+    const step=await js('__calls.filter(call=>call.command==="run_specs")[2].args.request')
+    assert.equal(step.manual,true);assert.equal(step.round,undefined);assert.equal(step.untilCommand,1)
+    await js(`__runEvent('running');__commandEvent('running');__commandEvent('passed');__finishRun({passed:0,failed:0,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'首页 / case',status:'pinned'}]})`)
+    await waitFor('document.querySelector(".status").textContent==="已停下"')
+    assert.equal(await js(`document.querySelector('.group[data-round="1"]').innerHTML`),original.log)
+    assert.equal(await js('__calls.filter(call=>call.command.startsWith("ai_qa_")).length'),original.qaCalls)
+    await js(`document.querySelector('[aria-label="每轮后 AI 探索与迭代"]').click();__click('运行',document.querySelector('.bar'))`)
+    await waitFor('__calls.filter(call=>call.command==="run_specs").length===4')
+    const next=await js('__calls.filter(call=>call.command==="run_specs")[3].args.request')
+    assert.equal(next.round,2);assert.equal(next.manual,undefined)
+    await js(`__runEvent('passed');__finishRun({passed:1,failed:0,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'首页 / case',status:'passed'}]})`)
+    await waitFor('!document.querySelector(".result-round-tabs [role=tab]").disabled')
+    assert.equal(await js('document.querySelectorAll(".result-round-tabs [role=tab]").length'),3)
+    assert.equal(await js('__calls.filter(call=>call.command.startsWith("ai_qa_")).length'),original.qaCalls)
+    assert.deepEqual(browser.exceptions,[])
+  }finally {await browser.close()}
+})
+
 test('one malformed new case does not discard exploration or prevent other cases and failed-case revisions',{timeout:30000},async()=>{
   const partialFixture=qaFixture+`(() => {const fetch=window.fetch;window.fetch=async(url,options)=>{
     if(!String(url).startsWith('http://127.0.0.1:14721/call'))return fetch(url,options);

@@ -106,6 +106,8 @@ struct RunRequest {
     #[serde(default)]
     round: Option<u32>,
     #[serde(default)]
+    manual: bool,
+    #[serde(default)]
     overrides: std::collections::HashMap<String, String>,
     browser: String,
     headless: bool,
@@ -273,6 +275,9 @@ fn execute_run(
     if keep && !summary.cancelled {
         closer.0.take();
     }
+    let mut response=serde_json::to_value(&summary).map_err(|e|e.to_string())?;
+    if let Some(error)=interruption.as_ref() { response["interruption"]=json!(error); }
+    if request.manual { return Ok(response); }
     report_request["summary"]=json!(&summary);
     report_request["durationMs"]=json!(started.elapsed().as_millis() as u64);
     let capture = evidence_events.into_inner().map_err(|e|e.to_string())?;
@@ -281,8 +286,6 @@ fn execute_run(
     report_request["interruption"]=json!(interruption);
     report_request["incomplete"]=json!(interruption.is_some());
     report_request["deferPostReview"]=json!(request.round.is_some());
-    let mut response=serde_json::to_value(summary).map_err(|e|e.to_string())?;
-    if let Some(error) = interruption { response["interruption"]=json!(error); }
     match state.ai.request(state,"ai_run_report",report_request) { Ok(report)=>response["report"]=report,Err(error)=>response["reportError"]=json!(error) }
     Ok(response)
 }

@@ -26,6 +26,7 @@ const history=[]
 let selectedRound=null
 let currentSelection=new Set()
 let aggregateReport=null,aggregateError='',aggregateOutcome=null
+let manualResult=null
 let runnerApi
 
 function historySummary() {
@@ -126,11 +127,12 @@ function selectRound(round) {
     setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(`第 ${entry.round} 轮：${outcome.message}`,outcome.kind)
   } else {
     const latest=history[history.length-1]
-    iterationHost.replaceChildren(...(latest?.iteration?[latest.iteration.root]:[]));iterationHost.hidden=!latest?.iteration
-    showRunReport(reportView,aggregateReport,aggregateError)
-    passedCount.textContent=String(history.reduce((sum,item)=>sum+(item.result?.passed || 0),0))
-    failedCount.textContent=String(history.reduce((sum,item)=>sum+(item.result?.failed || 0),0))
-    if(aggregateOutcome){setStatus(aggregateOutcome.label,aggregateOutcome.kind==='ok'?'good':aggregateOutcome.kind);setBanner(aggregateOutcome.message,aggregateOutcome.kind)}
+    iterationHost.replaceChildren(...(!manualResult&&latest?.iteration?[latest.iteration.root]:[]));iterationHost.hidden=Boolean(manualResult)||!latest?.iteration
+    showRunReport(reportView,manualResult?.report || (!manualResult ? aggregateReport : null),manualResult?.error || (!manualResult ? aggregateError : ''))
+    passedCount.textContent=String(manualResult ? manualResult.passed : history.reduce((sum,item)=>sum+(item.result?.passed || 0),0))
+    failedCount.textContent=String(manualResult ? manualResult.failed : history.reduce((sum,item)=>sum+(item.result?.failed || 0),0))
+    const outcome=manualResult?.outcome || aggregateOutcome
+    if(outcome){setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(outcome.message,outcome.kind)}
   }
   syncRun();onCases()
 }
@@ -217,7 +219,7 @@ function resetLog() {
   passedCount.textContent = '0'
   failedCount.textContent = '0'
   reportView.clear(); documentsView.clear()
-  history.length=0;selectedRound=null;aggregateReport=null;aggregateError='';aggregateOutcome=null
+  history.length=0;selectedRound=null;aggregateReport=null;aggregateError='';aggregateOutcome=null;manualResult=null
   iterationHost.replaceChildren();iterationHost.hidden=true
   sourceHint.hidden=true
   renderTabs()
@@ -274,7 +276,7 @@ function rowFor(event, kind) {
     run.type = 'button'
     run.disabled = state.running || !event.test
     run.setAttribute('aria-label', kind === 'case' ? `运行用例 ${event.test}` : `运行到步骤 ${event.command}`)
-    run.title='使用当前用例版本运行，保留已有轮次记录'
+    run.title='手动运行当前用例，不记录轮次或探索'
     run.addEventListener('click', (ev) => {
       ev.stopPropagation()
       runTarget(event.spec, event.test, Number(node.dataset.index || 0), node.closest('.group')).catch(error => setError(String(error)))
@@ -321,16 +323,23 @@ function rowFor(event, kind) {
 async function runTarget(spec, test, command = 0, selectedGroup) {
   if (!state.project || state.running || state.pageBusy) return
   if (!spec || !test) return
-  if(history.length)return runHistoricalTarget(spec,test,command)
-  for (const item of log.querySelectorAll('.picked, .later, .running')) {
+  if(selectedRound!=null)selectRound(null)
+  let group = selectedGroup?.dataset.round==='0' ? selectedGroup : groups.get(`${spec}\n${test}`)
+  if(!group || group.dataset.round!=='0') {
+    rowFor({id:`manual-${runRequestId()}`,round:0,phase:'test',status:'info',spec,test,command:'',detail:''},'case')
+    group=groups.get(`${spec}\n${test}`)
+  }
+  for (const item of group.querySelectorAll('.picked, .later, .running')) {
     item.classList.remove('picked', 'later', 'running')
   }
-  const group = selectedGroup || groups.get(`${spec}\n${test}`)
   const mainRows = [...(group?.querySelectorAll('.cmd') || [])]
   const node = command > 0 ? mainRows[command - 1] : group?.querySelector('.case')
   node?.classList.add('picked')
   setGroupOpen(group, true)
   reportView.clear()
+  iterationHost.replaceChildren();iterationHost.hidden=true
+  manualResult=null
+  passedCount.textContent='0';failedCount.textContent='0'
   state.running = true
   state.paused = false
   state.round = 0
@@ -350,6 +359,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
       request: {
         project: state.project.root,
         specs: [spec],
+        manual: true,
         runId: state.activeRunId,
         ignoreCertificateErrors: certificate.input.checked,
         overrides: specOverrides.selected([spec]),
@@ -359,7 +369,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
         untilSpec: spec,
         untilTest: test,
         untilCommand: command,
-        keepOpen: autoQa.checked || modeSelect.value !== 'headless',
+        keepOpen: modeSelect.value !== 'headless',
       },
     })
     showRunReport(reportView,summary.report,summary.reportError)
@@ -368,14 +378,16 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
         if (Number(row.dataset.index || '-1') > command) row.classList.add('later')
       }
     }
-    const counts = renderTargetSummary(log, summary, { spec, test, row: group?.querySelector('.case') }, paint)
-    passedCount.textContent = String(counts.passed)
-    failedCount.textContent = String(counts.failed)
+    renderTargetSummary(log, summary, { spec, test, row: group?.querySelector('.case') }, paint)
+    passedCount.textContent = String(summary.passed)
+    failedCount.textContent = String(summary.failed)
     const outcome = summary.interruption ? {label:'已中断',message:summary.interruption,kind:'bad'} : describeRun(summary, command)
+    manualResult={passed:summary.passed,failed:summary.failed,report:summary.report || null,error:summary.reportError || '',outcome}
     setBanner(outcome.message, outcome.kind)
     setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
     return summary
   } catch (error) {
+    manualResult={passed:0,failed:0,report:null,error:'',outcome:{label:'已中断',message:String(error),kind:'bad'}}
     setError(String(error))
     setStatus('已中断', 'bad')
     throw error
@@ -388,41 +400,6 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
     state.activeRunId = ''
     stopBtn.disabled = true
     syncRun()
-  }
-}
-
-async function runHistoricalTarget(spec,test,command) {
-  const round=(history[history.length-1]?.round || 0)+1
-  if(round>100)throw new Error('当前会话最多保留 100 轮，请重置后开始新的轮次。')
-  const overrides=specOverrides.selected([spec])
-  selectRound(null)
-  aggregateReport=null;aggregateError=''
-  state.running=true;state.paused=false;state.stopRequested=false;state.pauseRequested=false
-  state.round=round;state.activeRunId=runRequestId()
-  const entry={round,runId:state.activeRunId,project:state.project.root,specs:[spec],command,overrides:{...overrides},result:null,report:null,error:''}
-  history.push(entry);renderTabs()
-  const heading=el('h3','round-heading',`第 ${round} 轮 · ${command>0?'定点执行':'单用例重跑'}`)
-  heading.dataset.round=round;log.append(heading)
-  syncRun();setStatus('运行中','running');setBanner(`正在运行第 ${round} 轮，前置步骤会一起执行`,'ok')
-  try {
-    const result=await call('run_specs',{request:{project:entry.project,specs:[spec],overrides,round,runId:entry.runId,
-      browser:browserSelect.value,headless:modeSelect.value==='headless',baseUrl:baseInput.value.trim() || null,
-      ignoreCertificateErrors:certificate.input.checked,untilSpec:spec,untilTest:test,untilCommand:command,keepOpen:autoQa.checked || modeSelect.value!=='headless'}})
-    finishRound(entry,result);renderSummary(log,result,rowFor,round)
-    state.activeRunId=''
-    await reviewRound(entry)
-    const reporting=await batchReport(entry.project,{count:history.length,reportIds:history.flatMap(item=>item.report?.reportId?[item.report.reportId]:[]),
-      summary:result,interrupted:Boolean(result.interruption),interruption:result.interruption,lastReport:result.report,
-      reportErrors:history.flatMap(item=>item.error?[`第 ${item.round} 轮：${item.error}`]:[])})
-    aggregateReport=reporting.report;aggregateError=reporting.error
-    aggregateOutcome=historyOutcome()
-    return result
-  } catch(error) {
-    finishRound(entry,{passed:0,failed:0,cancelled:state.stopRequested,tests:[],interruption:String(error)})
-    throw error
-  } finally {
-    state.running=false;state.paused=false;state.pauseRequested=false;state.activeRunId=''
-    selectRound(round)
   }
 }
 
@@ -439,7 +416,11 @@ function applyPin(event) {
   const group = pinGroup || groups.get(groupKey(event))
   const rows = group ? [...group.querySelectorAll('.cmd')] : []
   if (event.status === 'running') {
-    const row = rows[state.pinCursor]
+    let row = rows[state.pinCursor]
+    if(!row && group) {
+      rowFor({...event,id:`manual-${state.activeRunId}-${state.pinCursor}`,round:0},'cmd')
+      row=group.querySelectorAll('.cmd')[state.pinCursor]
+    }
     state.pinCursor += 1
     if (row) paint(row, event, 'cmd')
     return
@@ -520,6 +501,7 @@ runBtn.addEventListener('click', async () => {
   const request = { project: state.project.root, specs: selected, overrides: specOverrides.selected(selected),
     ignoreCertificateErrors: certificate.input.checked, browser: browserSelect.value,
     headless: modeSelect.value === 'headless', baseUrl: baseInput.value.trim() || null, keepOpen: autoQa.checked || modeSelect.value !== 'headless' }
+  manualResult=null
   state.running = true
   state.paused = false
   state.stopRequested = false
