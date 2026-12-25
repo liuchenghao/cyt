@@ -109,6 +109,14 @@ export class QaExplorationStore {
     return entry
   }
 
+  saveGenerationFailure({project,analysisId,testPointId,spec,attempts,error,settings}) {
+    const redact=value=>credentialSecrets(settings).reduce((result,secret)=>redactReportText(result,secret),redactReportText(value))
+    const file={...evidenceFile({analysisId,testPointId,spec,status:'未通过校验，未保存为用例脚本',attempts,
+      error:{message:error.message,diagnostic:error.diagnostic || null}},'',redact),name:'generation-failure.json'}
+    const directory=writeNewOutput(outputDirectory(project,'reports'),`qa-generation-${randomUUID()}`,[file])
+    return {directory,files:[{path:path.join(directory,file.name),mime:'application/json',content:file.bytes.toString()}]}
+  }
+
   prior(project,round) {
     return [...this.analyses.values()].filter(entry=>entry.project===project&&entry.result.rounds.every(value=>value<round))
       .slice(-3).map(entry=>({analysisId:entry.result.analysisId,rounds:entry.result.rounds,summary:entry.result.summary.slice(0,3000),

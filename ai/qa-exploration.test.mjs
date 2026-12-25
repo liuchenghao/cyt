@@ -100,3 +100,42 @@ test('observation requests reject arbitrary actions and unmatched replies',async
   for(const kind of ['click','eval','submit','navigate'])await assert.rejects(tool.execute('call',{kind}),/只读观察/)
   await assert.rejects(f.controller.dispatch('ai_qa_observation',{id:'wrong',observationId:'missing',probe:{kind:'page'},data:{}}),/已过期/)
 })
+
+test('QA syntax repair receives the failed script and exact error position, and only stores the valid repaired proposal',async t=>{
+  const f=setup(t)
+  const analysis=await f.controller.dispatch('ai_qa_explore',f.request)
+  const spec='cypress/e2e/account/new-case.cy.js'
+  const invalid="it('登录入口', () => {\n  cy.get('#login').should('contain', '登录)\n})"
+  const prompts=[]
+  f.controller.createSession=async()=>({messages:[],subscribe(){return()=>{}},setActiveToolsByName(){},dispose(){},abort(){},
+    async prompt(value){prompts.push(value);this.messages.push({role:'assistant',stopReason:'stop'})},
+    getLastAssistantText(){return JSON.stringify({summary:'新用例待评审',specPath:spec,updated:prompts.length===1?invalid:f.source,pageScript:''})}})
+  const proposal=await f.controller.dispatch('ai_qa_generate',{id:'repair-source',project:f.root,analysisId:analysis.analysisId,testPointId:'TP-1',spec})
+  assert.equal(prompts.length,2)
+  assert.match(prompts[1],/第 2 行/)
+  assert.ok(prompts[1].includes(JSON.stringify(invalid)),'repair must receive the exact failed source as data')
+  assert.equal(proposal.updated,f.source)
+  assert.equal(f.controller.proposals.proposals.size,1)
+  assert.equal(fs.existsSync(path.join(f.root,spec)),false)
+})
+
+test('persistent invalid QA output retains both attempts as evidence without saving an executable script or looping',async t=>{
+  const f=setup(t)
+  const analysis=await f.controller.dispatch('ai_qa_explore',f.request)
+  const spec='cypress/e2e/account/invalid-case.cy.js'
+  let calls=0
+  const invalid="it('case', () => {\n  cy.get('#login').should('be.visible')\n"
+  f.controller.createSession=async()=>({messages:[],subscribe(){return()=>{}},setActiveToolsByName(){},dispose(){},abort(){},
+    async prompt(){calls++;this.messages.push({role:'assistant',stopReason:'stop'})},
+    getLastAssistantText(){return JSON.stringify({summary:'待评审',specPath:spec,updated:invalid,pageScript:''})}})
+  await assert.rejects(f.controller.dispatch('ai_qa_generate',{id:'invalid-qa',project:f.root,analysisId:analysis.analysisId,testPointId:'TP-1',spec}),/JavaScript 语法无效.*第 3 行/)
+  assert.equal(calls,2)
+  assert.equal(f.controller.proposals.proposals.size,0)
+  assert.equal(fs.existsSync(path.join(f.root,spec)),false)
+  const evidence=f.packets.find(packet=>packet.data?.type==='qa_generation_failed').data
+  const file=evidence.files[0],record=JSON.parse(file.content)
+  assert.equal(record.attempts.length,2)
+  assert.equal(JSON.parse(record.attempts[1].response).updated,invalid)
+  assert.equal(record.error.diagnostic.line,3)
+  assert.equal(fs.readFileSync(file.path,'utf8'),file.content)
+})

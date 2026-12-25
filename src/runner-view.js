@@ -99,15 +99,17 @@ const log = el('div', 'log')
 const empty = el('p', 'empty', '勾选规格后点运行。')
 log.append(empty)
 const banner = el('p', 'banner')
+banner.setAttribute('role','status');banner.setAttribute('aria-live','polite')
 const reportView=createArtifactsView('测试报告（Markdown / HTML）')
 const documentsView=createArtifactsView('项目文档与流程图')
 const resultTabs=el('div','round-tabs result-round-tabs')
 resultTabs.setAttribute('role','group');resultTabs.setAttribute('aria-label','结果轮次')
 const iterationHost=el('div','round-iteration-host')
 iterationHost.hidden=true
-panel.append(panelHead, resultTabs, banner, reportView.root, documentsView.root, iterationHost, log)
-const note = el('p', 'note', '默认使用 Tauri 自带的系统 WebView，也可以改选本机 Chrome 或 Firefox。WebView 只能拦截页面里的 fetch 和 XHR。不含组件测试、时间旅行和 Cypress Cloud。')
-main.append(header, metrics, panel, note)
+panel.append(panelHead, resultTabs, reportView.root, documentsView.root, iterationHost, log)
+const footer=el('footer','runner-status-footer')
+footer.append(banner)
+main.append(header, metrics, panel, footer)
 
 
 return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner }

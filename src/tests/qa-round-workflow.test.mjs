@@ -81,6 +81,49 @@ test('turning exploration off runs only requested test rounds without AI calls',
   }finally {await browser.close()}
 })
 
+test('one malformed new case does not discard exploration or prevent other cases and failed-case revisions',{timeout:30000},async()=>{
+  const partialFixture=qaFixture+`(() => {const fetch=window.fetch;window.fetch=async(url,options)=>{
+    if(!String(url).startsWith('http://127.0.0.1:14721/call'))return fetch(url,options);
+    const {command,args}=JSON.parse(options.body),request=args.request || args;
+    if(command==='ai_qa_generate'&&request.testPointId==='TP-1'&&!window.__allowFirstCase){
+      __calls.push({command,args});return new Response(JSON.stringify({ok:false,error:'用例脚本 JavaScript 语法无效：'+request.spec+'；第 2 行，第 31 列'}),{status:400});
+    }
+    const response=await fetch(url,options),body=await response.json();
+    if(command==='ai_qa_explore')body.data.testPoints.push({id:'TP-2',title:'第二条候选路径',expected:'入口文本可观察',evidenceIds:['OBS-1']});
+    return new Response(JSON.stringify(body),{status:response.status});
+  }} )();`
+  const browser=await openBrowser(partialFixture,{width:1280,height:950}),{evaluate:js,waitFor}=browser
+  try {
+    await js(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length===1')
+    await js(`__click('运行',document.querySelector('.bar'))`)
+    await waitFor('__calls.some(call=>call.command==="run_specs")')
+    await js(`__finishRun({passed:0,failed:1,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'首页 / case',status:'failed',error:'原断言待核验'}]})`)
+    await waitFor('__calls.some(call=>call.command==="ai_qa_explore")')
+    await js('__finishQa()')
+    await waitFor('!document.querySelector(".result-round-tabs [role=tab]").disabled')
+    assert.equal(await js('__calls.filter(call=>call.command==="ai_qa_generate").length'),2,'remaining points must still generate')
+    assert.equal(await js('__calls.filter(call=>call.command==="ai_adjust").length'),1,'failed-case review must still run')
+    assert.equal(await js('document.querySelectorAll(".qa-record").length'),1)
+    assert.equal(await js('document.querySelectorAll(".qa-new-case .proposal").length'),1)
+    assert.match(await js('document.querySelector(".qa-new-case-error").textContent'),/第 2 行/)
+    assert.match(await js('document.querySelector(".round-qa > .form-notice").textContent'),/部分/)
+    assert.equal(await js('document.querySelector(".panel > .banner")'),null)
+    assert.equal(await js('Boolean(document.querySelector(".main > .runner-status-footer > .banner"))'),true)
+    assert.doesNotMatch(await js('document.querySelector(".main").textContent'),/默认使用 Tauri 自带/)
+    await js(`__allowFirstCase=true;__click('重试此用例',document.querySelector('.qa-new-case'))`)
+    await waitFor('document.querySelectorAll(".qa-new-case .proposal").length===2')
+    await waitFor('!document.querySelector(".result-round-tabs [role=tab]").disabled')
+    assert.equal(await js('__calls.filter(call=>call.command==="ai_qa_explore").length'),1,'retry only regenerates the failed case')
+    assert.equal(await js('__calls.filter(call=>call.command==="ai_adjust").length'),1)
+    assert.equal(await js('document.querySelectorAll(".qa-new-case-error").length'),0)
+    assert.match(await js('document.querySelector(".round-qa > .form-notice").textContent'),/已完成/)
+    await js(`document.querySelector('.result-round-tabs [data-round="1"]').click()`)
+    assert.match(await js('document.querySelector(".runner-status-footer .banner").textContent'),/第 1 轮/)
+    assert.deepEqual(browser.exceptions,[])
+  }finally {await browser.close()}
+})
+
 test('native QA browser script returns actual read-only element states and masks sensitive inputs',{timeout:30000},async()=>{
   const browser=await openBrowser(fixture),{evaluate:js}=browser
   const script=fs.readFileSync(new URL('../../src-tauri/src/qa-observe.js',import.meta.url),'utf8')

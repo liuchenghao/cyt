@@ -41,11 +41,13 @@ export function createRoundIteration({ entry, runner, onBusy }) {
   const feedback=notice(),proposals=el('div','round-proposals')
   const reviews=[]
   const newReviews=[]
+  const generationFailures=new Map(),failureEvidence=new Map()
   let busy=false,cancelled=false,activeId=''
   let analysis=null
   const subscriptions=()=>subscribe('ai-event',event=>{
     if(event.id!==activeId)return
     if(event.type==='qa_partial'){showAnalysis(event.analysis);return}
+    if(event.type==='qa_generation_failed'){failureEvidence.set(event.spec,event);return}
     if(cancelled)return
     if(event.type==='qa_observe') {
       qaStatus.set(`正在只读观察：${event.probe.kind}${event.probe.selector?' '+event.probe.selector:''}`)
@@ -77,19 +79,51 @@ export function createRoundIteration({ entry, runner, onBusy }) {
   async function generateNewCases(value) {
     for(const point of value.testPoints) {
       if(cancelled)break
-      activeId=runRequestId()
       const category=sources[0]?.path.split('/')[2]
       const directory=/^[a-z][a-z0-9-]{0,63}$/.test(category || '')?category:'exploration'
       const spec=`cypress/e2e/${directory}/qa-r${entry.round}-${value.analysisId.slice(0,8)}-${point.id.toLowerCase()}.cy.js`
-      qaStatus.set(`正在生成新用例：${point.title}`)
+      const card=el('section','qa-new-case')
+      newCases.append(card)
+      await generatePoint(value,point,spec,card)
+    }
+  }
+
+  async function generatePoint(value,point,spec,card) {
+    activeId=runRequestId()
+    card.replaceChildren(el('h3',null,`新用例 · ${point.title}`))
+    qaStatus.set(`正在生成新用例：${point.title}`)
+    try {
       const proposalValue=await call('ai_qa_generate',{request:{id:activeId,project:entry.project,analysisId:value.analysisId,testPointId:point.id,spec}})
-      if(cancelled)break
+      if(cancelled)return
       if(runner.getContext().project!==entry.project)throw new Error('项目已改变，请重新生成。')
       const proposal=createProposal({runner,mode:'generate',refresh:runner.refreshProject,
         onBusy:value=>{onBusy(value);sync()}})
       proposal.show(proposalValue,{project:entry.project});proposal.sync(true);newReviews.push(proposal)
-      const card=el('section','qa-new-case');card.append(el('h3',null,`新用例 · ${point.title}`),proposal.root);newCases.append(card)
+      generationFailures.delete(spec)
+      card.append(proposal.root)
+    } catch(error) {
+      if(cancelled)return
+      generationFailures.set(spec,String(error))
+      card.append(el('p','form-notice bad qa-new-case-error',`此用例未生成：${error}`))
+      const evidence=failureEvidence.get(spec)
+      if(evidence) {
+        const artifacts=createArtifactsView('查看未通过校验的草案与错误')
+        artifacts.show(evidence.files,evidence.directory);card.append(artifacts.root)
+      }
+      const retry=button('重试此用例',async()=>{
+        if(busy || runner.getContext().running || runner.getContext().pageBusy)return
+        busy=true;cancelled=false;onBusy(true);sync();retry.disabled=true
+        const unsubscribe=subscriptions()
+        try {await generatePoint(value,point,spec,card);if(!cancelled)showCompletion(value)}
+        finally {unsubscribe();busy=false;activeId='';onBusy(false);sync();retry.disabled=false}
+      })
+      card.append(retry)
     }
+  }
+
+  function showCompletion(value) {
+    const count=generationFailures.size
+    qaStatus.set(`${count?'部分完成：':'已完成：'}${value.records.length} 条探索记录、${value.testPoints.length} 个测试点、${newReviews.length} 份新用例和 ${reviews.length} 份迭代草案。${count?`${count} 项未生成，详见对应错误，可单独重试。`:'审阅后保存或叠加，再运行调整版本。'}`,count?'bad':'ok')
   }
 
   async function reviseFailedCases(value) {
@@ -98,14 +132,20 @@ export function createRoundIteration({ entry, runner, onBusy }) {
       if(cancelled)break
       activeId=runRequestId();qaStatus.set(`正在结合本轮探索迭代原用例：${spec}`)
       const test=entry.result.tests.find(test=>test.spec===spec)?.name || ''
-      const result=await call('ai_adjust',{request:{id:activeId,project:entry.project,spec,test,skillPath:null,
-        reportId:entry.report.reportId,analysisId:value.analysisId,explorationNotes:notes.input.value,
-        instruction:instruction.input.value.trim() || '结合 qa-only 实际探索记录评审此轮失败并迭代用例；保留原业务预期，真实产品失败和缺失证据保留待确认。',
-        sourceOverride:runner.getOverride(spec)?.updated || null}})
-      if(cancelled)break
-      const proposal=createProposal({runner,mode:'adjust',rerun:runner.rerun,
-        onOverlay:value=>runner.setOverride(value.specPath,value),hasOverlay:spec=>Boolean(runner.getOverride(spec)),onBusy})
-      proposal.show(result,{project:entry.project,target:test?{spec,test}:null});proposal.sync(true);reviews.push(proposal);proposals.append(proposal.root)
+      try {
+        const result=await call('ai_adjust',{request:{id:activeId,project:entry.project,spec,test,skillPath:null,
+          reportId:entry.report.reportId,analysisId:value.analysisId,explorationNotes:notes.input.value,
+          instruction:instruction.input.value.trim() || '结合 qa-only 实际探索记录评审此轮失败并迭代用例；保留原业务预期，真实产品失败和缺失证据保留待确认。',
+          sourceOverride:runner.getOverride(spec)?.updated || null}})
+        if(cancelled)break
+        const proposal=createProposal({runner,mode:'adjust',rerun:runner.rerun,
+          onOverlay:value=>runner.setOverride(value.specPath,value),hasOverlay:spec=>Boolean(runner.getOverride(spec)),onBusy})
+        proposal.show(result,{project:entry.project,target:test?{spec,test}:null});proposal.sync(true);reviews.push(proposal);proposals.append(proposal.root)
+      } catch(error) {
+        if(cancelled)break
+        generationFailures.set(`revision:${spec}`,String(error))
+        proposals.append(el('p','form-notice bad qa-revision-error',`原用例修订未生成：${spec}；${error}`))
+      }
     }
   }
 
@@ -113,7 +153,7 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     if(busy || runner.getContext().running&&!duringRoundReview || runner.getContext().pageBusy || !entry.report?.reportId || !sources.length)return
     const selected=[...scope.querySelectorAll('input:checked')].map(input=>input.value)
     const specs=(selected.length?selected:sources.map(item=>item.path)).slice(0,10)
-    root.open=true;busy=true;cancelled=false;onBusy(true);sync();newCases.replaceChildren();newReviews.length=0;proposals.replaceChildren();reviews.length=0
+    root.open=true;busy=true;cancelled=false;onBusy(true);sync();newCases.replaceChildren();newReviews.length=0;proposals.replaceChildren();reviews.length=0;generationFailures.clear();failureEvidence.clear()
     const unsubscribe=subscriptions()
     try {
       activeId=runRequestId();qaStatus.set('qa-only 正在分析本轮报告并选择只读观察点…')
@@ -124,7 +164,7 @@ export function createRoundIteration({ entry, runner, onBusy }) {
       showAnalysis(value)
       await generateNewCases(value)
       await reviseFailedCases(value)
-      if(!cancelled)qaStatus.set(`已生成 ${value.records.length} 条探索记录、${value.testPoints.length} 个测试点、${newReviews.length} 份新用例和 ${reviews.length} 份迭代草案。审阅后保存或叠加，再运行调整版本。`,'ok')
+      if(!cancelled)showCompletion(value)
     } catch(error){qaStatus.set(cancelled?'AI 探索已取消；已取得的证据保留。':String(error),'bad')}
     finally {unsubscribe();busy=false;activeId='';onBusy(false);sync()}
   }

@@ -27,7 +27,16 @@ export function validateProjectLayout(files, layout) {
     validateCasePath(file.path)
     let ast
     try { ast = parseAst(file.content) }
-    catch { throw new Error(`用例脚本 JavaScript 语法无效：${file.path}`) }
+    catch (error) {
+      const offset=Number.isInteger(error.pos)?Math.min(Math.max(error.pos,0),file.content.length):null
+      const before=offset==null?'':file.content.slice(0,offset)
+      const line=offset==null?null:before.split(/\r\n|\r|\n/).length
+      const column=offset==null?null:before.length-Math.max(before.lastIndexOf('\n'),before.lastIndexOf('\r'))
+      const diagnostic={path:file.path,line,column,message:error.message || 'JavaScript 解析失败'}
+      const failure=new Error(`用例脚本 JavaScript 语法无效：${file.path}${line==null?'':`；第 ${line} 行，第 ${column} 列`}；${diagnostic.message}`)
+      failure.diagnostic=diagnostic
+      throw failure
+    }
     const registrations = new Set()
     function register(statements) {
       for (const statement of statements) {

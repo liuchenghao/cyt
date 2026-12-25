@@ -431,6 +431,13 @@ are generated automatically as drafts; up to ten captured failed scripts also re
 Native parser validation runs before approval. Page scripts and existing-file replacement are
 rejected for new cases. Review and **应用用例修改** saves a new file; project refresh selects it
 for a later run while retaining historical scopes. Existing-case revisions remain memory overlays.
+New-case JavaScript errors include line/column and the parser message. A single format/structure
+repair receives the exact rejected response and source as data; incomplete output is never saved as
+an executable script. If repair still fails, both attempts are retained under a fresh
+`reports/qa-generation-<id>/generation-failure.json` directory and linked from the failed case card.
+One failed case does not cancel remaining candidates or failed-case revisions. **重试此用例**
+regenerates only that case, using the retained analysis; exploration and other cases stay intact.
+Run/round status messages appear in the footer, replacing the static WebView note.
 The observation workflow currently supports held WebViews and read-only inspection, with no
 automatic click exploration, fixture reset or exact replay.
 

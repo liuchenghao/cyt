@@ -2,6 +2,8 @@
 
 .workspace { min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 .main { height: 100%; }
+.runner-status-footer { min-height: 20px; min-width: 0; max-height: 72px; overflow: auto; }
+.runner-status-footer > .banner { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .workspace-nav { display: grid; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
 .workspace-nav button { text-align: left; border-color: transparent; color: var(--muted); padding: 0 10px; }
 .workspace-nav button.active { background: rgba(174, 184, 240, 0.1); color: var(--ink); }
