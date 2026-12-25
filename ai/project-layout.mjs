@@ -10,7 +10,8 @@ export function projectOutputLayout(value = 'batch') {
   return value
 }
 
-export function projectLayoutGuidance(layout) {
+export function projectLayoutGuidance(layout, { allowMultipleCases = false } = {}) {
+  if (layout === 'case-per-file' && allowMultipleCases) return '探索生成允许同一脚本包含多条静态 it/test/specify 用例，每条保留完整前置步骤、必要钩子和全部断言。按功能类别保存为 cypress/e2e/<类别>/<脚本名>.cy.js，目录和文件名使用小写字母、数字、短横线，不能使用 Windows 保留名。脚本至少包含一条用例，可独立运行，不依赖用例执行顺序，不使用 skip/only、动态循环或函数注册用例，不 import 其他脚本。'
   return layout === 'case-per-file'
     ? '输出方式：每个用例一个脚本，每类用例一个目录。按功能类别（如 login、register、home）组织为 cypress/e2e/<类别>/<用例名>.cy.js；目录和文件名使用小写字母、数字、短横线，不能使用 Windows 保留名。每个脚本必须只有一条 it/test/specify 用例，保留该用例完整的前置步骤、必要钩子和全部断言，使每个脚本可独立运行。不要用 skip/only、动态循环或函数注册多条用例，不要依赖其他用例的执行顺序，不要 import 其他脚本或用删除断言减少用例数量。'
     : ''
@@ -21,7 +22,7 @@ export function validateCasePath(filePath) {
   if (!match || deviceName.test(match[1]) || deviceName.test(match[2])) throw new Error(`分类用例路径无效：${filePath}；每类用例一个目录，路径须为 cypress/e2e/<类别>/<用例名>.cy.js`)
 }
 
-export function validateProjectLayout(files, layout) {
+export function validateProjectLayout(files, layout, { allowMultipleCases = false } = {}) {
   if (projectOutputLayout(layout) !== 'case-per-file') return
   for (const file of files) {
     validateCasePath(file.path)
@@ -76,6 +77,7 @@ export function validateProjectLayout(files, layout) {
         else if (value && typeof value.type === 'string') pending.push(value)
       }
     }
-    if (cases !== 1) throw new Error(`每个用例脚本必须只有一条用例：${file.path} 当前有 ${cases} 条；请拆分为独立脚本并保留钩子与断言`)
+    if (allowMultipleCases && cases === 0) throw new Error(`探索用例脚本至少需要一条静态用例：${file.path}`)
+    if (!allowMultipleCases && cases !== 1) throw new Error(`每个用例脚本必须只有一条用例：${file.path} 当前有 ${cases} 条；请拆分为独立脚本并保留钩子与断言`)
   }
 }

@@ -139,3 +139,36 @@ test('persistent invalid QA output retains both attempts as evidence without sav
   assert.equal(record.error.diagnostic.line,3)
   assert.equal(fs.readFileSync(file.path,'utf8'),file.content)
 })
+
+test('exploration generation and reviewed application accept multiple static cases, while ordinary generation keeps its single-case rule',async t=>{
+  const f=setup(t)
+  const analysis=await f.controller.dispatch('ai_qa_explore',f.request)
+  const spec='cypress/e2e/account/exploration-cases.cy.js'
+  const multiple=f.source+"\nit('入口可见',()=>{cy.visit('/');cy.get('#login').should('be.visible')})"
+  const prompts=[]
+  f.controller.createSession=async()=>({messages:[],subscribe(){return()=>{}},setActiveToolsByName(){},dispose(){},abort(){},
+    async prompt(value){prompts.push(value);this.messages.push({role:'assistant',stopReason:'stop'})},
+    getLastAssistantText(){return JSON.stringify({summary:'探索用例草案',specPath:spec,updated:multiple,pageScript:''})}})
+  const result=await f.controller.dispatch('ai_qa_generate',{id:'multi-qa',project:f.root,analysisId:analysis.analysisId,testPointId:'TP-1',spec})
+  assert.equal(prompts.length,1,'multiple cases must not trigger a repair request')
+  assert.match(prompts[0],/允许.*多条/)
+  assert.doesNotMatch(prompts[0],/单条 it|每个脚本必须只有一条/)
+  assert.equal(fs.existsSync(path.join(f.root,spec)),false)
+  f.controller.proposals.apply({project:f.root,proposalId:result.proposalId})
+  assert.equal(fs.readFileSync(path.join(f.root,spec),'utf8'),multiple)
+  assert.equal(fs.readFileSync(path.join(f.root,f.spec),'utf8'),f.source)
+  await assert.rejects(f.controller.dispatch('ai_generate',{id:'normal-multi',project:f.root,spec,instruction:'生成用例',sources:['manual'],manualText:'登录入口测试',allowMultipleCases:true}),/每个用例脚本必须只有一条/)
+  assert.equal(fs.readFileSync(path.join(f.root,spec),'utf8'),multiple)
+
+  const report=f.controller.reports.write({project:f.root,round:2,deferPostReview:true,summary:{passed:2,failed:0,cancelled:false,tests:[]},
+    evidence:{specs:[{path:spec,content:multiple}],events:[]}})
+  f.controller.createSession=async()=>({messages:[],subscribe(){return()=>{}},setActiveToolsByName(){},dispose(){},abort(){},
+    async prompt(){this.messages.push({role:'assistant',stopReason:'stop'})},
+    getLastAssistantText(){return JSON.stringify({summary:'保留探索用例',records:[],testPoints:[]})}})
+  const nextAnalysis=await f.controller.dispatch('ai_qa_explore',{id:'multi-analysis',project:f.root,reportId:report.reportId,specs:[spec]})
+  f.controller.createSession=async()=>({messages:[],subscribe(){return()=>{}},setActiveToolsByName(){},dispose(){},abort(){},
+    async prompt(value){prompts.push(value);this.messages.push({role:'assistant',stopReason:'stop'})},
+    getLastAssistantText(){return JSON.stringify({summary:'保留多条探索用例',specPath:spec,updated:multiple,pageScript:''})}})
+  const revision=await f.controller.dispatch('ai_adjust',{id:'multi-revision',project:f.root,spec,instruction:'结合探索评审',reportId:report.reportId,analysisId:nextAnalysis.analysisId,skillPath:null})
+  assert.equal(revision.updated,multiple,'QA iteration must retain previously generated multiple cases')
+})

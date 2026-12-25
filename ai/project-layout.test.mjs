@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { GeneratedProjectStore } from './projects.mjs'
 import { AiController } from './controller.mjs'
+import { validateProjectLayout } from './project-layout.mjs'
 
 const oneCase = name => `describe('登录',()=>{beforeEach(()=>{cy.visit('/login')});it('${name}',()=>{cy.get('h1').should('exist')})})`
 const draft = {projectName:'classified-cases',summary:'按功能类别组织',files:[
@@ -80,6 +81,19 @@ test('single-case validation rejects dynamic registration, imports and case alia
     'new Function("it(1)");it("visible",()=>{})',
   ]) assert.throws(()=>store.add(JSON.stringify({...draft,files:[{path:draft.files[0].path,content}]}),metadata),/不允许|静态/)
   assert.equal(store.projects.size,0)
+})
+
+test('exploration count exception retains syntax, category and static case validation',()=>{
+  const options={allowMultipleCases:true},filePath='cypress/e2e/login/exploration.cy.js'
+  assert.doesNotThrow(()=>validateProjectLayout([{path:filePath,content:oneCase('one')+'\n'+oneCase('two')}],'case-per-file',options))
+  assert.throws(()=>validateProjectLayout([{path:filePath,content:oneCase('one')+'\n'+oneCase('two')}],'case-per-file'),/必须只有一条/)
+  for(const [path,content,expected] of [
+    [filePath,'describe("empty",()=>{})',/至少需要一条/],
+    [filePath,'it("broken",()=>{',/JavaScript 语法无效/],
+    ['cypress/e2e/exploration.cy.js',oneCase('one'),/分类用例路径无效/],
+    [filePath,'it.only("one",()=>{});it("two",()=>{})',/skip\/only/],
+    [filePath,'for(const n of [1,2])it("case",()=>{})',/动态注册/],
+  ])assert.throws(()=>validateProjectLayout([{path,content}],'case-per-file',options),expected)
 })
 
 test('the existing batch mode remains compatible with multiple cases per script',()=>{

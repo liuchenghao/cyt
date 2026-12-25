@@ -425,8 +425,12 @@ Each analysis writes a fresh `reports/qa-<id>/` directory containing `observatio
 `qa-analysis.json`, `qa-analysis.md` and a `qa-only-skill.md` snapshot. The panel displays records,
 candidate points, new-case proposals and revisions above the collapsed original source. Previous
 round analyses are included as reference data for subsequent analysis; they remain unverified.
-`ai_qa_generate({id,project,analysisId,testPointId,spec})` generates one static case at a new
-categorized path from a registered candidate point. All candidate points per analysis (up to ten)
+`ai_qa_generate({id,project,analysisId,testPointId,spec})` generates a script at a new categorized
+path from a registered candidate point. Exploration scripts may contain multiple related static
+cases; the same exception applies to revisions backed by a registered QA analysis. Both proposal
+creation and reviewed application retain syntax, categorized path and static registration checks,
+reject empty scripts and skip/only. Ordinary generation still requires one case per script.
+All candidate points per analysis (up to ten)
 are generated automatically as drafts; up to ten captured failed scripts also receive revision drafts.
 Native parser validation runs before approval. Page scripts and existing-file replacement are
 rejected for new cases. Review and **应用用例修改** saves a new file; project refresh selects it
