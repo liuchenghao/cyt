@@ -7,9 +7,33 @@ use std::{collections::HashMap, sync::OnceLock};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Api {
+    type_keys: HashMap<String, String>,
     commands: HashMap<String, Command>,
     assertions: HashMap<String, HashMap<String, Value>>,
     assertion_aliases: HashMap<String, String>,
+}
+
+// Use the same tokenization for preflight and dispatch. Keep literal runs intact,
+// including Unicode, and distinguish them from named keyboard actions.
+pub(crate) fn type_keys(mut text: &str) -> Result<Value, String> {
+    if text.is_empty() {
+        return Err("type 不能输入空字符串，清空请使用 clear".into());
+    }
+    let mut keys = Vec::new();
+    while let Some((literal, rest)) = text.split_once('{') {
+        if !literal.is_empty() {
+            keys.push(Value::from(literal));
+        }
+        let (token, tail) = rest.split_once('}').ok_or("type 特殊键缺少结束符 }，输入左花括号用 {{}")?;
+        let key = api().type_keys.get(&token.to_ascii_lowercase())
+            .ok_or_else(|| format!("type 不支持特殊键 {{{token}}}"))?;
+        keys.push(serde_json::json!({"key": key}));
+        text = tail;
+    }
+    if !text.is_empty() {
+        keys.push(Value::from(text));
+    }
+    Ok(Value::Array(keys))
 }
 
 #[derive(Deserialize)]
@@ -212,10 +236,7 @@ fn next_subject(
             _ => return Err("仅支持 invoke('text')、invoke('val')、invoke('val', value) 与 invoke('attr', name)".into()),
         },
         "type" => {
-            let text = args[0].strip_suffix("{enter}").unwrap_or(&args[0]);
-            if text.split('{').skip(1).any(|s| s.contains('}')) {
-                return Err("type 特殊键仅支持末尾一次 {enter}".into());
-            }
+            type_keys(&args[0])?;
         }
         "intercept" if proposal => check_response(&args[2])?,
         _ => (),
@@ -356,7 +377,10 @@ mod tests {
             ("cy.get('a').click({multiple:true})", "multiple"),
             ("cy.get('a',{force:false})", "force"),
             ("cy.get('a',{timeout:-1})", "timeout"),
-            ("cy.get('a').type('{esc}')", "type"),
+            ("cy.get('input').type('')", "clear"),
+            ("cy.get('input').type('x{esc}{tab}')", "{tab}"),
+            ("cy.get('input').type('x{enter')", "结束符"),
+            ("cy.get('input').type('x',{force:true})", "force"),
             ("cy.location('pathname').should('be.visible')", "page"),
             (
                 "cy.getCookie('id').should('have.property','secure',true)",

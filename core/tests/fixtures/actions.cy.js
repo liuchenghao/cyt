@@ -1,0 +1,51 @@
+beforeEach(() => { cy.visit('/') })
+it('wait for overlay and moving target', () => {
+  cy.get('#start').click()
+  cy.get('#covered').click().should('have.text','clicked')
+  cy.get('#moving').click().should('have.text','240px')
+})
+it('click nested target then remove once', () => {
+  cy.get('#parent').click()
+  cy.get('#once').click()
+  cy.get('#once').should('not.exist')
+  cy.get('#result').should('have.text','mousedown:child;mouseup:child;click:child;1')
+})
+it('force explicitly bypasses cover', () => {
+  cy.get('#covered').click({force:true}).should('have.text','clicked')
+})
+it('keyboard order, cancellation and change on blur', () => {
+  cy.get('#keys').type('xya').should('have.value','a')
+  cy.get('#result').should('have.text','focus:keys;keydown:x;keyup:x;keydown:y;keypress:y;beforeinput:keys;keyup:y;keydown:a;keypress:a;beforeinput:keys;input:keys;keyup:a;')
+  cy.get('#keys').type('bcde{esc}').blur().should('have.value','abc')
+  cy.get('#result').should('match','keydown:Escape;keyup:Escape;change:keys;blur:keys;$')
+})
+it('cursor, unicode, deletion and implicit submission', () => {
+  cy.get('#name').type('stale').clear().type('A🙂{backspace}da{home}{rightarrow}b{leftarrow}{del}{end}{enter}')
+  cy.get('#result').should('have.text','Ada')
+  cy.get('textarea').type('old{selectall}中{enter}文{{}').should('have.value','中\n文{')
+})
+it('selection changes only once', () => {
+  cy.get('select').select('B').select('b').should('have.value','b')
+  cy.get('#result').should('have.text','inputchange')
+})
+it('re-query replacement before dispatch', () => {
+  cy.get('#replace').click()
+  cy.get('#later').click().should('have.text','42')
+})
+it('decimal value and plain text editing', () => {
+  cy.get('#amount').type('1.25').should('have.value','1.25')
+  cy.get('[contenteditable]').type('{selectAll}b{moveToStart}a{moveToEnd}c').should('have.text','abc')
+})
+it('respect cancelled and page-handled enter', () => {
+  cy.get('#cancel').type('x{enter}')
+  cy.get('#result').should('be.empty')
+  cy.get('#handled').type('y{enter}')
+  cy.get('#result').should('have.text','changesubmit')
+})
+it('covered', () => { cy.get('#covered').click({timeout:120}).should('exist') })
+it('disabled', () => { cy.get('#disabled').should('be.disabled').click({timeout:120}) })
+it('readonly', () => { cy.get('#ro').type('abc',{timeout:120}).should('exist') })
+it('pointer', () => { cy.get('#none').click({timeout:120}).should('exist') })
+it('multiple', () => { cy.get('button').click().should('exist') })
+it('detached', () => { cy.get('#detach').click().should('exist') })
+it('disabled option', () => { cy.get('select').select('C',{timeout:120}).should('exist') })

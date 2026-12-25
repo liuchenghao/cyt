@@ -165,13 +165,7 @@ fn named_static_responses_reach_the_browser_and_preserve_real_failures() {
 
 #[test]
 fn dom_queries_and_yielded_values_in_browsers() {
-    struct Fixture(PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-    let root = Fixture(std::env::temp_dir().join(format!("ttt-dom-{}-{}", std::process::id(), free_port().unwrap())));
-    std::fs::create_dir_all(root.0.join("cypress/e2e")).unwrap();
-    std::fs::write(root.0.join("index.html"), r#"<!doctype html><html><body>
+    let html = r#"<!doctype html><html><body>
         <a href="/other">Open</a>
         <main class="box"><section class="box" id="inner">
           <a href="/detail" data-empty=""><span>Open</span></a>
@@ -179,7 +173,7 @@ fn dom_queries_and_yielded_values_in_browsers() {
           <input id="name" oninput="this.dataset.changed='yes'"><input type="hidden"><div hidden>Hidden</div>
           <p data-label="x,y"> padded </p><aside><i></i></aside>
           <button data-state="idle" onclick="this.textContent=String(+this.textContent+1);setTimeout(()=>this.dataset.state='ready',180)">0</button>
-        </section></main></body></html>"#).unwrap();
+        </section></main></body></html>"#;
     let source = r#"
         beforeEach(()=>{cy.visit('/')})
         it('scope and ancestors',()=>{
@@ -234,7 +228,50 @@ fn dom_queries_and_yielded_values_in_browsers() {
         it('invalid selector cannot prove absence',()=>{cy.get('[').should('not.exist',{timeout:50})})
         it('invalid filter with no siblings',()=>{cy.get('li').last().next('[').should('not.exist')})
     "#;
-    assert_eq!(crate::validate_spec(source).unwrap().len(), 8);
+    run_dom_fixture(html, source, 4, &["属性不存在", "/other", "", ""]);
+}
+
+#[test]
+fn lost_response_does_not_replay_action_or_prove_absence() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut calls = 0;
+    let mut session = super::ChromeSession::from_script(
+        Box::new(move |_| {
+            calls += 1;
+            match calls {
+                1 => Ok(serde_json::Value::Null),
+                2 => Err("execution context destroyed during navigation".into()),
+                _ => panic!("结果未知时不能重复派发动作"),
+            }
+        }),
+        Arc::clone(&stop), Arc::new(Mutex::new(None)),
+    );
+    let button = super::Subject::Element(super::Locator::css("button".into()));
+    assert!(session.query(&button).is_err());
+    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false };
+    let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT);
+    assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
+}
+
+#[test]
+fn interactions_in_browsers() {
+    run_dom_fixture(
+        include_str!("../../tests/fixtures/actions.html"),
+        include_str!("../../tests/fixtures/actions.cy.js"),
+        9,
+        &["遮挡", "禁用", "只读", "pointer-events", "单个元素", "脱离 DOM", "选项被禁用"],
+    );
+}
+
+fn run_dom_fixture(html: &str, source: &str, passes: usize, errors: &[&str]) {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let root = Fixture(std::env::temp_dir().join(format!("ttt-dom-{}-{}", std::process::id(), free_port().unwrap())));
+    std::fs::create_dir_all(root.0.join("cypress/e2e")).unwrap();
+    assert_eq!(crate::validate_spec(source).unwrap().len(), passes + errors.len());
+    std::fs::write(root.0.join("index.html"), html).unwrap();
     std::fs::write(root.0.join("cypress/e2e/dom.cy.js"), source).unwrap();
     let mut ran = false;
     for browser in browsers().into_iter().filter(|b| matches!(b.name.as_str(), "chrome" | "firefox")) {
@@ -243,10 +280,15 @@ fn dom_queries_and_yielded_values_in_browsers() {
             headless: true, ignore_certificate_errors: false, viewport: None, base_url: None,
             stop: Arc::new(AtomicBool::new(false)), pid: Arc::new(Mutex::new(None)), page: None, until: None, hold: None,
         }, &|_| {}).unwrap();
-        let statuses: Vec<_> = summary.tests.iter().map(|t| t.status.as_str()).collect();
-        assert_eq!(statuses, ["passed", "passed", "passed", "passed", "failed", "failed", "failed", "failed"], "{}: {summary:?}", browser.name);
-        assert!(summary.tests[4].error.as_deref().unwrap_or_default().contains("属性不存在"));
-        assert!(summary.tests[5].error.as_deref().unwrap_or_default().contains("/other"));
+        assert_eq!(summary.tests.len(), passes + errors.len(), "{}: {summary:?}", browser.name);
+        for result in &summary.tests[..passes] {
+            assert_eq!(result.status, "passed", "{}: {result:?}", browser.name);
+        }
+        for (result, expected) in summary.tests[passes..].iter().zip(errors) {
+            assert_eq!(result.status, "failed", "{}: {result:?}", browser.name);
+            assert!(result.error.as_deref().is_some_and(|e| e.contains(expected)),
+                "{}: {result:?} expected {expected}", browser.name);
+        }
         ran = true;
     }
     assert!(ran, "需要 Chrome 或 Firefox");

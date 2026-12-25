@@ -11,4 +11,6 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 命令的 `note` 中有按参数变化的返回值，优先于默认 `yields`。例如 `its('length')` 返回 `number`；`invoke('text')`、`invoke('val')` 和 `invoke('attr', name)` 读值，`invoke('val', value)` 写值后保留元素。`should` 和 `and` 只传属性名时，`have.attr` 返回文本，`not.have.attr` 返回 `undefined`；附加期望值（包括 `''`）时保留元素。按 `assertionAliases` 归一化断言名后再查对应对象的断言表。
 
+动作按 `actions` 和命令 `note` 核对。`type` 只接受非空文本，特殊键限 `typeKeys` 的键名，格式为 `{键名}`，可与文本混用。`force` 只适用于 `click`。涉及浏览器可信输入、系统弹窗、组合快捷键等超出合成事件的能力，保留原测试点。
+
 缺少等价 API 时，在摘要保留「待支持：测试点、原预期、缺少的 API 或浏览器能力」，与缺少业务证据的「待确认」分开。不要把 mock、页面打开或脚本可解析当作业务验证。

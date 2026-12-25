@@ -1,0 +1,49 @@
+<!doctype html><meta charset="utf-8">
+<style>
+  #covered, #cover {position:fixed; top:8px; right:8px; width:110px; height:40px}
+  #cover {background:gray; z-index:2}
+  #child {display:block; padding:10px}
+  #moving {display:block;position:relative}
+</style>
+<button id="covered" onclick="this.textContent='clicked'">covered</button><div id="cover"></div>
+<button id="start" onclick="setTimeout(()=>document.querySelector('#cover').remove(),240)">release</button>
+<button id="parent"><span id="child">nested</span></button>
+<button id="once" onclick="this.remove();document.querySelector('#result').textContent+='1'">once</button>
+<button id="detach" onmousedown="this.replaceWith(this.cloneNode(true))">detach</button>
+<fieldset disabled><button id="disabled">disabled</button></fieldset>
+<input id="ro" readonly>
+<button id="none" style="pointer-events:none">none</button>
+<button id="moving" onclick="this.textContent=this.style.left">move</button>
+<form onsubmit="event.preventDefault(); document.querySelector('#result').textContent+=this.elements[0].value">
+  <input id="name"><button>send</button>
+</form>
+<form onsubmit="event.preventDefault(); document.querySelector('#result').textContent+='submit'">
+  <input id="cancel" onkeydown="if(event.key==='Enter') event.preventDefault()">
+  <input id="handled" onchange="document.querySelector('#result').textContent+='change'" onkeypress="if(event.key==='Enter'){this.form.requestSubmit();event.preventDefault()}">
+  <button>send</button>
+</form>
+<input id="keys" maxlength="3"><textarea></textarea>
+<input id="amount" type="number"><div contenteditable="true">draft</div>
+<button id="replace" onclick="setTimeout(()=>document.querySelector('#later').outerHTML='<button id=later onclick=this.textContent=42>new</button>',200)">replace</button>
+<button id="later" disabled>old</button>
+<select onchange="document.querySelector('#result').textContent+='change'" oninput="document.querySelector('#result').textContent+='input'">
+  <option>A</option><option value="b">B</option><optgroup disabled><option>C</option></optgroup>
+</select>
+<div id="result"></div>
+<script>
+  const out = document.querySelector('#result')
+  const log = (node, types) => types.forEach(type => node.addEventListener(type, e => {
+    out.textContent += type + ':' + (e.key || e.target.id) + ';'
+    if (type === 'keydown' && e.key === 'x' || type === 'beforeinput' && e.data === 'y') e.preventDefault()
+  }))
+  log(document.querySelector('#keys'), ['focus','keydown','keypress','beforeinput','input','keyup','change','blur'])
+  log(document.querySelector('#parent'), ['mousedown','mouseup','click'])
+  // Deterministic motion on successive measurements, independent of browser startup speed.
+  const moving = document.querySelector('#moving')
+  let left = 0
+  const measure = moving.getBoundingClientRect.bind(moving)
+  moving.getBoundingClientRect = () => {
+    moving.style.left = Math.min(240, left += 20) + 'px'
+    return measure()
+  }
+</script>

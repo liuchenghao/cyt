@@ -110,7 +110,6 @@ pub(super) fn assert_should(
 
 // Re-evaluate the locator on retry, never the preceding click/type/set actions.
 fn judge_dom_value(field: DomField, state: &QueryState, chainer: &str, expected: &str) -> Attempt {
-    if let Some(reason) = &state.reason { return Attempt::Fail(reason.clone()); }
     if matches!(field, DomField::Length) {
         let Ok(n) = expected.parse::<i64>() else { return Attempt::Fail("期望数量不是整数".into()); };
         let ok = match chainer {
@@ -144,9 +143,6 @@ fn judge_dom_value(field: DomField, state: &QueryState, chainer: &str, expected:
 }
 
 pub(super) fn judge(chainer: &str, expected: &str, third: Option<&str>, state: &QueryState) -> Attempt {
-    if let Some(reason) = &state.reason {
-        return Attempt::Fail(reason.clone());
-    }
     if chainer == "have.length" {
         let Ok(wanted) = expected.parse::<i64>() else {
             return Attempt::Fail(format!("期望数量不是数字: {expected}"));
@@ -337,30 +333,6 @@ pub(super) fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt
 
 pub(super) fn has_class(classes: &str, expected: &str) -> bool {
     classes.split_whitespace().any(|item| item == expected)
-}
-
-pub(super) fn accept_present(state: &QueryState) -> Attempt {
-    if let Some(reason) = &state.reason {
-        return Attempt::Fail(reason.clone());
-    }
-    if state.found {
-        Attempt::Done
-    } else {
-        Attempt::Retry("找不到元素".into())
-    }
-}
-
-pub(super) fn accept_visible(state: &QueryState) -> Attempt {
-    if let Some(reason) = &state.reason {
-        return Attempt::Fail(reason.clone());
-    }
-    if state.found && state.visible {
-        Attempt::Done
-    } else if state.found {
-        Attempt::Retry("元素不可见".into())
-    } else {
-        Attempt::Retry("找不到元素".into())
-    }
 }
 
 pub(super) fn failure_reason(chainer: &str, expected: &str, third: &str, state: &QueryState) -> String {

@@ -1,10 +1,34 @@
 // Embedded by cdp.rs in the same page expression for WebView, CDP and BiDi.
+function textOf(el) { return el.innerText || el.textContent || '' }
+
+function disabled(el) {
+  return el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true'
+}
+
 function visible(el) {
-  if (!el) return false
+  if (!el?.isConnected) return false
   const style = getComputedStyle(el)
-  if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false
+  if (style.display === 'none' || style.visibility !== 'visible') return false
+  for (let node = el; node; node = node.parentElement) {
+    if (Number(getComputedStyle(node).opacity) === 0) return false
+  }
   const rect = el.getBoundingClientRect()
   return rect.width > 0 && rect.height > 0
+}
+
+function readState(nodes, attr) {
+  const el = nodes[0]
+  return {
+    found: !!el, visible: nodes.some(visible), length: nodes.length,
+    text: el ? textOf(el).trim() : '',
+    collectionText: nodes.map(node => node.textContent || '').join(''),
+    value: el && 'value' in el ? String(el.value) : '',
+    disabled: !!el && disabled(el), checked: !!el?.checked,
+    classes: el ? [...el.classList].join(' ') : '',
+    empty: nodes.some(node => node.matches(':empty')),
+    attr: el && attr ? el.getAttribute(attr) ?? '' : '',
+    attrFound: !!(el && attr && el.hasAttribute(attr)),
+  }
 }
 
 function cssOf(selector) {

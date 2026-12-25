@@ -262,13 +262,20 @@ The bundled [API manifest](../.agents/skills/runner-api/references/api.json) is 
 Update the manifest, implementation and behavior tests together, then rebuild both runtimes.
 `args` lists positional slots (`min` defaults to their count); `from` constrains the previous
 subject, `yields` sets the next one, and assertion arity excludes the assertion name.
-Manifest v2 uses `note` for argument-dependent results. DOM traversals are replayed in
+Manifest v3 uses `note` for argument-dependent results. DOM traversals are replayed in
 chain order when checking an assertion; earlier actions are not replayed. `its('length')`
 yields a number, including zero. `invoke('text')` reads concatenated text, `invoke('val')`
 and `invoke('attr', name)` read the first match, and `invoke('val', value)` sets the
 collection without dispatching input/change. `have.attr` with only a name yields text;
 the negated form yields undefined. Supplying a comparison value, even `''`, preserves
 the element subject. Test missing attributes with `be.undefined` after `invoke('attr', name)`.
+
+`actions` describes the single-target rule. Preflight and dispatch share `typeKeys`;
+use `type('{selectall}Ada')` to replace text, `clear()` for empty text and `blur()`
+to commit an edit. Ordinary clicks retry while the target is disabled, covered or
+moving. `force` is click-only. The runner retries only an explicit pre-dispatch block;
+a lost action response is a failure with an unknown outcome. Check evidence before
+submitting again. DOM events are synthetic, not trusted OS input.
 
 Only portable commands are eligible for drafts. Missing capabilities belong in the summary
 as 待支持, with the test point, expectation and missing API. This is distinct from missing evidence.

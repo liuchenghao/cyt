@@ -139,7 +139,8 @@ fn note_hit(route: &mut Route, url: &str, body: &str) {
     route.last_body = body.to_string();
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct QueryState {
     pub found: bool,
     pub visible: bool,
@@ -153,7 +154,6 @@ pub(crate) struct QueryState {
     pub attr: String,
     pub attr_found: bool,
     pub length: i64,
-    pub reason: Option<String>,
 }
 
 pub(crate) struct ChromeSession {
@@ -443,11 +443,21 @@ impl ChromeSession {
     }
 
     pub(crate) fn query(&mut self, subject: &Subject) -> Result<QueryState, String> {
-        self.eval_state(subject, "query", "")
+        let value = self.eval(&dom_script(subject, "return readState(nodes, spec.attr)")?)?;
+        serde_json::from_value(value).map_err(|err| format!("无法确认查询结果：{err}"))
     }
 
-    pub(crate) fn act(&mut self, subject: &Subject, action: &str, extra: &str) -> Result<QueryState, String> {
-        self.eval_state(subject, action, extra)
+    pub(crate) fn act(
+        &mut self, subject: &Subject, action: &Value, previous: Option<[f64; 2]>,
+    ) -> Result<ActionResult, String> {
+        let actions = include_str!("dom-actions.js");
+        let keys = if action["name"] == "type" || action["name"] == "clear" {
+            include_str!("dom-keyboard.js")
+        } else { "" };
+        let previous = json!(previous);
+        let body = format!("{actions}\n{keys}\nreturn perform(nodes, {action}, {previous})");
+        let result = self.eval(&dom_script(subject, &body)?)?;
+        serde_json::from_value(result).map_err(|err| format!("无法确认动作结果：{err}"))
     }
 
     fn wait_ready(&mut self) -> Result<(), String> {
@@ -544,14 +554,6 @@ impl ChromeSession {
             }
             thread::sleep(Duration::from_millis(40));
         }
-    }
-
-    fn eval_state(&mut self, subject: &Subject, action: &str, extra: &str) -> Result<QueryState, String> {
-        let Subject::Element(locator) = subject else {
-            return Err("这个命令需要元素".into());
-        };
-        let value = self.eval(&script(locator, action, extra))?;
-        Ok(state_from(&value))
     }
 
     fn eval(&mut self, expression: &str) -> Result<Value, String> {
@@ -1275,154 +1277,21 @@ fn transient(err: &str) -> bool {
         || text.contains("未能完成")
 }
 
-fn script(locator: &Locator, action: &str, extra: &str) -> String {
-    let spec = serde_json::to_string(locator).unwrap_or_else(|_| "{}".into());
+#[derive(serde::Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(crate) enum ActionResult {
+    Done,
+    Retry { reason: String, point: Option<[f64; 2]> },
+    Failed { reason: String },
+}
+
+fn dom_script(subject: &Subject, body: &str) -> Result<String, String> {
+    let Subject::Element(locator) = subject else {
+        return Err("这个命令需要元素".into());
+    };
+    let spec = serde_json::to_string(locator).map_err(|err| err.to_string())?;
     let query = include_str!("dom-query.js");
-    let action = serde_json::to_string(action).unwrap_or_else(|_| "\"query\"".into());
-    let extra = serde_json::to_string(extra).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        r#"(function() {{
-  const spec = {spec};
-  const action = {action};
-  const extra = {extra};
-  function textOf(el) {{ return (el.innerText || el.textContent || ''); }}
-  {query}
-  const nodes = locate(spec);
-  const el = nodes[0] || null;
-  const matchCount = nodes.length;
-  function pack(reason) {{
-    const attrFound = !!(el && spec.attr && el.hasAttribute(spec.attr));
-    return {{
-      found: !!el,
-      visible: action === 'query' ? nodes.some(visible) : visible(el),
-      text: el ? textOf(el).trim() : '',
-      collectionText: nodes.map(node => node.textContent || '').join(''),
-      value: el && ('value' in el) ? String(el.value) : '',
-      disabled: !!(el && (el.disabled || el.getAttribute('aria-disabled') === 'true')),
-      checked: !!(el && el.checked),
-      classes: el && el.classList ? [...el.classList].join(' ') : '',
-      empty: nodes.some(node => node.matches(':empty')),
-      attr: attrFound ? String(el.getAttribute(spec.attr) ?? '') : '',
-      attrFound,
-      length: matchCount,
-      reason
-    }};
-  }}
-  function writeValue(node, next, typed) {{
-    if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {{
-      const proto = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (desc && desc.set) desc.set.call(node, next); else node.value = next;
-      node.dispatchEvent(new InputEvent('input', {{ bubbles:true, data:typed, inputType: typed ? 'insertText' : 'deleteContentBackward' }}));
-      node.dispatchEvent(new Event('change', {{ bubbles:true }}));
-      return;
-    }}
-    node.textContent = next;
-    node.dispatchEvent(new InputEvent('input', {{ bubbles:true }}));
-  }}
-  if (action === 'query') return pack(null);
-  if (action === 'set') {{
-    // jQuery val(value) sets the collection without focusing or firing input/change.
-    if (!nodes.every(node => node.matches('input:not([type=file]), textarea, select:not([multiple])'))) {{
-      return pack('val 写入仅支持普通输入框、文本域和单选下拉框');
-    }}
-    for (const node of nodes) node.value = extra;
-    return pack(null);
-  }}
-  if (!el || (!visible(el) && action !== 'force')) return pack(null);
-  if (action === 'force') {{
-    const opts = {{ bubbles: true, cancelable: true, view: window }};
-    el.dispatchEvent(new MouseEvent('mousedown', opts));
-    el.dispatchEvent(new MouseEvent('mouseup', opts));
-    el.dispatchEvent(new MouseEvent('click', opts));
-    return pack(null);
-  }}
-  if (action === 'click') {{ el.click(); return pack(null); }}
-  if (action === 'dblclick') {{
-    el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
-    el.dispatchEvent(new MouseEvent('click', {{ bubbles:true }}));
-    el.dispatchEvent(new MouseEvent('dblclick', {{ bubbles:true }}));
-    return pack(null);
-  }}
-  if (action === 'rightclick') {{
-    el.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles:true, button:2, cancelable:true }}));
-    return pack(null);
-  }}
-  if (action === 'check' || action === 'uncheck') {{
-    if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return pack('元素不能勾选');
-    const want = action === 'check';
-    if (el.checked !== want) el.click();
-    return pack(el.checked === want ? null : '勾选状态没有改变');
-  }}
-  if (action === 'select') {{
-    if (!(el instanceof HTMLSelectElement)) return pack('元素不是 select');
-    const option = [...el.options].find((item) => item.value === extra) || [...el.options].find((item) => textOf(item).trim() === extra);
-    if (!option) return pack('没有这个选项');
-    el.value = option.value;
-    el.dispatchEvent(new Event('input', {{ bubbles:true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles:true }}));
-    return pack(null);
-  }}
-  if (action === 'focus') {{
-    if (el === document.body) return pack(null);
-    el.focus();
-    return pack(document.activeElement === el ? null : '元素不能获得焦点');
-  }}
-  if (action === 'blur') {{
-    el.dispatchEvent(new FocusEvent('blur', {{ bubbles: false }}));
-    if (document.activeElement === el) el.blur();
-    return pack(null);
-  }}
-  if (action === 'scroll') {{ el.scrollIntoView({{ block:'center', inline:'center' }}); return pack(null); }}
-  if (action === 'submit') {{
-    const form = el instanceof HTMLFormElement ? el : el.form;
-    if (!form) return pack('元素不在表单里');
-    if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
-    return pack(null);
-  }}
-  if (action === 'clear') {{
-    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
-    el.focus();
-    writeValue(el, '', '');
-    return pack(null);
-  }}
-  if (action === 'input' || action === 'change') {{
-    el.dispatchEvent(new Event(action, {{ bubbles: true }}));
-    return pack(null);
-  }}
-  // trigger 支持的鼠标类事件：element-ui 的 el-tooltip 靠 mouseenter/mouseover 拉起 popper
-  const mouseActions = ['mouseenter', 'mouseleave', 'mouseover', 'mouseout', 'mousedown', 'mouseup'];
-  if (mouseActions.includes(action)) {{
-    el.dispatchEvent(new MouseEvent(action, {{ bubbles: true, cancelable: true, view: window }}));
-    return pack(null);
-  }}
-  if (action === 'focus') {{
-    el.focus();
-    el.dispatchEvent(new FocusEvent('focus', {{ bubbles: false }}));
-    return pack(null);
-  }}
-  if (action === 'blur') {{
-    el.dispatchEvent(new FocusEvent('blur', {{ bubbles: false }}));
-    return pack(null);
-  }}
-  if (action === 'type') {{
-    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable)) return pack('元素不能输入');
-    const enter = extra.endsWith('{{enter}}');
-    const typed = enter ? extra.slice(0, -7) : extra;
-    el.focus();
-    const next = (el.isContentEditable ? textOf(el) : String(el.value || '')) + typed;
-    writeValue(el, next, typed);
-    if (enter) {{
-      const key = {{ key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true }};
-      el.dispatchEvent(new KeyboardEvent('keydown', key));
-      el.dispatchEvent(new KeyboardEvent('keypress', key));
-      el.dispatchEvent(new KeyboardEvent('keyup', key));
-    }}
-    return pack(null);
-  }}
-  return pack('不支持的动作');
-}})()"#
-    )
+    Ok(format!("(function() {{\n{query}\nconst spec = {spec};\nconst nodes = locate(spec);\n{body}\n}})()"))
 }
 
 fn split_stub(raw: &str) -> (u16, String, u64) {
@@ -1522,28 +1391,6 @@ fn b64(bytes: &[u8]) -> String {
         out.push('=');
     }
     out
-}
-
-fn state_from(value: &Value) -> QueryState {
-    QueryState {
-        found: value.get("found").and_then(|item| item.as_bool()).unwrap_or(false),
-        visible: value.get("visible").and_then(|item| item.as_bool()).unwrap_or(false),
-        text: value.get("text").and_then(|item| item.as_str()).unwrap_or("").to_string(),
-        collection_text: value["collectionText"].as_str().unwrap_or_default().to_owned(),
-        value: value.get("value").and_then(|item| item.as_str()).unwrap_or("").to_string(),
-        disabled: value.get("disabled").and_then(|item| item.as_bool()).unwrap_or(false),
-        checked: value.get("checked").and_then(|item| item.as_bool()).unwrap_or(false),
-        classes: value.get("classes").and_then(|item| item.as_str()).unwrap_or("").to_string(),
-        empty: value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false),
-        attr: value.get("attr").and_then(|item| item.as_str()).unwrap_or("").to_string(),
-        attr_found: value.get("attrFound").and_then(|item| item.as_bool()).unwrap_or(false),
-        length: value.get("length").and_then(|item| item.as_i64()).unwrap_or(0),
-        reason: value
-            .get("reason")
-            .and_then(|item| item.as_str())
-            .filter(|item| !item.is_empty())
-            .map(str::to_string),
-    }
 }
 
 struct Ws {

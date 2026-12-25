@@ -158,7 +158,7 @@ pub(super) fn apply_call(
             Ok(())
         }
         "invoke" if call.args[0] == "val" && call.args.len() == 2 => {
-            act(session, require_element(subject)?, "set", &call.args[1], stop, false, budget)
+            act(session, require_element(subject)?, "set", &call.args[1], false, stop, budget)
         }
         "invoke" | "its" => {
             let Some(Subject::Element(locator)) = subject.take() else {
@@ -177,9 +177,6 @@ pub(super) fn apply_call(
             };
             *subject = Some(Subject::DomValue(locator, field));
             Ok(())
-        }
-        "trigger" => {
-            act(session, require_element(subject)?, &call.args[0], "", stop, true, budget)
         }
         "viewport" => {
             let width = number_arg(&call.args[0])?;
@@ -220,15 +217,11 @@ pub(super) fn apply_call(
                 wait_found(session, element, stop, budget)
             }
         }
-        "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "focus" | "blur" | "submit" => {
-            let forced = call.method == "click" && call.force;
-            let action = if forced { "force" } else { call.method.as_str() };
-            act(session, require_element(subject)?, action, "", stop, !forced, budget)
+        "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "focus" | "blur" | "submit"
+        | "scrollIntoView" | "select" | "type" | "clear" | "trigger" => {
+            let extra = call.args.first().map(String::as_str).unwrap_or_default();
+            act(session, require_element(subject)?, &call.method, extra, call.force, stop, budget)
         }
-        "scrollIntoView" => act(session, require_element(subject)?, "scroll", "", stop, true, budget),
-        "select" => act(session, require_element(subject)?, "select", &call.args[0], stop, true, budget),
-        "type" => act(session, require_element(subject)?, "type", &call.args[0], stop, true, budget),
-        "clear" => act(session, require_element(subject)?, "clear", "", stop, true, budget),
         "should" | "and" => {
             assert_should(session, require_subject(subject)?, call, stop, base_url, budget)?;
             if crate::runner_api::yields_attribute(&call.args) {
@@ -331,24 +324,46 @@ pub(super) fn wait_found(
     .map(|_| ())
 }
 
-pub(super) fn act(
+fn act(
     session: &mut ChromeSession,
     subject: Subject,
-    action: &str,
+    name: &str,
     extra: &str,
+    force: bool,
     stop: &AtomicBool,
-    require_visible: bool,
     budget: Duration,
 ) -> Result<(), StepError> {
-    let extra = extra.to_string();
-    let name = action.to_string();
+    use crate::cdp::ActionResult;
+    let mut action = json!({ "name": name, "force": force });
+    if name == "type" || name == "clear" {
+        let text = if name == "clear" { "{selectall}{del}" } else { extra };
+        action["keys"] = crate::runner_api::type_keys(text).map_err(StepError::Failed)?;
+    } else {
+        action["extra"] = json!(extra);
+    }
+    // Only an explicit pre-dispatch retry is safe. A lost response (e.g. navigation)
+    // or a node disappearing after an event must never replay the action.
+    let mut previous = None;
     poll(
-        stop,
-        budget,
-        || session.act(&subject, &name, &extra).map_err(classify),
-        if require_visible { accept_visible } else { accept_present },
+        stop, budget,
+        || {
+            let result = match session.act(&subject, &action, previous) {
+                Ok(result) => result,
+                Err(reason) if reason == "已停止" => return Err(StepError::Stopped),
+                Err(reason) => ActionResult::Failed { reason },
+            };
+            if let ActionResult::Retry { point, .. } = &result {
+                previous = *point;
+            }
+            Ok(result)
+        },
+        |result| match result {
+            ActionResult::Done => Attempt::Done,
+            ActionResult::Retry { reason, .. } => Attempt::Retry(reason.clone()),
+            ActionResult::Failed { reason } => Attempt::Fail(reason.clone()),
+        },
     )?;
-    if matches!(action, "click" | "force" | "dblclick" | "rightclick" | "check" | "uncheck" | "select" | "submit") {
+    if matches!(name, "click" | "dblclick" | "rightclick" | "check" | "uncheck" | "select" | "submit") {
         thread::sleep(Duration::from_millis(30));
     }
     Ok(())

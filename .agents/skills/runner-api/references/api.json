@@ -1,5 +1,7 @@
 {
-  "version": 2,
+  "version": 3,
+  "actions": "除 invoke('val', value) 外，动作只对单个元素执行。普通点击、输入、勾选、选项和 trigger 会等待可操作，动作发出后不重试。使用合成 DOM 事件，不支持要求 isTrusted 的交互。",
+  "typeKeys": {"selectall":"selectAll","movetostart":"moveToStart","movetoend":"moveToEnd","backspace":"Backspace","del":"Delete","enter":"Enter","esc":"Escape","leftarrow":"ArrowLeft","rightarrow":"ArrowRight","uparrow":"ArrowUp","downarrow":"ArrowDown","home":"Home","end":"End","{":"{"},
   "staticResponse": "cy.intercept 响应优先直接内联，命名 const 响应只能由静态字面值与已声明常量组成；不要通过函数、展开、getter、计算字段或事后修改构造响应。",
   "syntax": "静态 describe/context、it/test/specify、before/beforeEach/afterEach/after；每例明确断言。只用静态字面值或静态 const。禁止 skip/only、动态注册、命令回调、自定义命令及插件。",
   "browsers": ["webview","chrome","firefox"],
@@ -32,17 +34,17 @@
     "eq": {"args":["整数索引"],"from":"element","yields":"element","options":["timeout"]},
     "first": {"args":[],"from":"element","yields":"element","options":["timeout"]},
     "last": {"args":[],"from":"element","yields":"element","options":["timeout"]},
-    "click": {"args":[],"from":"element","yields":"element","options":["timeout","force"]},
+    "click": {"args":[],"from":"element","yields":"element","options":["timeout","force"],"note":"默认点击中心命中的元素或子元素；force:true 跳过可操作性检查并直接派发给匹配元素，不能用于证明可点击"},
     "dblclick": {"args":[],"from":"element","yields":"element","options":["timeout"]},
     "rightclick": {"args":[],"from":"element","yields":"element","options":["timeout"]},
     "clear": {"args":[],"from":"element","yields":"element","options":["timeout"]},
-    "type": {"args":["text"],"from":"element","yields":"element","options":["timeout"],"note":"特殊键仅支持末尾一次 {enter}"},
+    "type": {"args":["text"],"from":"element","yields":"element","options":["timeout"],"note":"非空文本，可混用 typeKeys 中的 {键名}，大小写不敏感，左花括号用 {{}。面向普通文本框、textarea 和纯文本 contenteditable。上下箭头仅派发按键事件，不模拟系统菜单。"},
     "check": {"args":[],"from":"element","yields":"element","options":["timeout"]},
-    "uncheck": {"args":[],"from":"element","yields":"element","options":["timeout"]},
+    "uncheck": {"args":[],"from":"element","yields":"element","options":["timeout"],"note":"仅复选框"},
     "focus": {"args":[],"from":"element","yields":"element","options":["timeout"]},
-    "blur": {"args":[],"from":"element","yields":"element","options":["timeout"]},
-    "submit": {"args":[],"from":"element","yields":"element","options":["timeout"]},
-    "select": {"args":["单个选项值"],"from":"element","yields":"element","options":["timeout"]},
+    "blur": {"args":[],"from":"element","yields":"element","options":["timeout"],"note":"仅已获得焦点的元素"},
+    "submit": {"args":[],"from":"element","yields":"element","options":["timeout"],"note":"仅 form，直接派发 submit；验证原生表单校验请点击提交按钮"},
+    "select": {"args":["单个选项值或文本"],"from":"element","yields":"element","options":["timeout"],"note":"单选下拉框，优先按值匹配，选项变化才触发 input/change"},
     "scrollIntoView": {"args":[],"from":"element","yields":"element","options":["timeout"]},
     "trigger": {"args":["event"],"from":"element","values":["input","change","mouseenter","mouseleave","mouseover","mouseout","mousedown","mouseup","focus","blur"],"yields":"element","options":["timeout"]},
     "its": {"args":["property"],"values":["length"],"from":"element","yields":"number","options":["timeout"],"note":"仅元素集合长度，可为 0"},
@@ -75,6 +77,7 @@
     "cy.intercept('GET','/items',{statusCode:200,body:[]}).as('items'); cy.visit('/'); cy.wait('@items').should('include','/items')",
     "cy.get('#items').children('li').not('.disabled').its('length').should('be.gt',0)",
     "cy.contains('详情').closest('a').should('have.attr','href').and('include','/detail')",
-    "cy.get('input').invoke('val').should('eq','Ada')"
+    "cy.get('input').invoke('val').should('eq','Ada')",
+    "cy.get('#name').type('{selectall}Ado{backspace}a').blur().should('have.value','Ada')"
   ]
 }
