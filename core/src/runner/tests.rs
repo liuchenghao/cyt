@@ -12,7 +12,7 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false };
+    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
@@ -248,7 +248,7 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false };
+    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None };
     let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT);
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
@@ -263,6 +263,16 @@ fn interactions_in_browsers() {
     );
 }
 
+#[test]
+fn network_exchanges_in_browsers() {
+    run_dom_fixture(
+        include_str!("../../tests/fixtures/network.html"),
+        include_str!("../../tests/fixtures/network.cy.js"),
+        7,
+        &["实际为 405", "不存在", "不满足 eq", "等待 @list 超时", "等待 @post 超时", "网络请求失败"],
+    );
+}
+
 fn run_dom_fixture(html: &str, source: &str, passes: usize, errors: &[&str]) {
     struct Fixture(PathBuf);
     impl Drop for Fixture {
@@ -272,6 +282,7 @@ fn run_dom_fixture(html: &str, source: &str, passes: usize, errors: &[&str]) {
     std::fs::create_dir_all(root.0.join("cypress/e2e")).unwrap();
     assert_eq!(crate::validate_spec(source).unwrap().len(), passes + errors.len());
     std::fs::write(root.0.join("index.html"), html).unwrap();
+    std::fs::write(root.0.join("items.json"), r#"{"rows":[{"id":42}]}"#).unwrap();
     std::fs::write(root.0.join("cypress/e2e/dom.cy.js"), source).unwrap();
     let mut ran = false;
     for browser in browsers().into_iter().filter(|b| matches!(b.name.as_str(), "chrome" | "firefox")) {

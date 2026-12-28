@@ -5,6 +5,8 @@ description: 将已评审测试点编写成 ttt 可运行的静态 Cypress 规�
 
 # 自动化脚本编写
 
+验证真实接口时，在 `visit` 或触发动作前注册两参数 `cy.intercept(method, url).as(name)`，每例或 `beforeEach` 重新注册。按证据用 `cy.wait('@name').its('response.statusCode').should('eq', 200)` 或 JSON 路径核验响应，再断言页面或持久化终态。一次等待消费一条记录，不能为读取同一次响应的不同字段重复等待或重复提交。三参数仅用于明确要求的模拟场景。
+
 从选定证据获取入口、选择器、输入、前置状态和预期；逐点按 `runner-api` 选择可执行步骤。先准备数据或静态拦截，再触发动作，最后断言能区分成功与失败的实际终态。优先等待可观察状态；若需验证真实服务，不用拦截桩替代。
 
 有重复文本时先定位容器再用 `contains(CSS, text)`。直接子项用 `children`，任意后代用 `find`；`closest` 从自身开始，`parents` 返回全部匹配祖先。精确计数用 `should('have.length', n)`，范围用 `its('length').should('be.gt', n)`。读属性后还要点击时，传入完整预期如 `should('have.attr', 'href', '/detail').click()`，或另起元素查询。模拟用户输入优先用 `clear().type(...)`；`invoke('val', value)` 写值不会自动触发事件。

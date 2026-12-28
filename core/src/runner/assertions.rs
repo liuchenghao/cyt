@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 pub(super) fn assert_should(
     session: &mut ChromeSession,
@@ -25,8 +26,14 @@ pub(super) fn assert_should(
     if let Subject::Text(actual) = &subject {
         return judge_yielded(&chainer, &expected, actual).map_err(StepError::Failed);
     }
-    if let Subject::Exchange { url, body } = &subject {
-        return judge_exchange(&chainer, &expected, url, body).map_err(StepError::Failed);
+    if let Subject::Exchange(exchange) = &subject {
+        return judge_exchange(&chainer, &expected, &exchange.url, exchange.request_body.as_deref().unwrap_or_default())
+            .map_err(StepError::Failed);
+    }
+    if let Subject::ExchangeValue { path, value } = &subject {
+        let wanted = call.expected_scalar.clone().unwrap_or_else(|| json!(third.as_ref().unwrap_or(&expected)));
+        return judge_network(path, value.as_ref(), &chainer, &expected, third.is_some(), &wanted)
+            .map_err(StepError::Failed);
     }
     if let Subject::Hits(alias) = &subject {
         // `exist` / `not.exist` 表示拦截是否至少命中过一次；`have.length` 用精确命中次数。
@@ -282,32 +289,44 @@ pub(super) fn leading_int(text: &str) -> Option<i64> {
 }
 
 pub(super) fn judge_exchange(chainer: &str, expected: &str, url: &str, body: &str) -> Result<(), String> {
-    match chainer {
-        "contain" | "include" => {
-            if url.contains(expected) {
-                Ok(())
-            } else {
-                Err(format!("地址是「{url}」，不包含「{expected}」"))
-            }
-        }
-        "not.contain" | "not.include" => {
-            if url.contains(expected) {
-                Err(format!("地址是「{url}」，仍包含「{expected}」"))
-            } else {
-                Ok(())
-            }
-        }
-        "have.property" => {
-            let value = serde_json::from_str::<serde_json::Value>(body)
-                .map_err(|_| format!("请求体不是 JSON：{body}"))?;
-            if value.get(expected).is_some() {
-                Ok(())
-            } else {
-                Err(format!("请求体没有「{expected}」"))
-            }
-        }
-        _ => Err(format!("这次请求不支持断言 {chainer}")),
+    let ok = match chainer {
+        "contain" | "include" => url.contains(expected),
+        "not.contain" | "not.include" => !url.contains(expected),
+        "have.property" => serde_json::from_str::<Value>(body).map_err(|_| "请求体不是可读 JSON")?.get(expected).is_some(),
+        _ => return Err(format!("这次请求不支持断言 {chainer}")),
+    };
+    if ok { Ok(()) } else { Err(format!("网络请求不满足 {chainer}")) }
+}
+
+fn judge_network(path: &str, actual: Option<&Value>, chainer: &str, expected: &str, has_third: bool, wanted: &Value) -> Result<(), String> {
+    let Some(value) = actual else {
+        return match chainer {
+            "be.undefined" | "not.exist" => Ok(()),
+            _ => Err(format!("网络属性 {path} 不存在")),
+        };
+    };
+    let ok = match chainer {
+        "exist" | "not.be.null" => !value.is_null(),
+        "be.null" | "not.exist" => value.is_null(),
+        "be.undefined" => false,
+        "eq" => value == wanted,
+        "not.eq" => value != wanted,
+        "have.property" => value.get(expected).is_some_and(|v| !has_third || v == wanted),
+        "have.length" => value.as_array().is_some_and(|v| Some(v.len() as u64) == wanted.as_u64()),
+        "be.lessThan" | "be.greaterThan" => value.as_f64().zip(wanted.as_f64()).is_some_and(|(n, bound)| {
+            if chainer == "be.lessThan" { n < bound } else { n > bound }
+        }),
+        "include" | "contain" | "not.include" | "not.contain" => value.as_str().is_some_and(|s| {
+            s.contains(expected) != chainer.starts_with("not.")
+        }),
+        _ => return Err(format!("网络属性不支持断言 {chainer}")),
+    };
+    if ok { return Ok(()); }
+    // Do not expose response data, query strings or credentials in the report.
+    if path == "response.statusCode" {
+        return Err(format!("response.statusCode 实际为 {value}，期望 {chainer} {expected}"));
     }
+    Err(format!("网络属性 {path} 不满足 {chainer}"))
 }
 
 pub(super) fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {

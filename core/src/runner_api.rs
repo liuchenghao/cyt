@@ -185,7 +185,7 @@ fn next_subject(
     }
     let rule = command(method)?;
     if let Some(required) = &rule.from {
-        if subject != required {
+        if !required.split('|').any(|kind| kind == subject) {
             return Err(format!("{method} 需要 {required}，当前为 {subject}"));
         }
     }
@@ -203,6 +203,15 @@ fn next_subject(
     match method {
         "should" | "and" => {
             assertion(subject, args)?;
+            let name = assertion_name(&args[0]);
+            if (subject == "status" || (subject == "networkBody" && matches!(name, "have.length" | "be.lessThan" | "be.greaterThan")))
+                && !call.expected_scalar.as_ref().is_some_and(Value::is_i64) {
+                return Err(format!("{subject} 的 {name} 需要整数，不能用字符串"));
+            }
+            if (subject == "networkText" || (subject == "networkBody" && matches!(name, "include" | "contain" | "not.include" | "not.contain")))
+                && call.expected_scalar.is_some() {
+                return Err(format!("{subject} 的 {name} 需要字符串"));
+            }
             if yields_attribute(args) {
                 return Ok(if args[0] == "have.attr" { "text" } else { "undefined" });
             }
@@ -220,6 +229,7 @@ fn next_subject(
         }
         "get" if args[0].starts_with('@') => return Ok("hits"),
         "wait" if args[0].starts_with('@') => return Ok("exchange"),
+        "wait" if call.timeout_ms.is_some() => return Err("wait 的 timeout 只支持 @别名".into()),
         "wait" if !args[0].parse::<u64>().is_ok_and(|n| n <= 10000) => {
             return Err("wait 需要 @别名或 0..10000 毫秒".into())
         }
@@ -238,7 +248,24 @@ fn next_subject(
         "type" => {
             type_keys(&args[0])?;
         }
-        "intercept" if proposal => check_response(&args[2])?,
+        "its" if subject == "element" && args[0] != "length" => return Err("元素仅支持 its('length')".into()),
+        "its" if subject == "exchange" => {
+            return match args[0].as_str() {
+                "request.url" | "request.method" => Ok("networkText"),
+                "response.statusCode" => Ok("status"),
+                path if ["request.body", "response.body"].iter().any(|root| path == *root ||
+                    path.strip_prefix(root).and_then(|p| p.strip_prefix('.')).is_some_and(|tail|
+                        tail.split('.').all(|key| !key.is_empty() && !key.contains(['[', ']'])))) => Ok("networkBody"),
+                _ => Err("exchange 不支持此属性路径".into()),
+            };
+        }
+        "intercept" => {
+            if args[0].is_empty() || !args[0].bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+                || args[1].trim().is_empty() || args[1].trim_matches('*').contains('*') {
+                return Err("intercept 需要 HTTP 方法与 URL，通配符仅限首尾".into());
+            }
+            if let Some(raw) = args.get(2).filter(|_| proposal) { check_response(raw)?; }
+        }
         _ => (),
     }
     Ok(if rule.yields == "same" {
@@ -386,6 +413,11 @@ mod tests {
                 "cy.getCookie('id').should('have.property','secure',true)",
                 "cookie",
             ),
+            ("cy.intercept('GET','/a').as('a');cy.wait('@a').its('length')", "属性路径"),
+            ("cy.intercept('GET','/a').as('a');cy.wait('@a').its('request.body..id')", "属性路径"),
+            ("cy.intercept('GET','/a').as('a');cy.wait('@a').its('response.statusCode').should('eq','200')", "整数"),
+            ("cy.intercept('GET','/a').as('a');cy.wait('@a').its('request.url').should('be.visible')", "networkText"),
+            ("cy.wait(10,{timeout:20})", "只支持"),
             ("cy.wait('@missing').should('include','test')", "未注册"),
             ("cy.intercept('GET','/items',{body:[],headers:{}})", "body"),
             (
@@ -401,7 +433,7 @@ mod tests {
     #[test]
     fn history_is_not_proof_of_executability() {
         for body in [
-            "cy.intercept('GET','/api')",
+            "cy.intercept('GET','/api').as('api');cy.wait('@api').its('response.headers')",
             "cy.task('log')",
             "const ignored=cy.task('log')",
             "cy.window()",

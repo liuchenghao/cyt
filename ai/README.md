@@ -262,7 +262,7 @@ The bundled [API manifest](../.agents/skills/runner-api/references/api.json) is 
 Update the manifest, implementation and behavior tests together, then rebuild both runtimes.
 `args` lists positional slots (`min` defaults to their count); `from` constrains the previous
 subject, `yields` sets the next one, and assertion arity excludes the assertion name.
-Manifest v3 uses `note` for argument-dependent results. DOM traversals are replayed in
+Manifest v4 uses `note` for argument-dependent results. DOM traversals are replayed in
 chain order when checking an assertion; earlier actions are not replayed. `its('length')`
 yields a number, including zero. `invoke('text')` reads concatenated text, `invoke('val')`
 and `invoke('attr', name)` read the first match, and `invoke('val', value)` sets the
@@ -285,7 +285,13 @@ without registering an empty proposal or requesting a replacement script.
 The desktop checks proposals before applying, preparing or saving them. It rejects unsupported
 command variants, invalid subjects/options, dynamic command callbacks and cases without assertions.
 Historical design extraction can describe a broader subset than execution; `designMin` is for
-that purpose only. A two-argument `intercept` is not a passive listener and cannot run. Legacy
+that purpose only. `from` alternatives are separated by `|`. Two-argument `intercept(method, url)`
+observes page fetch/XHR; a third static response mocks it. Register before the trigger in each
+case or `beforeEach`. `wait('@alias', {timeout: 20000})` consumes one completed exchange,
+including HTTP errors, while `get('@alias.all')` counts starts. Read `request.url`, `request.method`,
+`response.statusCode`, or a dot path such as `response.body.rows.0.id` with `its`. Use numeric
+status codes and typed JSON scalars. Bodies must be readable text or JSON up to 1 MiB each.
+Mocks and HTTP status alone cannot prove business success. Legacy
 `then` conversions are limited to known patterns; they are not a JavaScript runtime. Explicit
 `viewport` requires Chrome or Firefox. Static validation cannot establish a business result.
 

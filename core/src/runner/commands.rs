@@ -104,10 +104,9 @@ pub(super) fn apply_call(
         }
         "wait" => {
             if let Some(alias) = call.args[0].strip_prefix('@') {
-                session.wait_alias(alias, stop).map_err(classify)?;
-                if let Some((url, body)) = session.last_exchange(alias) {
-                    *subject = Some(Subject::Exchange { url, body });
-                }
+                let timeout = Duration::from_millis(call.timeout_ms.unwrap_or(20_000));
+                let exchange = session.wait_alias(alias, stop, timeout).map_err(classify)?;
+                *subject = Some(Subject::Exchange(exchange));
                 Ok(())
             } else {
                 wait_ms(&call.args[0], stop)
@@ -115,7 +114,7 @@ pub(super) fn apply_call(
         }
         "intercept" => {
             session
-                .stub(&call.args[0], &call.args[1], &call.args[2])
+                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str))
                 .map_err(classify)?;
             *subject = None;
             Ok(())
@@ -161,6 +160,12 @@ pub(super) fn apply_call(
             act(session, require_element(subject)?, "set", &call.args[1], false, stop, budget)
         }
         "invoke" | "its" => {
+            if let ("its", Some(Subject::Exchange(exchange))) = (call.method.as_str(), subject.as_ref()) {
+                let path = call.args[0].clone();
+                let value = exchange.property(&path).map_err(StepError::Failed)?;
+                *subject = Some(Subject::ExchangeValue { path, value });
+                return Ok(());
+            }
             let Some(Subject::Element(locator)) = subject.take() else {
                 return Err(StepError::Failed("读取属性需要元素".into()));
             };

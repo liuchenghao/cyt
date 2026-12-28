@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8">
+<button id="post">Post</button><button id="batch">Batch</button><button id="xhr">XHR</button>
+<button id="abort">Abort</button><p id="result"></p>
+<script>
+const result = document.querySelector('#result')
+if (location.search === '?startup') fetch('/items.json').then(r => r.json()).then(data => result.textContent = data.rows[0].id)
+document.querySelector('#post').onclick = async () => {
+  const res = await fetch('/save', {method: 'POST', body: JSON.stringify({active: false, rows: [{id: 7}]})})
+  result.textContent = res.status + ':' + await res.text()
+}
+document.querySelector('#batch').onclick = async () => {
+  for (const url of ['/items.jsonx', '/items.json?page=1', '/items.json?page=2']) await (await fetch(url)).text()
+  result.textContent = 'complete'
+}
+document.querySelector('#xhr').onclick = () => {
+  const xhr = new XMLHttpRequest()
+  xhr.open('GET', '/items.json')
+  xhr.responseType = 'json'
+  xhr.onload = () => result.textContent = xhr.status + ':' + xhr.response.rows[0].id
+  xhr.send()
+}
+document.querySelector('#abort').onclick = () => {
+  const controller = new AbortController()
+  controller.abort()
+  fetch('/missing', {signal: controller.signal}).catch(() => { result.textContent = 'aborted' })
+}
+</script>

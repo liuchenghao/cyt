@@ -2,6 +2,7 @@
 //! 桌面壳由 Tauri 承担。规格在系统 WebView、Chrome 或 Firefox 里执行。
 
 mod cdp;
+pub use cdp::network_hook;
 mod project;
 mod platform;
 pub use platform::stop_browser_process;

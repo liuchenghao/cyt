@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -45,12 +45,50 @@ pub(crate) enum Subject {
     Cookie(String),
     Text(String),
     Hits(String),
-    Exchange { url: String, body: String },
+    Exchange(Exchange),
+    ExchangeValue { path: String, value: Option<Value> },
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Exchange {
+    pub url: String,
+    pub method: String,
+    pub request_body: Option<String>,
+    pub status: u16,
+    pub response_body: Option<String>,
+}
+
+impl Exchange {
+    pub fn property(&self, path: &str) -> Result<Option<Value>, String> {
+        let mut parts = path.split('.');
+        let key = (parts.next(), parts.next());
+        let body = match key {
+            (Some("request"), Some("url")) => return Ok(Some(json!(self.url))),
+            (Some("request"), Some("method")) => return Ok(Some(json!(self.method))),
+            (Some("response"), Some("statusCode")) => return Ok(Some(json!(self.status))),
+            (Some("request"), Some("body")) => &self.request_body,
+            (Some("response"), Some("body")) => &self.response_body,
+            _ => return Err("不支持的网络属性".into()),
+        };
+        let text = body.as_deref().ok_or("无法读取请求或响应体（格式不支持或超过 1 MiB）")?;
+        let root: Value = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
+        let mut value = &root;
+        for name in parts {
+            let next = if value.is_array() {
+                name.parse::<usize>().ok().and_then(|i| value.get(i))
+            } else { value.get(name) };
+            let Some(next) = next else { return Ok(None) };
+            value = next;
+        }
+        Ok(Some(value.clone()))
+    }
 }
 
 /// 条件拦截的分支：当 URL query[key] == value 时用本分支的 status/body。
 #[derive(Debug, Clone)]
 struct RouteBranch {
+    delay: u64,
     key: String,
     value: String,
     status: u16,
@@ -58,6 +96,8 @@ struct RouteBranch {
 }
 
 struct Route {
+    id: u64,
+    mock: bool,
     method: String,
     pattern: String,
     status: u16,
@@ -65,9 +105,8 @@ struct Route {
     alias: String,
     delay: u64,
     hits: u32,
-    waited: u32,
-    last_url: String,
-    last_body: String,
+    completed: VecDeque<Exchange>,
+    overflow: bool,
     /// query 条件分支（来自 `if (String(req.query.k)==='V') reply(A) … reply(B)`）。
     /// 空 = 静态单 body（绝大多数拦截），非空 = 请求时按 query 匹配分支。
     branches: Vec<RouteBranch>,
@@ -133,10 +172,14 @@ fn resolve_route_body(route: &Route, url: &str) -> (u16, String) {
     (route.status, route.body.clone())
 }
 
-fn note_hit(route: &mut Route, url: &str, body: &str) {
-    route.hits += 1;
-    route.last_url = url.to_string();
-    route.last_body = body.to_string();
+impl Route {
+    fn complete(&mut self, exchange: Exchange) {
+        if self.completed.len() >= 64 {
+            self.overflow = true;
+        } else {
+            self.completed.push_back(exchange);
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -156,6 +199,11 @@ pub(crate) struct QueryState {
     pub length: i64,
 }
 
+enum NativeStubs {
+    Chrome,
+    Firefox { intercept: String, subscription: String },
+}
+
 pub(crate) struct ChromeSession {
     ws: Option<Ws>,
     child: Option<Child>,
@@ -166,7 +214,8 @@ pub(crate) struct ChromeSession {
     id: u64,
     stop: Arc<AtomicBool>,
     routes: Vec<Route>,
-    fetch_on: bool,
+    preload: Option<String>,
+    native_stubs: Option<NativeStubs>,
     inbox: Vec<Value>,
     ignored: HashSet<u64>,
     context: Option<String>,
@@ -270,7 +319,8 @@ impl ChromeSession {
                     id: 2,
                     stop,
                     routes: Vec::new(),
-                    fetch_on: false,
+                    preload: None,
+                    native_stubs: None,
                     inbox: Vec::new(),
                     ignored: HashSet::new(),
                     context: None,
@@ -311,7 +361,8 @@ impl ChromeSession {
             id: 0,
             stop,
             routes: Vec::new(),
-            fetch_on: false,
+            preload: None,
+            native_stubs: None,
             inbox: Vec::new(),
             ignored: HashSet::new(),
             context: None,
@@ -320,10 +371,23 @@ impl ChromeSession {
     }
 
     pub(crate) fn prepare_reuse(&mut self) -> Result<(), String> {
-        self.routes.clear();
         self.inbox.clear();
-        if self.script.is_some() {
-            self.publish_script_routes()?;
+        self.reset_routes()
+    }
+
+    pub(crate) fn reset_routes(&mut self) -> Result<(), String> {
+        if self.routes.is_empty() && self.preload.is_none() && self.native_stubs.is_none() { return Ok(()); }
+        self.routes.clear();
+        self.publish_script_routes()?;
+        match self.native_stubs.take() {
+            Some(NativeStubs::Chrome) => {
+                self.call("Fetch.disable", json!({}))?;
+            }
+            Some(NativeStubs::Firefox { intercept, subscription }) => {
+                self.call("network.removeIntercept", json!({"intercept":intercept}))?;
+                self.call("session.unsubscribe", json!({"subscriptions":[subscription]}))?;
+            }
+            None => (),
         }
         Ok(())
     }
@@ -657,55 +721,40 @@ impl ChromeSession {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn stub(&mut self, method: &str, pattern: &str, raw: &str) -> Result<(), String> {
-        if self.script.is_some() {
-            let (status, body, delay, branches) = split_stub_branches(raw);
-            self.routes.push(Route {
-                method: method.to_string(),
-                pattern: pattern.to_string(),
-                status,
-                body,
-                alias: String::new(),
-                delay,
-                hits: 0,
-                waited: 0,
-                last_url: String::new(),
-                last_body: String::new(),
-                branches,
-            });
-            return self.publish_script_routes();
+    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>) -> Result<(), String> {
+        // Retain native interception for resources outside fetch/XHR. A listener
+        // alone never enables interception or supplies a synthetic response.
+        if raw.is_some() && self.script.is_none() && self.native_stubs.is_none() {
+            self.enable_native_stubs()?;
         }
-        if self.context.is_some() && !self.fetch_on {
-            self.call(
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let (status, body, delay, branches) = split_stub_branches(raw.unwrap_or_default());
+        self.routes.push(Route {
+            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(),
+            method: method.to_ascii_uppercase(), pattern: pattern.to_string(),
+            status, body, delay, branches, alias: String::new(), hits: 0,
+            completed: VecDeque::new(), overflow: false,
+        });
+        self.publish_script_routes()
+    }
+
+    fn enable_native_stubs(&mut self) -> Result<(), String> {
+        self.native_stubs = Some(if self.context.is_some() {
+            let subscription = self.call(
                 "session.subscribe",
                 json!({ "events": ["network.beforeRequestSent"] }),
-            )?;
-            self.call(
+            )?["result"]["subscription"].as_str().ok_or("Firefox 未返回网络订阅 ID")?.to_owned();
+            let intercept = self.call(
                 "network.addIntercept",
                 json!({ "phases": ["beforeRequestSent"] }),
-            )?;
-            self.fetch_on = true;
-        }
-        if !self.fetch_on {
+            )?["result"]["intercept"].as_str().ok_or("Firefox 未返回拦截 ID")?.to_owned();
+            NativeStubs::Firefox { intercept, subscription }
+        } else {
             self.call(
                 "Fetch.enable",
                 json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
             )?;
-            self.fetch_on = true;
-        }
-        let (status, body, delay, branches) = split_stub_branches(raw);
-        self.routes.push(Route {
-            method: method.to_string(),
-            pattern: pattern.to_string(),
-            status,
-            body,
-            alias: String::new(),
-            delay,
-            hits: 0,
-            waited: 0,
-            last_url: String::new(),
-            last_body: String::new(),
-            branches,
+            NativeStubs::Chrome
         });
         Ok(())
     }
@@ -717,9 +766,6 @@ impl ChromeSession {
             .last_mut()
             .ok_or("as 前面没有 intercept")?;
         route.alias = alias;
-        if self.script.is_some() {
-            return self.publish_script_routes();
-        }
         Ok(())
     }
 
@@ -734,12 +780,14 @@ impl ChromeSession {
                         "pattern": route.pattern,
                         "status": route.status,
                         "body": route.body,
-                        "alias": route.alias,
+                        "id": route.id,
+                        "mock": route.mock,
                         "delay": route.delay,
                         // query 条件分支也下发给 WebView 的 JS 拦截，
                         // 否则 WebView 模式仍返回静态默认 body（survey 数据丢失）。
                         "branches": route.branches.iter().map(|b| {
                             json!({
+                                "delay": b.delay,
                                 "key": b.key,
                                 "value": b.value,
                                 "status": b.status,
@@ -751,39 +799,50 @@ impl ChromeSession {
                 .collect::<Vec<_>>(),
         )
         .map_err(|err| err.to_string())?;
-        self.eval(&format!("\u{1}{payload}"))?;
+        if self.script.is_some() {
+            self.eval(&format!("\u{1}{payload}"))?;
+            return Ok(());
+        }
+        if let Some(id) = self.preload.clone() {
+            if self.context.is_some() {
+                self.call("script.removePreloadScript", json!({"script":id}))?;
+            } else {
+                self.call("Page.removeScriptToEvaluateOnNewDocument", json!({"identifier":id}))?;
+            }
+        }
+        self.preload = None;
+        let source = network_hook(&payload);
+        if !self.routes.is_empty() {
+            let id = if let Some(context) = self.context.clone() {
+                self.call("script.addPreloadScript", json!({
+                    "functionDeclaration":format!("() => {{ {source} }}"), "contexts":[context]
+                }))?["result"]["script"].clone()
+            } else {
+                self.call("Page.addScriptToEvaluateOnNewDocument", json!({"source":source}))?["result"]["identifier"].clone()
+            };
+            self.preload = Some(id.as_str().ok_or("浏览器未返回拦截脚本 ID")?.into());
+        }
+        self.eval_retry(&source)?;
         Ok(())
     }
 
     fn absorb_hits(&mut self) -> Result<(), String> {
-        let value = self.eval(
-            "(function(){ var list = window.__tttHits || []; window.__tttHits = []; return list; })()",
-        )?;
-        let Some(list) = value.as_array() else {
-            return Ok(());
-        };
-        for item in list {
-            let alias = item
-                .as_str()
-                .or_else(|| item.get("alias").and_then(|value| value.as_str()))
-                .unwrap_or("")
-                .to_string();
-            if alias.is_empty() {
-                continue;
-            }
-            let url = item.get("url").and_then(|value| value.as_str()).unwrap_or("");
-            let body = item.get("body").and_then(|value| value.as_str()).unwrap_or("");
-            if let Some(route) = self.routes.iter_mut().rev().find(|route| route.alias == alias) {
-                note_hit(route, url, body);
+        let events = self.eval_retry("window.__tttNetwork ? window.__tttNetwork.drain() : []")?;
+        for item in events.as_array().ok_or("无法读取拦截记录")? {
+            if item["overflow"] == true { return Err("网络记录超过缓存上限".into()); }
+            let Some(route) = self.routes.iter_mut().find(|r| Some(r.id) == item["id"].as_u64()) else { continue };
+            if item["started"] == true {
+                route.hits += 1;
+            } else {
+                let exchange = serde_json::from_value(item.clone()).map_err(|_| "网络记录格式错误")?;
+                route.complete(exchange);
             }
         }
         Ok(())
     }
 
     pub(crate) fn alias_hits(&mut self, alias: &str) -> Result<i64, String> {
-        if self.script.is_some() {
-            self.absorb_hits()?;
-        }
+        self.absorb_hits()?;
         self.routes
             .iter()
             .rev()
@@ -793,23 +852,13 @@ impl ChromeSession {
     }
 
     pub(crate) fn latest_hits(&mut self) -> Result<i64, String> {
-        if self.script.is_some() {
-            self.absorb_hits()?;
-        }
+        self.absorb_hits()?;
         self.routes
             .iter()
             .rev()
             .find(|route| !route.alias.is_empty())
             .map(|route| i64::from(route.hits))
             .ok_or_else(|| "没有拦截".to_string())
-    }
-
-    pub(crate) fn last_exchange(&self, alias: &str) -> Option<(String, String)> {
-        self.routes
-            .iter()
-            .rev()
-            .find(|route| route.alias == alias)
-            .map(|route| (route.last_url.clone(), route.last_body.clone()))
     }
 
     pub(crate) fn page_eval(&mut self, expression: &str) -> Result<Value, String> {
@@ -825,37 +874,20 @@ impl ChromeSession {
         }
     }
 
-    pub(crate) fn wait_alias(&mut self, alias: &str, stop: &AtomicBool) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    pub(crate) fn wait_alias(&mut self, alias: &str, stop: &AtomicBool, timeout: Duration) -> Result<Exchange, String> {
+        let start = Instant::now();
         loop {
-            if stop.load(Ordering::Relaxed) {
-                return Err("已停止".into());
+            if stop.load(Ordering::Relaxed) { return Err("已停止".into()); }
+            self.absorb_hits()?;
+            let route = self.routes.iter_mut().rev().find(|r| r.alias == alias)
+                .ok_or_else(|| format!("没有名为 {alias} 的拦截"))?;
+            if route.overflow { return Err(format!("@{alias} 超过 64 条未消费记录")); }
+            if let Some(exchange) = route.completed.pop_front() {
+                if exchange.status == 0 { return Err(format!("@{alias} 网络请求失败或响应不可读")); }
+                return Ok(exchange);
             }
-            if Instant::now() > deadline {
-                return Err(format!("等待 @{alias} 超时"));
-            }
-            if self.script.is_some() {
-                self.absorb_hits()?;
-            }
-            let state = self
-                .routes
-                .iter()
-                .rev()
-                .find(|route| route.alias == alias)
-                .map(|route| route.hits > route.waited);
-            match state {
-                None => return Err(format!("没有名为 {alias} 的拦截")),
-                Some(true) => {
-                    if let Some(route) = self.routes.iter_mut().rev().find(|route| route.alias == alias)
-                    {
-                        route.waited += 1;
-                    }
-                    return Ok(());
-                }
-                Some(false) => {}
-            }
-            let _ = self.eval("void 0");
-            thread::sleep(Duration::from_millis(40));
+            if start.elapsed() >= timeout { return Err(format!("等待 @{alias} 超时，未取得新的完整响应")); }
+            thread::sleep(Duration::from_millis(40).min(timeout.saturating_sub(start.elapsed())));
         }
     }
 
@@ -941,6 +973,21 @@ impl ChromeSession {
         Ok(None)
     }
 
+    fn native_response(&mut self, method: String, url: String, request_body: Option<String>) -> Option<(u16, String)> {
+        let route = self.routes.iter_mut().rev()
+            .find(|r| method.eq_ignore_ascii_case(&r.method) && url_matches(&r.pattern, &url))?;
+        if !route.mock { return None; }
+        let (status, body) = resolve_route_body(route, &url);
+        let encoded = b64(body.as_bytes());
+        route.hits += 1;
+        route.complete(Exchange {
+            method, url, status,
+            request_body: request_body.filter(|s| s.len() <= 1024 * 1024),
+            response_body: (body.len() <= 1024 * 1024).then_some(body),
+        });
+        Some((status, encoded))
+    }
+
     fn answer_paused(&mut self, event: &Value) -> Result<(), String> {
         let request_id = event
             .pointer("/params/requestId")
@@ -962,16 +1009,7 @@ impl ChromeSession {
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
-        let prepared = self
-            .routes
-            .iter_mut()
-            .rev()
-            .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
-            .map(|route| {
-                note_hit(route, &url, &posted);
-                let (status, body) = resolve_route_body(route, &url);
-                (status, b64(body.as_bytes()))
-            });
+        let prepared = self.native_response(method, url, Some(posted));
         if let Some((status, body)) = prepared {
             let id = self.send_only(
                 "Fetch.fulfillRequest",
@@ -1115,16 +1153,7 @@ impl ChromeSession {
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
-        let prepared = self
-            .routes
-            .iter_mut()
-            .rev()
-            .find(|route| method.eq_ignore_ascii_case(&route.method) && url_matches(&route.pattern, &url))
-            .map(|route| {
-                note_hit(route, &url, "");
-                let (status, body) = resolve_route_body(route, &url);
-                (status, b64(body.as_bytes()))
-            });
+        let prepared = self.native_response(method, url, None);
         if let Some((status, body)) = prepared {
             let id = self.send_only(
                 "network.provideResponse",
@@ -1339,7 +1368,7 @@ fn split_stub_branches(raw: &str) -> (u16, String, u64, Vec<RouteBranch>) {
                 default = Some((status, body, delay));
             }
         } else {
-            route_branches.push(RouteBranch { key, value: bvalue, status, body });
+            route_branches.push(RouteBranch { key, value: bvalue, status, body, delay });
         }
     }
     let (status, body, delay) = default.unwrap_or_else(|| split_stub(raw));
@@ -1353,13 +1382,23 @@ fn split_text_pattern(raw: String) -> (String, bool) {
     }
 }
 
+pub fn network_hook(payload: &str) -> String {
+    format!("({})({payload})", include_str!("network.js"))
+}
+
 fn url_matches(pattern: &str, url: &str) -> bool {
-    let pattern = pattern
-        .trim()
-        .trim_start_matches("**/")
-        .trim_start_matches('*');
-    let pattern = pattern.strip_suffix('*').unwrap_or(pattern);
-    !pattern.is_empty() && url.contains(pattern)
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    let path = &parsed[url::Position::BeforePath..url::Position::AfterQuery];
+    let target = if pattern.contains("://") { url } else { path };
+    let target = if pattern.contains('?') { target } else { target.split('?').next().unwrap_or("") };
+    let suffix = pattern.ends_with('*');
+    let part = pattern.trim_start_matches('*').trim_end_matches('*');
+    match (pattern.starts_with('*'), suffix) {
+        (true, true) => target.contains(part),
+        (true, false) => target.ends_with(part),
+        (false, true) => target.starts_with(part),
+        _ => target == part,
+    }
 }
 
 fn b64(bytes: &[u8]) -> String {

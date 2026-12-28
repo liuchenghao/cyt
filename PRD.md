@@ -81,9 +81,11 @@
 | 同级遍历 | `siblings`、`next`、`nextAll`、`nextUntil`、`prev`、`prevAll`、`prevUntil` |
 | 动作 | `click`、`dblclick`、`rightclick`、`type`、`clear`、`check`、`uncheck`、`focus`、`blur`、`select`、`submit`、`scrollIntoView`、`trigger` |
 | 别名与等待 | `as`、`wait`（毫秒或 `@别名`）、`get('@别名')`、`get('@别名.all')` |
-| 网络 | `intercept` 后 `.as()`。后注册的同路径拦截覆盖先注册的。可带延迟 |
+| 网络 | `intercept(method, url)` 监听真实 fetch/XHR，第三参为静态模拟响应，支持延迟。后注册的匹配项优先 |
 | Cookie 与存储 | `getCookie`、`setCookie`、`clearCookies`、`clearLocalStorage` |
 | 集合与属性 | `its('length')`、`invoke('text')`、`invoke('attr', 属性名)`、`invoke('val')`、`invoke('val', 值)` |
+
+网络别名按用例清空，在 `beforeEach` 或本例触发前注册。路径或绝对 URL 支持首尾 `*` 通配，未指定查询串则忽略查询参数。`get('@别名.all')` 计发起数，`wait('@别名', {timeout:20000})` 按完成顺序每次消费一条；网络错误和超时失败，HTTP 错误仍返回响应。用 `its` 读取 `request.url`、`request.method`、`response.statusCode`、`request.body` 和 `response.body`，支持 `response.body.rows.0.id` 等 JSON 路径，区分标量类型、缺失与 null。仅覆盖当前页面可读的 fetch/XHR，正文单侧上限 1 MiB，每路由最多缓存 64 条未消费记录。未采集的正文不能判为通过。
 
 选择器使用原生 CSS，可在末尾添加 `:visible`。历史脚本的 `filter` 还兼容 `(i, el) => el.textContent.includes('…')` 这种固定判断。`closest` 包含自身，`parents` 返回全部匹配祖先。`next`、`prev` 只检查相邻元素，`*Until` 不含截止元素。非法选择器不能证明元素不存在。
 
@@ -155,7 +157,7 @@ DOM 断言在超时内按调用顺序重新查询与取值，不重复点击、�
 - `cy.window().then` 里随意访问 Vue 实例。
 - 拦截函数里的任意 JavaScript；已支持按查询参数选择固定 `req.reply` 分支。
 - `httpOnly` Cookie。
-- 别名除命中次数、最后一次 URL 和 body 以外的行为。
+- 普通变量和元素别名、网络别名按下标读取、请求或响应头断言，以及跨文档保留尚未取回的网络记录。
 - 组件测试、时间旅行、Cypress Cloud、截图时间轴。
 
 ## 10. Pi AI 工作区

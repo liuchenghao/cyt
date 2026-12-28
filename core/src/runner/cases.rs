@@ -66,6 +66,7 @@ pub(super) fn run_case(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
 ) -> Result<TestResult, StepError> {
+    session.reset_routes().map_err(classify)?;
     let title = test.title();
     let id = bump(next_id);
     emit(report, event(id, "test", "running", spec, &title, "", ""));

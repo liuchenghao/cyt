@@ -14,6 +14,8 @@ pub(crate) struct Call {
     pub args: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub force: bool,
+    // Preserve scalar types for network assertions; legacy commands use string args.
+    pub expected_scalar: Option<Value>,
 }
 
 impl Call {
@@ -1589,6 +1591,7 @@ impl<'a> Cursor<'a> {
                     args: parsed.args,
                     timeout_ms: parsed.timeout_ms,
                     force: parsed.force,
+                    expected_scalar: parsed.expected_scalar,
                 });
             }
             self.skip_ws();
@@ -1604,6 +1607,7 @@ impl<'a> Cursor<'a> {
             args: Vec::new(),
             timeout_ms: None,
             force: false,
+            expected_scalar: None,
         };
         let mut has_options = false;
         loop {
@@ -1648,7 +1652,14 @@ impl<'a> Cursor<'a> {
             if env.mode == Mode::Proposal && method == Some("intercept") && parsed.args.len() == 2 {
                 return Err(self.err("intercept 需要静态响应对象，不能用字符串替代"));
             }
+            let start = self.i;
             let arg = self.parse_arg(env)?;
+            if matches!(method, Some("should" | "and")) && !parsed.args.is_empty() {
+                let raw = self.src[start..self.i].trim();
+                parsed.expected_scalar = env.static_values.get(raw).cloned()
+                    .or_else(|| serde_json::from_str(raw).ok())
+                    .filter(|v| v.is_number() || v.is_boolean() || v.is_null());
+            }
             if arg == SKIP_ARG {
                 if env.mode != Mode::Design && method.is_some() {
                     return Err(self.err("不支持此命令回调或参数"));
@@ -1665,6 +1676,7 @@ struct ParsedArgs {
     args: Vec<String>,
     timeout_ms: Option<u64>,
     force: bool,
+    expected_scalar: Option<Value>,
 }
 
 fn sync_from_then(body: &str) -> Vec<Call> {
@@ -1806,6 +1818,7 @@ fn plain_call(method: &str, args: Vec<String>) -> Call {
         args,
         timeout_ms: None,
         force: false,
+        expected_scalar: None,
     }
 }
 
