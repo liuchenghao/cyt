@@ -168,6 +168,14 @@ pub(super) fn apply_call(
                 (_, [key]) => format!("{store}.removeItem({})", json!(key)),
                 _ => format!("{store}.clear()"),
             };
+            // The initial or isolated blank page can have an opaque origin. There
+            // is no current origin to clear and opening the app here would change
+            // the order of its requests relative to intercepts and visit hooks.
+            let expr = if call.method.starts_with("clear") {
+                format!("location.href === 'about:blank' && self.origin === 'null' ? null : ({expr})")
+            } else {
+                expr
+            };
             let value = session.page_eval(&expr).map_err(classify)?;
             *subject = call.method.starts_with("get").then(|| Subject::Data { path: store.into(), value: Some(value) });
             Ok(())

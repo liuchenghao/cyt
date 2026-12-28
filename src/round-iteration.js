@@ -12,6 +12,7 @@ export function capturedSources(report) {
 }
 
 export function createRoundIteration({ entry, runner, onBusy }) {
+  const reportOnly=entry.engine==='cypress'
   const root=el('details','round-iteration')
   root.append(el('summary',null,`第 ${entry.round} 轮用例版本与迭代`))
   const body=el('div','round-iteration-body')
@@ -62,8 +63,9 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     qaRecords.append(el('p','muted',`${value.summary}\n${value.status} · 准确重放：待核验`))
     for(const record of value.records || []) {
       const detail=el('details','qa-record')
-      detail.append(el('summary',null,`${record.id} · ${record.status} · ${record.observationCommand.kind}${record.observationCommand.selector?' '+record.observationCommand.selector:''}`))
-      detail.append(el('pre','source-code',JSON.stringify(record.observed,null,2) || record.error || '未取得实际观察'),
+      const command=record.observationCommand
+      detail.append(el('summary',null,`${record.id} · ${record.status}${command?` · ${command.kind}${command.selector?' '+command.selector:''}`:''}`))
+      detail.append(el('pre','source-code',record.observed!=null?JSON.stringify(record.observed,null,2):record.error || '未取得实时页面观察'),
         el('p','muted',`假设：${record.hypothesis || '待分析'}\n下一步：${record.nextCommand || '待评审'}\n证据：${record.evidenceRef}`))
       qaRecords.append(detail)
     }
@@ -156,19 +158,19 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     root.open=true;busy=true;cancelled=false;onBusy(true);sync();newCases.replaceChildren();newReviews.length=0;proposals.replaceChildren();reviews.length=0;generationFailures.clear();failureEvidence.clear()
     const unsubscribe=subscriptions()
     try {
-      activeId=runRequestId();qaStatus.set('setup-test-qa 正在分析本轮报告并选择只读观察点…')
+      activeId=runRequestId();qaStatus.set(reportOnly?'setup-test-qa 正在复盘官方 Cypress 报告…':'setup-test-qa 正在分析本轮报告并选择只读观察点…')
       const value=await call('ai_qa_explore',{request:{id:activeId,project:entry.project,reportId:entry.report.reportId,specs,
         notes:[notes.input.value,instruction.input.value].filter(Boolean).join('\n')}})
       if(cancelled)return
       if(!value?.analysisId)throw new Error('未取得 QA 探索分析，请更新并重启桌面服务后重试。')
       showAnalysis(value)
       await generateNewCases(value)
-      await reviseFailedCases(value)
+      if(!reportOnly)await reviseFailedCases(value)
       if(!cancelled)showCompletion(value)
     } catch(error){qaStatus.set(cancelled?'AI 探索已取消；已取得的证据保留。':String(error),'bad')}
     finally {unsubscribe();busy=false;activeId='';onBusy(false);sync()}
   }
-  const exploreButton=button('AI 探索并生成新用例',()=>explore(),'primary')
+  const exploreButton=button(reportOnly?'AI 复盘报告并生成新用例':'AI 探索并生成新用例',()=>explore(),'primary')
   const exploreActions=el('div','actions');exploreActions.append(exploreButton);qaSection.insertBefore(exploreActions,qaStatus.node)
   const generate=button('根据本轮报告迭代',async()=>{
     if(busy || runner.getContext().running || runner.getContext().pageBusy)return
@@ -217,9 +219,9 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     for(const proposal of reviews)proposal.sync(busy || runner.getContext().running)
     for(const proposal of newReviews)proposal.sync(busy || runner.getContext().running)
   }
-  body.append(el('p','muted','本轮源码与报告保留为历史版本。探索记录作为补充证据；草案审阅后叠加到当前用例，再运行下一轮。'),scope,notes.wrapper,instruction.wrapper)
+  body.append(el('p','muted',reportOnly?'本轮仅复盘报告。AI 以 Rust 运行器 API 生成独立候选用例，保留原 Cypress 规格及其断言。':'本轮源码与报告保留为历史版本。探索记录作为补充证据；草案审阅后叠加到当前用例，再运行下一轮。'),scope,notes.wrapper,instruction.wrapper)
   if(!sources.length)body.append(el('p','muted','此轮未取得源码快照，可查看报告；重新运行并取得完整证据后可迭代。'))
-  const actions=el('div','actions');actions.append(generate,cancel)
+  const actions=el('div','actions');if(!reportOnly)actions.append(generate)
   exploreActions.append(cancel)
   body.append(actions,feedback.node,proposals,sourceViews);root.append(body);sync()
   return {root,sync,explore,cancel:cancelCurrent,showSource(spec){root.open=true;sourceViews.open=true;const view=[...body.querySelectorAll('.round-source')].find(item=>item.dataset.spec===spec);if(view){view.open=true;view.scrollIntoView({block:'nearest'})}}}

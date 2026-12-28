@@ -57,6 +57,7 @@ export class ReportStore {
     const outputFiles = [{name:'report.md',bytes:Buffer.from(markdown)},{name:'report.html',bytes:Buffer.from(document)},raw,...reviewFiles]
     const directory = writeNewOutput(outputDirectory(root,'reports'),name,outputFiles)
     this.records.set(reportId,{project:root,kind,summary:snapshot,directory,incomplete:Boolean(options.incomplete),
+      interruption:typeof clean.interruption==='string' ? clean.interruption.slice(0,16000) : null,
       finalStates:kind==='run' ? finalStateRecords({...clean,evidencePath:path.join(directory,'evidence.json')}) : [],
       evidenceHash:createHash('sha256').update(raw.bytes).digest('hex'),
       truncated:Boolean(clean.evidence?.truncated),options:{...recordOptions,durationMs:duration}})
@@ -73,6 +74,7 @@ export class ReportStore {
     const bytes=fs.readFileSync(file)
     if(createHash('sha256').update(bytes).digest('hex')!==record.evidenceHash) throw new Error('原始报告证据已改变，请重新运行后迭代')
     const raw=JSON.parse(bytes)
+    const engine=raw.evidence?.request?.engine==='cypress'?'cypress':'rust'
     const source=raw.evidence?.specs?.find(item=>item.path===spec)
     if(!source || typeof source.content!=='string' || !source.content.trim()) throw new Error('此轮缺少用例源码快照，无法根据旧版本迭代')
     const events=(raw.evidence?.events || []).filter(event=>event.spec===spec)
@@ -81,11 +83,11 @@ export class ReportStore {
     let finalBytes=0
     const finalStates=record.finalStates.filter(item=>item.spec===spec)
     const selectedStates=finalStates.filter(item=>{finalBytes+=JSON.stringify(item).length;return finalBytes<=100000})
-    return {reportId,round:raw.round,runId:raw.runId,evidencePath:file,source:source.content,
+    return {reportId,round:raw.round,runId:raw.runId,engine,evidencePath:file,source:source.content,
       tests:raw.summary.tests.filter(test=>test.spec===spec),events:selected,
       finalStates:selectedStates,
       truncated:Boolean(raw.evidence?.truncated || selected.length<events.length || selectedStates.length<finalStates.length),interruption:raw.interruption,
-      exploration:{status:'未执行',records:[]},replay:{verified:false,status:'待核验'}}
+      exploration:{status:engine==='cypress'?'仅报告复盘，无实时观察':'未执行',records:[]},replay:{verified:false,status:'待核验'}}
   }
 
   batch({project,reportIds,requestedRounds,cancelled=false},secret='') {
@@ -108,6 +110,7 @@ export class ReportStore {
       overriddenSpecs:[...new Set(records.flatMap(record=>record.options.overriddenSpecs))],
       sourceReports:records.map(record=>({round:record.options.round,evidencePath:path.join(record.directory,'evidence.json'),truncated:record.truncated})),
       sourceFinalStates:records.flatMap(record=>record.finalStates),
+      interruption:records.filter(record=>record.interruption).map(record=>`第 ${record.options.round} 轮：${record.interruption}`).join('\n').slice(0,16000) || null,
       completedRounds:records.filter(record=>!record.incomplete&&!record.summary.cancelled&&!record.summary.tests.some(test=>test.status==='pinned')).length,incomplete:cancelled || records.length<requestedRounds || records.some(record=>record.incomplete)},secret)
   }
 }

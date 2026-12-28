@@ -57,6 +57,11 @@ pub(super) struct AiService {
 }
 
 impl AiService {
+    #[cfg(test)]
+    pub(super) fn isolated(home: PathBuf) -> Self {
+        Self { test_home: Some(home), ..Self::default() }
+    }
+
     pub(super) fn request(&self, state: &AppState, command: &str, args: Value) -> Reply {
         let id = self.sequence.fetch_add(1, Ordering::SeqCst).to_string();
         let (sender, receiver) = mpsc::channel();

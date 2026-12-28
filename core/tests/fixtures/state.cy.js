@@ -1,4 +1,8 @@
-beforeEach(() => { cy.visit('/') })
+beforeEach(() => {
+  cy.clearLocalStorage()
+  cy.clearSessionStorage('theme')
+  cy.visit('/')
+})
 it('seed', () => {
   cy.fixture('data/users').as('users')
   cy.get('@users').its('rows.0.id').should('eq', 42)

@@ -7,7 +7,7 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 `cy.fixture('data/users')` 读取当前项目 `cypress/fixtures/` 中的静态文件。只支持 UTF-8、最多 1 MiB，省略后缀按 json、txt、csv、html、xml 查找。JSON 按类型返回，其他为字符串。使用 `its`、`as`、`should` 或只读 `then` 核验，不能把别名当成 JavaScript 变量。没有文件路径证据时不要编造夹具。
 
-访问页面后再操作存储。`clearLocalStorage(key?)` 只清当前源 localStorage。`getLocalStorage`、`getSessionStorage`、`setLocalStorage`、`setSessionStorage`、`clearSessionStorage(key?)` 是 ttt 扩展，读取为字符串快照，缺失是 null。`getCookies()` 返回 name/value 数组，`clearCookie(name)` 清指定项。WebView 仅支持 JS 可见、可写的根路径 Cookie，不推断 HttpOnly 或跨域状态。
+访问页面后再核验、读写或清理目标源的存储。`clearLocalStorage(key?)` 只清当前源 localStorage；无源的 `about:blank` 上清理不会报错，也不会提前进入或清除目标站点。`getLocalStorage`、`getSessionStorage`、`setLocalStorage`、`setSessionStorage`、`clearSessionStorage(key?)` 是 ttt 扩展，读取为字符串快照，缺失是 null。`getCookies()` 返回 name/value 数组，`clearCookie(name)` 清指定项。WebView 仅支持 JS 可见、可写的根路径 Cookie，不推断 HttpOnly 或跨域状态。
 
 `testIsolation` 和 `retries` 属于项目静态配置，不是 `cy` 命令。每次尝试都重建别名和路由；需要重试的前置放在 `beforeEach`，不要依赖上一条用例。
 
@@ -17,7 +17,7 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 `from` 中 `|` 表示任选一种前置对象。网络监听用两参 `intercept(method, url)`，三参才模拟。`wait('@别名')` 一次只取一条已完成记录，超时可传 `{timeout: 毫秒}`；`get('@别名.all')` 统计本例发起数，含未完成请求。`its('response.statusCode')` 用整数，`its('request.body.rows.0.id')` 等路径保留 JSON 类型，`be.undefined` 判断字段缺失，`be.null` 判断显式 null。`networkBody` 的 `have.property` 只查当前对象的键，可再传标量期望；`have.length` 只查数组。只使用页面 fetch/XHR 的可读文本或 JSON；每个体最多 1 MiB。
 
-以宿主注入的 `runnerApi` 为准；独立使用时读 [api.json](references/api.json)。这是项目支持范围，不从 Cypress 文档、历史脚本或配置包推断更多支持。
+以宿主注入的 `runnerApi` 为准；独立使用时读 [api.json](references/api.json)。这是 Rust 运行器和生成草案的支持范围，不从 Cypress 文档、历史脚本或配置包推断更多支持。桌面的「官方 Cypress」入口执行磁盘上的原始规格、配置和插件，供已有原生 Cypress 项目使用；这个入口不会扩大生成草案的 API 范围，也不支持 ttt 扩展命令。
 
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 

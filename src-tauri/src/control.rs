@@ -26,6 +26,9 @@ impl RunControl {
 }
 
 pub(super) fn pause(state: &AppState) -> Result<Value, String> {
+    if state.active_browser.lock().ok().is_some_and(|browser| browser.as_str() == official_cypress::ACTIVE) {
+        return Err("官方 Cypress 不支持从 ttt 暂停或单步运行。".into());
+    }
     state.control.requested.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();
     while state.running.load(Ordering::SeqCst) && !state.control.paused.load(Ordering::SeqCst) {

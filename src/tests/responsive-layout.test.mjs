@@ -14,7 +14,7 @@ async function geometry(browser) {
     return {width:innerWidth,height:innerHeight,panelHeight:panel.getBoundingClientRect().height,
       barOverflow:bar.scrollWidth-bar.clientWidth,mainOverflow:main.scrollWidth-main.clientWidth,
       wrappedButtons:controls.filter(node=>node.tagName==='BUTTON'&&node.scrollHeight>node.clientHeight+1).map(node=>node.textContent),
-      outside:controls.filter(node=>{const r=node.getBoundingClientRect();return r.left<bounds.left-1||r.right>bounds.right+1}).map(node=>node.textContent),
+      outside:controls.filter(node=>{const r=node.getBoundingClientRect();return node.getClientRects().length&&(r.left<bounds.left-1||r.right>bounds.right+1)}).map(node=>node.textContent),
       metricsOverflow:[...document.querySelectorAll('.metric')].some(node=>node.scrollWidth>node.clientWidth+1),
       heights:[...bar.querySelectorAll('button,input,select')].map(node=>node.getBoundingClientRect().height)};
   })()`)
@@ -23,7 +23,7 @@ async function geometry(browser) {
 test('small/high-DPI windows keep controls on one text line and preserve a usable log panel', {timeout:30000}, async()=>{
   const browser=await openBrowser(fixture,sizes[0])
   try {
-    await browser.waitFor('document.querySelector(".bar select").options.length===1')
+    await browser.waitFor(`document.querySelector('[aria-label="浏览器"]').options.length===1`)
     for(const size of sizes) {
       await browser.setViewport(size)
       const result=await geometry(browser)
@@ -39,6 +39,50 @@ test('small/high-DPI windows keep controls on one text line and preserve a usabl
       assert.ok(withWarning.panelHeight>=150,'certificate warning must not collapse the log')
       await browser.evaluate(`document.querySelector('.bar .certificate-policy input').click()`)
     }
+    assert.deepEqual(browser.exceptions,[])
+  } finally {await browser.close()}
+})
+
+test('desktop Cypress mode fits small windows and sends a whole-spec run', {timeout:30000}, async()=>{
+  const browser=await openBrowser(fixture+`
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      async invoke(command, args) {
+        if(command==='plugin:event|listen')return 1;
+        if(command==='example_path')return '/legacy';
+        if(command==='app_info')return {browsers:[{label:'WebView',path:'webview://tauri'},{label:'Chrome',path:'/chrome'}]};
+        if(['feedback_command','ai_config_package_command'].includes(command)){command=args.command;args=args.request;}
+        const response=await fetch('http://127.0.0.1:14721/call',{body:JSON.stringify({command,args:args || {}})});
+        return (await response.json()).data;
+      },
+    };`,sizes[0])
+  try {
+    await browser.waitFor(`document.querySelector('[aria-label="浏览器"]').options.length===2`)
+    await browser.evaluate(`(() => {
+      __click('示例'); const select=document.querySelector('.runner-engine');
+      select.value='cypress'; select.dispatchEvent(new Event('change'));
+    })()`)
+    for (const size of sizes) {
+      await browser.setViewport(size)
+      const layout=await geometry(browser)
+      assert.deepEqual(layout.outside,[],`${size.width}px: clipped Cypress controls`)
+      assert.ok(layout.panelHeight>=150,`${size.width}px: log collapsed`)
+    }
+    await browser.waitFor('Boolean(document.querySelector(".spec input"))')
+    await browser.evaluate(`(() => {
+      if(!document.querySelector('.spec input').checked)__click('全选');
+      document.querySelector('[aria-label="浏览器"]').value='/chrome';
+      document.querySelector('.auto-qa input').click();
+      __click('运行',document.querySelector('.bar'));
+    })()`)
+    await browser.waitFor('Boolean(window.__finishRun)')
+    const request=await browser.evaluate(`__calls.find(entry=>entry.command==='run_specs').args.request`)
+    assert.equal(request.engine,'cypress')
+    assert.equal(request.browser,'/chrome')
+    assert.equal(request.keepOpen,false)
+    assert.deepEqual(request.specs,['cypress/e2e/home.cy.js'])
+    await browser.evaluate(`__finishRun({passed:0,failed:1,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'case',status:'failed',error:'业务断言'}]})`)
+    await browser.waitFor(`document.querySelector('.case')?.textContent.includes('业务断言')`)
     assert.deepEqual(browser.exceptions,[])
   } finally {await browser.close()}
 })

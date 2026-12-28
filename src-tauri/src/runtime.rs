@@ -25,7 +25,11 @@ pub(super) fn ai_command(app: Option<&AppHandle>) -> Result<Command, String> {
     Ok(ai_command_in(root(app)?))
 }
 
-fn ai_command_in(root: PathBuf) -> Command {
+pub(super) fn node_command(app: Option<&AppHandle>, script: &str) -> Result<Command, String> {
+    Ok(node_command_in(&root(app)?, script))
+}
+
+fn node_command_in(root: &Path, script: &str) -> Command {
     let node = env("NODE").map(PathBuf::from)
         .unwrap_or_else(|| if cfg!(debug_assertions) { PathBuf::from("node") } else { root.join(if cfg!(windows) {"bin/node.exe"} else {"bin/node"}) });
     let mut command = Command::new(node);
@@ -34,7 +38,12 @@ fn ai_command_in(root: PathBuf) -> Command {
         command.creation_flags(0x0800_0000);
     }
     // Windows namespace paths are valid for filesystem access but unreliable as Node CLI main entries.
-    command.arg("ai/service.mjs").current_dir(&root);
+    command.arg(script).current_dir(root);
+    command
+}
+
+fn ai_command_in(root: PathBuf) -> Command {
+    let mut command = node_command_in(&root, "ai/service.mjs");
     if !cfg!(debug_assertions) {
         command.env("TTT_PACKAGED", "1")
             .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1")

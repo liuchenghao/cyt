@@ -8,7 +8,7 @@ import { createOverrideStore } from './runner-overrides.js'
 import { createRoundIteration } from './round-iteration.js'
 
 export function createRunner({ side, root, certificatePolicy, onAdjust, onReset, onProject, onState, onCases = () => {} }) {
-const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
+const { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, engineSelect, engineNotice, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner } = createRunnerView(side, root, certificatePolicy)
 const nodes = new Map()
 const state = { project: null, running: false, paused: false, pinning: false, pinCursor: 0, pageBusy: false, round: 0, activeRunId: '', stopRequested: false, pauseRequested: false }
 let pinGroup = null
@@ -28,6 +28,8 @@ let currentSelection=new Set()
 let aggregateReport=null,aggregateError='',aggregateOutcome=null
 let manualResult=null
 let runnerApi
+let installedBrowsers = []
+const official = () => engineSelect.value === 'cypress'
 
 function historySummary() {
   return {passed:history.reduce((sum,item)=>sum+(item.result?.passed || 0),0),
@@ -146,8 +148,9 @@ function finishRound(entry,result) {
 
 async function reviewRound(entry) {
   if(!autoQa.checked || state.stopRequested || entry.result?.cancelled || !entry.report?.reportId)return
+  if(entry.result?.interruption && !entry.result?.tests?.length)return
   iterationHost.replaceChildren(entry.iteration.root);iterationHost.hidden=false
-  setStatus('AI 迭代中','running');setBanner(`第 ${entry.round} 轮已结束，正在生成探索记录、测试点与新用例…`,'ok')
+  setStatus('AI 迭代中','running');setBanner(`第 ${entry.round} 轮已结束，${entry.engine==='cypress'?'正在复盘报告并生成候选用例':'正在生成探索记录、测试点与新用例'}…`,'ok')
   await entry.iteration.explore({duringRoundReview:true})
 }
 
@@ -171,12 +174,13 @@ function syncRun() {
   openBtn.disabled = state.running || state.pageBusy
   exampleBtn.disabled = state.running || state.pageBusy
   certificate.setBusy(state.running || state.pageBusy)
-  pauseBtn.disabled = !state.running || state.pageBusy || state.stopRequested || (state.pauseRequested && !state.paused)
+  pauseBtn.disabled = official() || !state.running || state.pageBusy || state.stopRequested || (state.pauseRequested && !state.paused)
   roundsInput.disabled = state.running || state.pageBusy
   autoQa.disabled=state.running || state.pageBusy
   resetBtn.disabled = state.running || state.pageBusy
   documentsBtn.disabled=!state.project||state.running||state.pageBusy
   browserSelect.disabled = state.running || state.pageBusy
+  engineSelect.disabled = state.running || state.pageBusy
   modeSelect.disabled = state.running || state.pageBusy
   baseInput.disabled = state.running || state.pageBusy
   stopBtn.disabled = !state.running || state.stopRequested
@@ -188,7 +192,7 @@ function syncRun() {
   allBtn.disabled=state.running||state.pageBusy||selectedRound!=null
   for(const input of boxes)input.disabled=state.running||state.pageBusy||selectedRound!=null
   if (!state.running) runBtn.disabled = state.pageBusy || selectedRound!=null || selected === 0 || browserSelect.options.length === 0
-  for (const button of log.querySelectorAll('.run')) button.disabled = state.running || state.pageBusy || !button.parentElement.dataset.test
+  for (const button of log.querySelectorAll('.run')) button.disabled = official() || state.running || state.pageBusy || !button.parentElement.dataset.test
   for(const tab of [...sourceTabs.querySelectorAll('button'),...resultTabs.querySelectorAll('button')])tab.disabled=state.running||state.pageBusy||tab.dataset.unavailable==='true'
   for(const entry of history)entry.iteration?.sync()
 }
@@ -255,6 +259,8 @@ function rowFor(event, kind) {
   empty.remove()
   let node = nodes.get(event.id)
   if (!node) {
+    const diskOnly = history.find(entry => entry.round === event.round)?.engine === 'cypress' || event.test === '运行中断'
+    const targetable = event.test && !diskOnly
     node = el('div', kind)
     node.dataset.spec = event.spec || ''
     node.dataset.test = event.test || ''
@@ -269,10 +275,10 @@ function rowFor(event, kind) {
     })
     node.addEventListener('click', (ev) => {
       if (ev.target.closest('button')) return
-      if (kind === 'case' && event.test) node.querySelector('.case-target').click()
+      if (kind === 'case' && targetable) node.querySelector('.case-target').click()
       else toggleFold(node, fold)
     })
-    const run = el('button', event.test ? 'run' : 'run idle', '运行')
+    const run = el('button', targetable ? 'run' : 'run idle', '运行')
     run.type = 'button'
     run.disabled = state.running || !event.test
     run.setAttribute('aria-label', kind === 'case' ? `运行用例 ${event.test}` : `运行到步骤 ${event.command}`)
@@ -281,9 +287,9 @@ function rowFor(event, kind) {
       ev.stopPropagation()
       runTarget(event.spec, event.test, Number(node.dataset.index || 0), node.closest('.group')).catch(error => setError(String(error)))
     })
-    const line = el(kind === 'case' && event.test ? 'button' : 'span', 'line')
+    const line = el(kind === 'case' && targetable ? 'button' : 'span', 'line')
     node.append(el('span', 'rail'), run, fold, el('span', 'tag'), line)
-    if (kind === 'case' && event.test) {
+    if (kind === 'case' && targetable) {
       const adjust = el('button', 'ai-adjust', 'AI 调整')
       const select = (open = false) => {
         const steps = [...(node.parentElement.querySelectorAll('.cmd:not([data-retry])') || [])].map(row => ({
@@ -325,7 +331,7 @@ function rowFor(event, kind) {
 }
 
 async function runTarget(spec, test, command = 0, selectedGroup) {
-  if (!state.project || state.running || state.pageBusy) return
+  if (!state.project || state.running || state.pageBusy || official()) return
   if (!spec || !test) return
   if(selectedRound!=null)selectRound(null)
   let group = selectedGroup?.dataset.round==='0' ? selectedGroup : groups.get(`${spec}\n${test}`)
@@ -435,15 +441,31 @@ function applyPin(event) {
 
 async function loadInfo() {
   const info = await call('app_info')
+  installedBrowsers = info.browsers
+  renderBrowsers()
+  syncRun()
+}
+
+function renderBrowsers() {
+  const previous = browserSelect.value
   browserSelect.replaceChildren()
-  for (const browser of info.browsers) {
+  const choices = official() ? [{label:'Cypress Electron',path:'electron'}, ...installedBrowsers.filter(browser => browser.path !== 'webview://tauri')] : installedBrowsers
+  for (const browser of choices) {
     const option = el('option', null, browser.label || browser.name)
     option.value = browser.path
     browserSelect.append(option)
   }
-  if (!info.browsers.length) setError('没有找到 Chrome 或 Firefox')
-  syncRun()
+  if (choices.some(browser => browser.path === previous)) browserSelect.value = previous
+  if (!choices.length) setError('没有找到可用浏览器')
 }
+
+engineSelect.addEventListener('change', () => {
+  engineNotice.hidden = !official()
+  certificate.root.hidden = official()
+  verifyBtn.hidden = official()
+  if (official()) modeSelect.value = 'headless'
+  renderBrowsers(); syncRun(); setError('')
+})
 
 allBtn.addEventListener('click', () => {
   const boxes = [...specs.querySelectorAll('input')]
@@ -502,9 +524,13 @@ runBtn.addEventListener('click', async () => {
   const startRound=(history[history.length-1]?.round || 0)+1
   if(startRound+rounds-1>100)return setError('当前会话最多保留 100 轮，请重置后开始新的轮次。')
   const selected = selectedSpecs()
-  const request = { project: state.project.root, specs: selected, overrides: specOverrides.selected(selected),
-    ignoreCertificateErrors: certificate.input.checked, browser: browserSelect.value,
-    headless: modeSelect.value === 'headless', baseUrl: baseInput.value.trim() || null, keepOpen: autoQa.checked || modeSelect.value !== 'headless' }
+  const overrides = specOverrides.selected(selected)
+  if (official() && Object.keys(overrides).length) return setError('官方 Cypress 只运行磁盘版本。请先保存或取消所选规格的会话覆盖。')
+  const engine = official() ? 'cypress' : 'rust'
+  const baseUrl = baseInput.value.trim()
+  const request = { project: state.project.root, specs: selected, overrides, engine,
+    ignoreCertificateErrors: !official() && certificate.input.checked, browser: browserSelect.value,
+    headless: modeSelect.value === 'headless', baseUrl: official() && baseUrl === state.project.baseUrl ? null : baseUrl || null, keepOpen: !official() && (autoQa.checked || modeSelect.value !== 'headless') }
   manualResult=null
   state.running = true
   state.paused = false
@@ -523,7 +549,7 @@ runBtn.addEventListener('click', async () => {
         if (state.stopRequested) return
         state.round = round; state.activeRunId = runId
         setStatus('运行中','running')
-        history.push({round,runId,project:state.project.root,specs:[...selected],overrides:{...request.overrides},result:null,report:null,error:''})
+        history.push({round,runId,engine,project:state.project.root,specs:[...selected],overrides:{...request.overrides},result:null,report:null,error:''})
         renderTabs()
         if (count > 1 || round>1) {empty.remove();const heading=el('h3','round-heading',`第 ${round} / ${startRound+count-1} 轮`);heading.dataset.round=round;log.append(heading)}
         setBanner(count > 1 ? `正在运行第 ${round} / ${count} 轮` : '', 'ok')
@@ -641,6 +667,7 @@ async function resume() {
 }
 
 function rerun({ spec, test }) {
+  if (official()) throw new Error('官方 Cypress 请从运行栏重跑整份规格。')
   if (state.running || state.pageBusy) throw new Error('请先结束当前运行或页面跳转，再重跑此用例。')
   const row = [...log.querySelectorAll('.case')].find((node) => node.dataset.spec === spec && node.dataset.test === test)
   if (!row) throw new Error('该用例尚无运行记录，请先运行对应规格。')

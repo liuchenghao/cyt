@@ -31,7 +31,7 @@ pub(super) fn run_spec(
             }]);
         }
         Ok(tests) => tests,
-        Err(err) => return Err(StepError::Failed(format!("{spec}: {err}"))),
+        Err(err) => return Err(StepError::Failed(format!("{spec}: {err}。Rust 运行器未执行此规格；如采用原生 Cypress API，可选择「官方 Cypress」运行磁盘上的原脚本。"))),
     };
     let mut results = Vec::new();
     let mut matched = until.is_none();

@@ -41,6 +41,15 @@ sourceHint.hidden=true
 side.append(brand, projectHead, projectInput, baseInput, specHead, sourceTabs, sourceHint, specs)
 
 const bar = el('header', 'bar')
+const engineSelect = el('select', 'runner-engine')
+engineSelect.setAttribute('aria-label', '运行器')
+for (const [value, label] of [['rust','Rust'], ['cypress','官方 Cypress']]) {
+  const option = el('option', null, label)
+  option.value = value
+  engineSelect.append(option)
+}
+const engineNotice = el('p', 'muted', '请运行可信项目。官方 Cypress 会加载磁盘上的规格、配置和插件，并按配置生成产物。轮后 AI 只能复盘报告；不支持单步或会话覆盖。')
+engineNotice.hidden = true
 const browserSelect = el('select')
 browserSelect.setAttribute('aria-label', '浏览器')
 const modeSelect = el('select')
@@ -74,11 +83,12 @@ stopBtn.disabled = true
 const certificate = createCertificateSwitch(certificatePolicy)
 const browserControls = el('div', 'runner-options')
 const runControls = el('div', 'runner-actions')
+if (desktop) browserControls.append(engineSelect)
 browserControls.append(browserSelect, modeSelect, certificate.root, verifyBtn)
 runControls.append(roundsField, autoQaLabel, runBtn, stopBtn, documentsBtn, resetBtn)
 bar.append(browserControls, runControls)
 const header = el('div', 'runner-header')
-header.append(bar, certificate.warning)
+header.append(bar, certificate.warning, engineNotice)
 
 const metrics = el('div', 'metrics')
 const passed = el('div', 'metric')
@@ -112,7 +122,7 @@ footer.append(banner)
 main.append(header, metrics, panel, footer)
 
 
-return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner }
+return { brand, projectInput, baseInput, specs, specCount, allBtn, openBtn, exampleBtn, engineSelect, engineNotice, browserSelect, modeSelect, certificate, verifyBtn, roundsInput,autoQa,runBtn, stopBtn, resetBtn, documentsBtn, reportView, documentsView, sourceTabs,sourceHint,resultTabs,iterationHost,bar, passedCount, failedCount, status, statusCard, log, empty, banner }
 }
 
 export function specParts(spec) {
@@ -175,6 +185,8 @@ export function statusText(status) {
   if (status === 'running') return '运行'
   if (status === 'pinned') return '停下'
   if (status === 'cancelled') return '已停止'
+  if (status === 'pending') return '未执行'
+  if (status === 'skipped') return '跳过'
   return '信息'
 }
 

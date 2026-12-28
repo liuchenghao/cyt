@@ -119,6 +119,15 @@ pub fn example_project() -> Result<PathBuf, String> {
 }
 
 pub fn load_project(root: &Path) -> Result<ProjectInfo, String> {
+    read_project(root, true)
+}
+
+/// List disk specs without making Cypress's config depend on Rust-only options.
+pub fn inspect_project(root: &Path) -> Result<ProjectInfo, String> {
+    read_project(root, false)
+}
+
+fn read_project(root: &Path, strict: bool) -> Result<ProjectInfo, String> {
     let root = root
         .canonicalize()
         .map_err(|err| format!("打不开项目: {err}"))?;
@@ -132,7 +141,8 @@ pub fn load_project(root: &Path) -> Result<ProjectInfo, String> {
     };
     let clean = strip_comments(&source);
     let (base_url, pattern, viewport) = config_from_clean_source(&clean);
-    let (test_isolation, retries) = crate::spec::config::execution_options(&clean)?;
+    let options = crate::spec::config::execution_options(&clean);
+    let (test_isolation, retries) = if strict { options? } else { options.unwrap_or((true, RetryConfig::default())) };
     let spec_pattern = pattern.unwrap_or_else(|| DEFAULT_SPEC_PATTERN.to_string());
     let specs = collect_specs(&root, &spec_pattern)?;
     Ok(ProjectInfo {

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { AiController } from './controller.mjs'
 
-function setup(t,{blocked=false,invalidRefs=false}={}) {
+function setup(t,{blocked=false,invalidRefs=false,engine='rust'}={}) {
   const root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'ttt-qa-explore-')))
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
   const spec='cypress/e2e/account/login.cy.js',source="it('登录入口',()=>{cy.visit('/');cy.get('#login').should('contain','登录')})"
@@ -30,6 +30,10 @@ function setup(t,{blocked=false,invalidRefs=false}={}) {
           if(!blocked)await options.extraTools[0].execute('tool-1',{kind:'element',selector:'#login'},options.signal)
           output={summary:'按钮可见；原失败不能证明账号页面跳转成功',records:[{evidenceId:invalidRefs?'OBS-FAKE':'OBS-1',hypothesis:'入口可能为弹窗按钮',nextCommand:'核验按钮可见性'}],
             testPoints:blocked?[]:[{title:'登录按钮可见',expected:'登录入口按钮可见并显示登录',evidenceIds:['OBS-2'],reason:'补充可观察的入口状态'}]}
+        } else if(engine==='cypress'&&!text.includes('"specPath"')) {
+          const evidenceId=invalidRefs?'OBS-FAKE':`REPORT-${report.reportId}`
+          output={summary:'仅报告显示原断言失败',records:[{evidenceId,hypothesis:'跳转预期需要核验',nextCommand:'补充独立的入口用例'}],
+            testPoints:[{title:'登录按钮可见',expected:'登录入口按钮可见',evidenceIds:[evidenceId],reason:'补充入口状态'}]}
         } else {
           const match=text.match(/"specPath":"([^"]+)"/)
           output={summary:'候选新用例，未执行',specPath:match?.[1] || spec,updated:source,pageScript:''}
@@ -38,9 +42,24 @@ function setup(t,{blocked=false,invalidRefs=false}={}) {
       },getLastAssistantText(){return JSON.stringify(output)}}
   }})
   const report=controller.reports.write({project:root,round:1,deferPostReview:true,summary:{passed:0,failed:1,cancelled:false,
-    tests:[{spec,name:'登录入口',status:'failed',error:'文本不是目标地址'}]},evidence:{specs:[{path:spec,content:source}],events:[]}})
+    tests:[{spec,name:'登录入口',status:'failed',error:'文本不是目标地址'}]},evidence:{request:{engine},specs:[{path:spec,content:source}],events:[]}})
   return {root,spec,source,controller,report,sessions,packets,prompts,request:{id:'qa-1',project:root,reportId:report.reportId,specs:[spec]}}
 }
+
+test('official Cypress rounds support report-only QA without observing the retained WebView',async t=>{
+  const f=setup(t,{engine:'cypress'})
+  const result=await f.controller.dispatch('ai_qa_explore',f.request)
+  assert.equal(f.sessions[0].extraTools.length,0)
+  assert.equal(f.packets.some(packet=>packet.data?.type==='qa_observe'),false)
+  assert.match(result.status,/仅报告复盘/)
+  assert.equal(result.records[0].id,`REPORT-${f.report.reportId}`)
+  assert.match(result.records[0].evidenceRef,/evidence\.json$/)
+  assert.equal(result.records[0].observed,null)
+  assert.equal(result.replay.verified,false)
+  assert.equal(result.testPoints[0].execution,'未执行')
+  const invalid=setup(t,{engine:'cypress',invalidRefs:true})
+  await assert.rejects(invalid.controller.dispatch('ai_qa_explore',invalid.request),/未取得的证据/)
+})
 
 test('setup-test-qa runs actual observation tools, preserves evidence and generates a separate reviewed case without changing the old script',async t=>{
   const f=setup(t)

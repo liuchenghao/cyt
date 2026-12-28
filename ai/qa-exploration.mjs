@@ -80,15 +80,22 @@ export class QaExplorationStore {
     })
     const analysisId=randomUUID(),records=observations.map((item,index)=>({...item,...explanations.get(item.id),
       evidenceRef:`observations.json#/observations/${index}`,hypothesis:explanations.get(item.id)?.hypothesis || '待分析',nextCommand:explanations.get(item.id)?.nextCommand || '待评审后执行'}))
+    const reportOnly=contexts.every(item=>item.engine==='cypress')
+    if(reportOnly)for(const reportId of new Set(reportIds)) {
+      const id=`REPORT-${reportId}`,items=contexts.filter(item=>item.reportId===reportId)
+      records.push({id,status:'仅报告复盘',observationCommand:null,observed:null,
+        evidenceRef:items[0].evidencePath,hypothesis:explanations.get(id)?.hypothesis || '无实时页面观察',
+        nextCommand:explanations.get(id)?.nextCommand || '待核验原始报告与业务终态'})
+    }
     const analysis={analysisId,project,reportIds,rounds:[...new Set(contexts.map(item=>item.round))],summary:text(parsed.summary,10000),
-      skill:'setup-test-qa',status:observations.some(item=>item.status==='OBSERVED')?'完成只读观察':'证据不足，待探索',records,
+      skill:'setup-test-qa',status:reportOnly?'仅报告复盘，无实时观察':observations.some(item=>item.status==='OBSERVED')?'完成只读观察':'证据不足，待探索',records,
       userNotes:{text:notes,source:'用户补充',verified:false},
       testPoints,replay:{status:'待核验',verified:false},finalState:'业务终态仍需用例执行与具体实际值核验',
       sourceReports:contexts.map(item=>({reportId:item.reportId,round:item.round,spec:item.spec,evidencePath:item.evidencePath})),
       workflow:'来源证据 → 规则与行为 → 测试点 → 用例 → 评审 → 按需执行 → 缺陷或修订记录'}
     const redact=value=>credentialSecrets(settings).reduce((result,secret)=>redactReportText(result,secret),redactReportText(value))
     const json=(name,value)=>({...evidenceFile(value,'',redact),name})
-    const markdown=['# AI 只读探索与新测试点','',analysis.summary,'',
+    const markdown=['# AI 只读探索与新测试点','',analysis.status,'',analysis.summary,'',
       ...records.map(item=>`## ${item.id} · ${item.status}\n\n观察：${JSON.stringify(item.observationCommand)}\n\n实际：${JSON.stringify(item.observed)}\n\n阻塞：${item.error || '无'}\n\n假设：${item.hypothesis}\n\n下一步：${item.nextCommand}\n\n证据：${item.evidenceRef}\n`),
       '## 候选新用例','',...testPoints.map(point=>`- ${point.id} ${point.title}：${point.expected}；待评审、未执行。`),
       '', '准确重放待核验；当前页面观察不证明原轮次初始夹具或业务终态。',''].join('\n')

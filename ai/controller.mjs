@@ -287,21 +287,23 @@ export class AiController {
     const notes=args.notes ?? ''
     if(typeof notes!=='string'||notes.length>50000)throw new Error('探索补充不能超过 50000 字符')
     const contexts=args.specs.map(spec=>({...this.reports.iterationEvidence(project,args.reportId,spec),spec}))
+    const reportOnly=contexts[0].engine==='cypress'
     if(Buffer.byteLength(JSON.stringify(contexts))>2*1024*1024)throw new Error('本次探索证据超过 2 MiB，请减少所选脚本')
     const discovered=discoverSkills(project,settings.skillPaths)
     const skills=roundSkills(discovered, { explore:true })
     const observations=[],context={id,project,observations,settings,emit:this.emit}
     const options={project,includeProject:false,skillPaths:skills.map(skill=>skill.path),systemPromptOverride:qaSystemPrompt,
-      extraTools:[this.qa.tool(context)]}
+      extraTools:reportOnly?[]:[this.qa.tool(context)]}
     return this.runGeneration('ai_qa_explore',id,settings,options,async(job,event,prompt)=>{
       let saved=false
       try {
-        await this.qa.observe({...context,signal:job.controller.signal,probe:{kind:'page'}})
-        await prompt('请按 setup-test-qa 进行测试轮次后的只读探索，先用工具观察失败入口，再形成记录和候选新测试点。已实际取得的观察与原始报告如下。\n'+JSON.stringify({
+        if(!reportOnly)await this.qa.observe({...context,signal:job.controller.signal,probe:{kind:'page'}})
+        const evidenceId=reportOnly?`REPORT-${args.reportId}`:'OBS-1'
+        await prompt((reportOnly?'请按 setup-test-qa 复盘官方 Cypress 原始报告。此轮无可读的实时页面，不调用观察工具；只引用原始 REPORT 证据形成记录与候选测试点，保留准确重放与业务终态待核验。':'请按 setup-test-qa 进行测试轮次后的只读探索，先用工具观察失败入口，再形成记录和候选新测试点。已实际取得的观察与原始报告如下。')+'\n'+JSON.stringify({
           runnerApi,contexts,observations,priorAnalyses:this.qa.prior(project,Math.min(...contexts.map(item=>item.round))),
           notes:{text:notes,source:'用户补充',verified:false},skills:skillContents(skills),
-          output:{summary:'复盘摘要',records:[{evidenceId:'OBS-1',hypothesis:'根据观察形成假设',nextCommand:'下一条只读观察或待评审测试步骤'}],
-            testPoints:[{id:'TP-1',title:'新路径标题',expected:'可观察预期',evidenceIds:['OBS-1'],reason:'为何补充'}]}}))
+          output:{summary:'复盘摘要',records:[{evidenceId,hypothesis:'根据证据形成假设',nextCommand:'下一条只读观察或待评审测试步骤'}],
+            testPoints:[{id:'TP-1',title:'新路径标题',expected:'可观察预期',evidenceIds:[evidenceId],reason:'为何补充'}]}}))
         job.controller.signal.throwIfAborted()
         if(modelResponse(job.session,event)?.stopReason==='toolUse') {
           job.session.setActiveToolsByName([])

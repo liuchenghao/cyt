@@ -16,6 +16,7 @@ mod navigation;
 mod artifacts;
 use artifacts::*;
 mod reporting;
+mod official_cypress;
 use reporting::*;
 mod feedback;
 use feedback::*;
@@ -36,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ttt_core::{
-    browsers, example_project, load_project, probe_browser, run_project, Browser, LiveSession,
+    browsers, example_project, inspect_project, load_project, probe_browser, run_project, Browser, LiveSession,
     ProjectInfo, RunEvent, RunOptions, Until,
 };
 use serde::Serialize;
@@ -108,6 +109,8 @@ struct RunRequest {
     #[serde(default)]
     manual: bool,
     #[serde(default)]
+    engine: RunEngine,
+    #[serde(default)]
     overrides: std::collections::HashMap<String, String>,
     browser: String,
     headless: bool,
@@ -124,6 +127,10 @@ struct RunRequest {
     keep_open: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RunEngine { #[default] Rust, Cypress }
+
 #[tauri::command]
 fn app_info() -> AppInfo {
     AppInfo {
@@ -139,7 +146,7 @@ fn example_path(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 fn open_project(path: String) -> Result<ProjectInfo, String> {
-    load_project(Path::new(&path))
+    inspect_project(Path::new(&path))
 }
 
 #[tauri::command]
@@ -150,9 +157,13 @@ fn verify_browser(path: String) -> Result<String, String> {
 #[tauri::command]
 async fn run_specs(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     request: RunRequest,
 ) -> Result<Value, String> {
+    if request.engine == RunEngine::Cypress && window.label() != "main" {
+        return Err("官方 Cypress 只能从 ttt 桌面主窗口运行。".into());
+    }
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || execute_run(Some(&app), &state, request))
         .await
@@ -183,9 +194,14 @@ fn execute_run(
     let mut evidence_bytes = 0usize;
     let mut evidence_truncated = false;
     let root = std::fs::canonicalize(&request.project).map_err(|e| e.to_string())?;
-    let info = load_project(&root)?;
-    let evidence_paths = if request.specs.is_empty() { info.specs } else { request.specs.clone() };
-    for spec in &evidence_paths {
+    let official = request.engine == RunEngine::Cypress;
+    let info = if official { inspect_project(&root)? } else { load_project(&root)? };
+    let evidence_paths = if request.specs.is_empty() { &info.specs } else { &request.specs };
+    if official {
+        official_cypress::validate(&request, &root, evidence_paths, &info.specs)?;
+        report_request["browser"] = json!(format!("官方 Cypress · {}", if request.browser == "electron" { "Electron" } else { Path::new(&request.browser).file_name().and_then(|name| name.to_str()).unwrap_or(&request.browser) }));
+    }
+    for spec in evidence_paths {
         let disk = std::fs::canonicalize(root.join(spec)).ok().filter(|p| p.starts_with(&root));
         let content = request.overrides.get(spec).cloned().or_else(|| disk.and_then(|p| {
             if std::fs::metadata(&p).ok()?.len() > 1024 * 1024 { return None; }
@@ -206,8 +222,8 @@ fn execute_run(
     let _workflow = HostWorkflowGuard::new(state);
     state.stop.store(false, Ordering::Relaxed);
     state.control.reset();
-    *state.active_browser.lock().map_err(|e| e.to_string())? = request.browser.clone();
-    let keep = request.keep_open || !request.headless;
+    *state.active_browser.lock().map_err(|e| e.to_string())? = if official { official_cypress::ACTIVE.into() } else { request.browser.clone() };
+    let keep = !official && (request.keep_open || !request.headless);
     let isolated = info.test_isolation;
     let held_isolated = state.page.lock().ok().is_some_and(|slot| slot.as_ref().is_some_and(|w| w.label()=="aut-isolated"));
     if !keep || isolated || held_isolated {
@@ -241,12 +257,39 @@ fn execute_run(
         })
             as Box<dyn FnMut(&str) -> Result<Value, String> + Send>
     });
-    let until = match (request.until_spec, request.until_test, request.until_command) {
-        (Some(spec), Some(test), Some(command)) => Some(Until { spec, test, command }),
+    let until = match (&request.until_spec, &request.until_test, request.until_command) {
+        (Some(spec), Some(test), Some(command)) => Some(Until { spec: spec.clone(), test: test.clone(), command }),
         _ => None,
     };
     let evidence_events = Mutex::new((Vec::<Value>::new(), 0usize, false));
-    let execution = run_project(
+    let record_event = |event: RunEvent| {
+        publish(app, state, &event, run_id.as_deref());
+        if let Ok(mut capture) = evidence_events.lock() {
+            let value = json!({"receivedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t|t.as_millis() as u64).unwrap_or(0),
+                "id":event.id,"attempt":event.attempt,"runId":run_id,"phase":event.phase,"status":event.status,"spec":event.spec,"test":event.test,"command":event.command,"detail":event.detail});
+            let size = value.to_string().len();
+            if capture.0.len() < 20000 && capture.1 + size <= 8 * 1024 * 1024 { capture.0.push(value); capture.1 += size; }
+            else { capture.2 = true; }
+        }
+    };
+    let mut official_evidence = None;
+    let mut interruption = None;
+    let execution = if official {
+        official_cypress::run(app, state, &root, evidence_paths, &request).and_then(|reply| {
+            official_evidence = reply.evidence;
+            if let Some(evidence) = &official_evidence {
+                if let Some(base) = evidence["baseUrl"].as_str() { report_request["baseUrl"] = json!(base); }
+                if let Some(browser) = evidence["browser"].as_str() { report_request["browser"] = json!(format!("官方 Cypress · {browser}")); }
+            }
+            let summary = reply.summary.ok_or_else(|| reply.interruption.clone().unwrap_or_else(|| "官方 Cypress 未返回测试结果。".into()))?;
+            interruption = reply.interruption;
+            for (index, result) in summary.tests.iter().enumerate() {
+                record_event(RunEvent { id: index as u64 + 1, attempt: 0, phase: "test".into(), status: result.status.clone(),
+                    spec: result.spec.clone(), test: result.name.clone(), command: String::new(), detail: result.error.clone().unwrap_or_default() });
+            }
+            Ok(summary)
+        })
+    } else { run_project(
         RunOptions {
             mode: if request.manual { ttt_core::RunMode::Manual } else if request.headless { ttt_core::RunMode::Run } else { ttt_core::RunMode::Open },
             project: Path::new(&request.project).to_path_buf(),
@@ -263,18 +306,11 @@ fn execute_run(
             until,
             hold: keep.then(|| Arc::clone(&state.live)),
         },
-        &|event| {
-            publish(app, state, &event, run_id.as_deref());
-            if let Ok(mut capture) = evidence_events.lock() {
-                let value = json!({"receivedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t|t.as_millis() as u64).unwrap_or(0),
-                    "id":event.id,"attempt":event.attempt,"runId":run_id,"phase":event.phase,"status":event.status,"spec":event.spec,"test":event.test,"command":event.command,"detail":event.detail});
-                let size = value.to_string().len();
-                if capture.0.len() < 20000 && capture.1 + size <= 8 * 1024 * 1024 { capture.0.push(value); capture.1 += size; }
-                else { capture.2 = true; }
-            }
-        },
-    );
-    let interruption = execution.as_ref().err().cloned();
+        &record_event,
+    ) };
+    if !state.stop.load(Ordering::Relaxed) || !official {
+        interruption = interruption.or_else(|| execution.as_ref().err().cloned());
+    }
     let summary = execution.unwrap_or_else(|_| ttt_core::RunSummary { passed:0,failed:0,cancelled:state.stop.load(Ordering::Relaxed),tests:Vec::new() });
     if keep && !summary.cancelled {
         closer.0.take();
@@ -287,6 +323,11 @@ fn execute_run(
     let capture = evidence_events.into_inner().map_err(|e|e.to_string())?;
     report_request["evidence"]=json!({"request":evidence_request,"specs":evidence_specs,"events":capture.0,
         "truncated":evidence_truncated || capture.2,"testIsolation":isolated,"retries":info.retries,"runtime":env!("CARGO_PKG_VERSION"),"cwd":root,"initialFixture":null,"finalState":null});
+    if official {
+        report_request["evidence"]["cypress"] = json!(official_evidence);
+        report_request["evidence"]["testIsolation"] = Value::Null;
+        report_request["evidence"]["retries"] = Value::Null;
+    }
     report_request["interruption"]=json!(interruption);
     report_request["incomplete"]=json!(interruption.is_some());
     report_request["deferPostReview"]=json!(request.round.is_some());
@@ -410,8 +451,9 @@ fn publish(app: Option<&AppHandle>, state: &AppState, event: &RunEvent, run_id: 
 
 fn stop_browser(state: &AppState) {
     state.stop.store(true, Ordering::Relaxed);
-    let pid = state.pid.lock().ok().and_then(|slot| *slot);
-    if let Some(pid) = pid { ttt_core::stop_browser_process(pid); }
+    if let Ok(slot) = state.pid.lock() {
+        if let Some(pid) = *slot { ttt_core::stop_browser_process(pid); }
+    }
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {

@@ -113,6 +113,24 @@ test('aggregate IDs cannot be re-used to double-count a single actual run',t=>{
   assert.throws(()=>store.batch({project,reportIds:[aggregate.reportId],requestedRounds:1}),/原始运行报告/)
 })
 
+test('spec compilation interruptions appear in both report formats without counting as failed cases',t=>{
+  const project=directory(t),store=new ReportStore()
+  const first=store.write({project,summary:pass})
+  const second=store.write({project,round:2,summary:{passed:0,failed:0,cancelled:false,tests:[]},
+    incomplete:true,interruption:'broken.cy.js: 编译失败 <tag> private-value'},'private-value')
+  const batch=store.batch({project,reportIds:[first.reportId,second.reportId],requestedRounds:2})
+  for(const report of [second,batch]) {
+    for(const file of report.files.slice(0,2)) {
+      assert.match(file.content,/运行中断/)
+      assert.match(file.content,/broken\.cy\.js: 编译失败 &lt;tag&gt; &lt;REDACTED&gt;/)
+      assert.doesNotMatch(file.content,/private-value/)
+    }
+    assert.match(report.files[0].content,/失败：0/)
+  }
+  assert.match(batch.files[0].content,/第 2 轮：broken\.cy\.js/)
+  assert.match(batch.files[0].content,/已完成轮次：1 \/ 2/)
+})
+
 test('redaction covers Basic authorization and full quoted multiword credentials',()=>{
   for(const value of ['Authorization: Basic dXNlcjpwYXNz','Authorization="Bearer real-token secret tail"','password="two word secret"',"password='other multiword secret'",'"apiKey": "quoted token value"']) {
     const text=redactReportText(value)

@@ -194,6 +194,8 @@ input[type=file]::-webkit-file-upload-button { box-sizing: border-box; height: 2
 }
 .bar button { flex-shrink: 0; }
 .bar select { width: auto; min-width: 128px; max-width: 100%; background: transparent; }
+.bar .runner-engine { min-width: 0; }
+.runner-options > [hidden] { display: none; }
 
 .metrics {
   display: grid;

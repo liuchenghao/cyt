@@ -47,6 +47,96 @@ fn empty_or_oversized_request_ids_do_not_start_a_run() {
 }
 
 #[test]
+fn debug_bridge_cannot_start_official_cypress() {
+    let reply = dispatch(&state(), "run_specs", &json!({"request": {
+        "project":"/unused", "specs":[], "engine":"cypress", "browser":"electron", "headless":true
+    }}));
+    assert!(reply.unwrap_err().contains("桌面主窗口"));
+}
+
+#[test]
+#[ignore = "requires an installed Cypress npm package and its Electron binary"]
+fn official_cypress_runs_disk_specs_reports_outcomes_and_stops() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!("ttt-cypress smoke [{nonce}],{}", std::process::id())));
+    let root = &scratch.0;
+    std::fs::create_dir_all(root.join("cypress/e2e")).unwrap();
+    std::fs::write(root.join("cypress.config.js"), r#"
+        const {writeFileSync} = require('node:fs')
+        const retries = 1
+        module.exports = {retries, video:false, e2e:{supportFile:false,setupNodeEvents(on){
+          on('task',{twice: n=>n*2, hold(){writeFileSync('task.pid',String(process.pid));return new Promise(()=>{})}})
+        }}}
+    "#).unwrap();
+    let spec = "cypress/e2e/mixed.cy.js";
+    let invalid = "cypress/e2e/invalid.cy.js";
+    let waiting = "cypress/e2e/waiting.cy.js";
+    let source = r#"
+        it('dynamic task',()=>cy.task('twice',21).then(v=>{const expected=40+2;expect(v).to.equal(expected)}))
+        it('retry', function(){expect(this.test.currentRetry()).to.equal(1)})
+        it('failure',()=>expect(1).to.equal(2))
+        it.skip('skip',()=>{})
+    "#;
+    std::fs::write(root.join(spec), source).unwrap();
+    std::fs::write(root.join(invalid), "it('invalid', () =>").unwrap();
+    std::fs::write(root.join(waiting), "it('wait for stop',()=>cy.task('hold',null,{timeout:60000}))").unwrap();
+    let request = |specs: &[&str], round: u32| json!({"project":root,"specs":specs,"engine":"cypress",
+        "browser":"electron","headless":true,"round":round,"runId":format!("cypress-smoke-{round}")});
+    let state = Arc::new(AppState { ai: AiService::isolated(root.join("local-home")), ..state() });
+    std::fs::create_dir(root.join("local-home")).unwrap();
+    let events = state.events.subscribe();
+    let mut step = request(&[spec],1);
+    step["untilCommand"] = json!(1);
+    assert!(execute_run(None, &state, serde_json::from_value(step).unwrap()).unwrap_err().contains("单步"));
+    let result = execute_run(None, &state, serde_json::from_value(request(&[spec,invalid],1)).unwrap()).unwrap();
+    assert_eq!(result["passed"], 2, "{result}");
+    assert_eq!(result["failed"], 1, "{result}");
+    assert!(!result["cancelled"].as_bool().unwrap());
+    assert!(result["interruption"].as_str().unwrap().contains(invalid));
+    let cases = result["tests"].as_array().unwrap();
+    assert!(cases.iter().any(|t| t["name"]=="retry" && t["flaky"]==true && t["attempts"][0]["status"]=="failed"));
+    assert!(cases.iter().any(|t| t["name"]=="skip" && t["status"]=="pending"));
+    assert!(cases.iter().any(|t| t["name"]=="failure" && t["error"].as_str().unwrap().contains("expected 1 to equal 2")));
+    assert!(events.try_iter().filter_map(|line|serde_json::from_str::<Value>(&line).ok()).any(|event|
+        event["runId"]=="cypress-smoke-1" && event["test"]=="dynamic task" && event["status"]=="passed"));
+    let report_path = |result: &Value| PathBuf::from(result["report"]["directory"].as_str().unwrap_or_else(|| panic!("report missing: {}",result["reportError"])));
+    let evidence: Value = serde_json::from_slice(&std::fs::read(report_path(&result).join("evidence.json")).unwrap()).unwrap();
+    assert_eq!(evidence["evidence"]["request"]["engine"], "cypress");
+    assert!(evidence["evidence"]["specs"].as_array().unwrap().iter().any(|snapshot|snapshot["path"]==spec && snapshot["content"]==source));
+    assert_eq!(std::fs::read_to_string(root.join(spec)).unwrap(), source);
+
+    let other = Arc::clone(&state);
+    let request = serde_json::from_value(request(&[waiting], 2)).unwrap();
+    let worker = std::thread::spawn(move || execute_run(None, &other, request));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !root.join("task.pid").is_file() && !worker.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let task_pid = std::fs::read_to_string(root.join("task.pid"));
+    let owned_pid = *state.pid.lock().unwrap();
+    stop_browser(&state);
+    let stopped = worker.join().unwrap().unwrap();
+    assert!(task_pid.is_ok(), "Cypress task did not start: {stopped}");
+    assert!(owned_pid.is_some());
+    assert_eq!(stopped["cancelled"], true);
+    assert!(stopped.get("interruption").is_none());
+    assert!(report_path(&stopped).join("evidence.json").is_file());
+    assert!(state.pid.lock().unwrap().is_none());
+    #[cfg(unix)]
+    for pid in [owned_pid.unwrap().to_string(), task_pid.unwrap()] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::process::Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success() {
+            assert!(std::time::Instant::now() < deadline, "Cypress process {pid} remained alive after stop");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+#[test]
 fn manual_runs_return_real_results_without_persisting_round_reports() {
     let Some(browser)=browsers().into_iter().find(|browser|browser.name=="chrome") else { return; };
     let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
