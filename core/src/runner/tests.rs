@@ -52,7 +52,7 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, counter: None };
+    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: None };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
@@ -289,7 +289,7 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, counter: None };
+    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: None };
     let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
@@ -347,15 +347,112 @@ fn run_dom_fixture(html: &str, source: &str, passes: usize, errors: &[&str]) {
     run_fixture(html, source, passes, errors, None);
 }
 
+struct Echo;
+impl super::TaskRunner for Echo {
+    fn execute(&self, name: &str, arg: Option<serde_json::Value>, _: Option<u64>, _: &mut dyn FnMut() -> Result<(), String>) -> Result<serde_json::Value, String> {
+        assert_eq!(name, "echo", "a failed synchronous assertion must not dispatch a task");
+        Ok(arg.unwrap())
+    }
+}
+
+#[test]
+fn captures_requests_and_page_snapshots_in_browsers() {
+    run_fixture(include_str!("../../tests/fixtures/capture.html"), r#"
+        it('keeps start order when replies finish in reverse order', () => {
+            const seen = []
+            cy.intercept('GET','/items', r=>{
+                seen.push(r.query)
+                if (r.query.page === '1') { return r.reply({delay:350,body:1}) }
+                r.reply({body:2})
+            }).as('items')
+            cy.visit('/')
+            cy.then(()=>{expect(seen).to.have.length(0)})
+            cy.get('#start').click()
+            cy.wait('@items').its('response.body').should('eq',2)
+            cy.then(()=>{
+                expect(seen).to.have.length(2)
+                expect(seen[0].q).to.eq('a b+c')
+                expect(seen[0].tag[1]).to.eq('y')
+                expect(seen[1].page).to.eq('2')
+            })
+            cy.wait('@items').its('response.body').should('eq',1)
+            cy.reload()
+            cy.then(()=>{cy.task('echo','queries='+JSON.stringify(seen))}).should('include','"page":"2"')
+        })
+        it('filters assignments but still responds and counts all hits', () => {
+            let q = null
+            cy.intercept('GET','/items', r=>{
+                if (String(r.query.page) === '1') q = r.query
+                r.reply({body:{}})
+            }).as('items')
+            cy.visit('/')
+            cy.get('#start').click()
+            cy.get('@items.all').should('have.length',2)
+            cy.then(()=>{expect(q.page).to.eq('1');expect(q.name).to.be.undefined})
+        })
+        it('distinguishes initial null, explicit null, false and missing after wait', () => {
+            let received = null
+            cy.intercept('POST','/save', r=>{received=r.body;return r.reply({body:{}})}).as('save')
+            cy.visit('/')
+            cy.window().then(()=>{expect(received && received.note).to.be.null})
+            cy.get('#post').click()
+            cy.wait('@save')
+            cy.window().then(()=>{
+                cy.task('echo','id='+JSON.stringify(received && received.rows[0].id))
+                expect(received).to.not.be.null
+                expect(received.active).to.eq(false)
+                expect(received.note).to.be.null
+                expect(received.other).to.be.undefined
+            }).should('eq','id=7')
+            cy.then(()=>{cy.task('echo','other='+JSON.stringify(received.other))}).should('eq','other=undefined')
+        })
+        it('reads trimmed UTF-16 length and distinguishes empty storage from missing', () => {
+            cy.visit('/')
+            cy.window().then(w=>{
+                const t = document.body.innerText.trim()
+                cy.task('echo','url='+w.location.pathname+' len='+t.length)
+                expect(t).to.have.length(3)
+                expect(t.length).to.eq(3)
+            }).should('eq','url=/ len=3')
+            cy.window().then(w=>{
+                const val = w.localStorage.getItem('empty')
+                cy.task('echo','present='+(val !== null)+' path='+w.location.pathname)
+                expect(val).to.not.be.null
+            }).should('eq','present=true path=/')
+            cy.window().then(w=>{const missing=w.localStorage.getItem('unset');expect(missing).to.be.null})
+        })
+        it('rejects unguarded reads on null', () => {
+            let q = null
+            cy.intercept('GET','/items', r=>{q=r.query;r.reply({body:1})})
+            cy.then(()=>{expect(q.page).to.be.undefined})
+        })
+        it('never dispatches on a failed check', () => {
+            cy.visit('/')
+            cy.window().then(w=>{
+                const val=w.localStorage.getItem('unset')
+                cy.task('never','exists='+(val !== null))
+                expect(val).to.not.be.null
+            })
+        })
+        it('does not invent a value for unreadable bodies', () => {
+            let data = null
+            cy.intercept('POST','/stream', r=>{data=r.body;r.reply({body:1})})
+            cy.visit('/?stream')
+            cy.get('#start').click()
+            cy.then(()=>{expect(data).to.be.null})
+        })
+        it('does not silently truncate request history', () => {
+            const seen = []
+            cy.intercept('GET','/many', r=>{seen.push(r.query);r.reply({delay:1500,body:1})})
+            cy.visit('/?overflow')
+            cy.get('#start').click()
+            cy.then(()=>{expect(seen.length).to.eq(64)})
+        })
+    "#, 4, &["中间字段为 null", "第 1 条 expect", "无法同步采集请求体", "请求采集历史超过 64 条"], Some(&Echo));
+}
+
 #[test]
 fn counted_query_responses_in_browsers() {
-    struct Echo;
-    impl super::TaskRunner for Echo {
-        fn execute(&self, name: &str, arg: Option<serde_json::Value>, _: Option<u64>, _: &mut dyn FnMut() -> Result<(), String>) -> Result<serde_json::Value, String> {
-            assert_eq!(name, "echo", "a failed synchronous assertion must not dispatch a task");
-            Ok(arg.unwrap())
-        }
-    }
     run_fixture(include_str!("../../tests/fixtures/network.html"), r#"
         it('counts the correct route independently of aliases and consumed responses', () => {
             let hits = 0

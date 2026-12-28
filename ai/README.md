@@ -331,6 +331,15 @@ response or two responses selected by a single query field (`===` or `!==` a str
 An unconditional `n++`, `n += 1` or `seen = true` before the reply binds a local zero
 counter or false flag to that route. A zero-parameter `then` can assert the observed value
 once, with or without a queued log task. Consuming an alias does not reset its count.
+Alternatively a route can assign `req.query` or `req.body` to a local initialized to
+`null`, or push it into a local empty array. An optional query condition filters the
+capture only. Requests are recorded at start, independently of response order or `wait`.
+A history holds up to 64 entries and 1 MiB; overflow and unreadable request bodies fail
+the read. A single callback can check fields and constant indices of one capture and
+pass a prefixed `JSON.stringify` result to a task. `window().then` also supports a
+local derived from `document.body.innerText.trim()` (the application document) or
+`win.localStorage.getItem('key')`. Only UTF-16 text length or storage presence may be
+logged alongside a location field. Failed synchronous checks cancel the queued task.
 These extensions are for disk specs only. They do not enable callbacks or tasks in AI
 drafts or the HTTP bridge. Use official Cypress for general JS.
 

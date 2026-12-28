@@ -1,5 +1,6 @@
 mod callback;
 mod routes;
+pub(crate) use routes::{RouteBinding, CaptureSource};
 pub(crate) mod config;
 use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
@@ -21,7 +22,7 @@ pub(crate) struct Call {
     pub expected_scalar: Option<Value>,
     pub checks: Vec<(CallbackRead, Call)>,
     pub task_input: Option<Box<TaskInput>>,
-    pub counter: Option<usize>,
+    pub route: Option<Box<RouteBinding>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub(crate) enum TaskInput {
     Static(Option<Value>),
     Location { prefix: String, field: String },
     Route { slot: usize, name: String, flag: bool, prefix: String, suffix: String, field: Option<String> },
+    Snapshot { read: SnapshotRead, prefix: String, suffix: String, field: Option<String> },
     CookiePresent { prefix: String },
 }
 
@@ -36,7 +38,26 @@ pub(crate) enum TaskInput {
 pub(crate) enum CallbackRead {
     Path(String),
     Counter(String),
+    Snapshot(SnapshotRead),
     Dom { queries: Vec<CallbackQuery>, field: CallbackField },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SnapshotRead {
+    Request { slot: usize, name: String, path: String, guarded: bool },
+    BodyText { length: bool },
+    Storage(String),
+}
+
+impl SnapshotRead {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Request { name, path, .. } if path.is_empty() => name.clone(),
+            Self::Request { name, path, .. } => format!("{name}.{path}"),
+            Self::BodyText { length } => if *length { "bodyText.length" } else { "bodyText" }.into(),
+            Self::Storage(_) => "localStorage.getItem".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -52,6 +73,7 @@ impl Call {
             let mut label = format!("task {:?}", self.args[0]);
             for (read, check) in &self.checks {
                 if let CallbackRead::Path(path) | CallbackRead::Counter(path) = read { label.push_str(&format!("; {path} {}", check.label())); }
+                if let CallbackRead::Snapshot(value) = read { label.push_str(&format!("; {} {}", value.label(), check.label())); }
             }
             return label;
         }
@@ -60,6 +82,7 @@ impl Call {
                 let path = match read {
                     CallbackRead::Path(path) if path.is_empty() => "subject".into(),
                     CallbackRead::Path(path) | CallbackRead::Counter(path) => path.clone(),
+                    CallbackRead::Snapshot(value) => value.label(),
                     CallbackRead::Dom { queries, field } => {
                         let mut path = String::from("subject");
                         for query in queries {
@@ -1185,7 +1208,7 @@ impl<'a> Cursor<'a> {
                 return Ok(spawned);
             }
             self.skip_ws();
-            if env.route_vars.contains_key(&name) { return Err(self.err("不能重定义拦截计数变量")); }
+            if env.route_vars.contains_key(&name) { return Err(self.err("不能重定义拦截变量")); }
             env.static_values.remove(&name);
             if matches!(self.peek(), Some('{' | '[')) {
                 let value = self.parse_js_value(env)?;
@@ -1591,7 +1614,7 @@ fn parse_commands_with_return(
             "let" | "var" | "function" if env.mode == Mode::Proposal => {
                 return Err(cursor.err("自动化草案只允许静态 const 与直接命令链"));
             }
-            "let" if env.mode == Mode::Tasks && cursor.starts_counter() => cursor.route_variable(env)?,
+            "let" | "const" if env.mode == Mode::Tasks && cursor.starts_route_variable(&ident) => cursor.route_variable(env)?,
             "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
@@ -1761,7 +1784,7 @@ impl<'a> Cursor<'a> {
                     let kind = if window && calls.is_empty() { "windowTask" }
                         else if calls.is_empty() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
-                        else { return Err(self.err("回调内的 cy.task 仅支持拦截计数、window 的 location 字段或 Cookie 存在性")); };
+                        else { return Err(self.err("回调内的 cy.task 仅支持拦截变量、window 只读快照或 Cookie 存在性")); };
                     calls.push(self.assertion_callback(kind, env)?);
                     window = false;
                     self.skip_ws();
@@ -1771,7 +1794,7 @@ impl<'a> Cursor<'a> {
                 if env.mode == Mode::Tasks && calls.is_empty() && !env.route_vars.is_empty() && self.empty_arrow() {
                     calls.push(self.assertion_callback("routeCheck", env)?);
                     self.skip_ws();
-                    if self.peek() == Some('.') { return Err(self.err("拦截计数断言后不支持链式命令")); }
+                    if self.peek() == Some('.') { return Err(self.err("拦截变量断言后不支持链式命令")); }
                     break;
                 }
                 if window && env.mode == Mode::Tasks {
@@ -1783,7 +1806,14 @@ impl<'a> Cursor<'a> {
                         if self.peek() == Some('.') { return Err(self.err("window 清理后不支持链式命令")); }
                         break;
                     }
-                    let mut check = self.assertion_callback("then", env)?;
+                    let mut check = self.assertion_callback("windowCheck", env)?;
+                    if check.method == "routeCheck" {
+                        calls.push(check);
+                        self.skip_ws();
+                        if self.peek() == Some('.') { return Err(self.err("window 断言块不支持后续链式命令")); }
+                        break;
+                    }
+                    check.method = "then".into();
                     let Some((CallbackRead::Path(first), _)) = check.checks.first() else {
                         return Err(self.err("window 只支持同一个 location 字段的断言"));
                     };
@@ -1864,7 +1894,7 @@ impl<'a> Cursor<'a> {
                     timeout_ms: parsed.timeout_ms,
                     force: parsed.force,
                     expected_scalar: parsed.expected_scalar,
-                    counter: parsed.counter,
+                    route: parsed.route,
                     checks: Vec::new(),
                     task_input: None,
                 });
@@ -1879,7 +1909,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_args(&mut self, env: &Env, method: Option<&str>) -> Result<ParsedArgs, String> {
         let mut parsed = ParsedArgs {
-            counter: None,
+            route: None,
             args: Vec::new(),
             timeout_ms: None,
             force: false,
@@ -1904,9 +1934,9 @@ impl<'a> Cursor<'a> {
             }
             if env.mode == Mode::Tasks && method == Some("intercept") && parsed.args.len() == 2
                 && self.starts_route_callback() {
-                let (response, counter) = self.task_route(env)?;
+                let (response, binding) = self.task_route(env)?;
                 parsed.args.push(response);
-                parsed.counter = counter;
+                parsed.route = binding.map(Box::new);
                 continue;
             }
             if method == Some("wrap") && parsed.args.is_empty() {
@@ -1964,7 +1994,7 @@ impl<'a> Cursor<'a> {
 }
 
 struct ParsedArgs {
-    counter: Option<usize>,
+    route: Option<Box<RouteBinding>>,
     args: Vec<String>,
     timeout_ms: Option<u64>,
     force: bool,
@@ -2107,7 +2137,7 @@ fn chai_string(chunk: &str, name: &str) -> Option<String> {
 
 fn plain_call(method: &str, args: Vec<String>) -> Call {
     Call {
-        counter: None,
+        route: None,
         method: method.into(),
         args,
         timeout_ms: None,

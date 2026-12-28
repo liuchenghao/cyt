@@ -22,7 +22,7 @@ function installNetwork(routes) {
     if (pattern.startsWith('*')) return pattern.endsWith('*') ? target.includes(part) : target.endsWith(part)
     return pattern.endsWith('*') ? target.startsWith(part) : target === part
   }
-  function start(method, rawUrl) {
+  function start(method, rawUrl, body) {
     if (!routes.length) return
     let url
     try { url = new URL(rawUrl, document.baseURI) } catch { return }
@@ -31,7 +31,11 @@ function installNetwork(routes) {
       const route = routes[i]
       if (route.method !== method || !matches(route.pattern, url)) continue
       const id = route.id
-      emit({ id, started: true })
+      // Capture before any delayed reply. Completion and cy.wait have their own queue.
+      const event = { id, started: true }
+      if (route.captureUrl) event.url = text(url.href)
+      if (route.captureBody) event.requestBody = text(body)
+      emit(event)
       const stub = route.mock && (route.branches.find(b => url.searchParams.get(b.key) === b.value) || route)
       return {
         stub,
@@ -69,7 +73,9 @@ function installNetwork(routes) {
   const fetch = window.fetch
   if (fetch) window.fetch = function(input, init) {
     const request = input instanceof Request ? input : null
-    const hit = start(init?.method || request?.method, request ? request.url : input)
+    // A Request stream is not synchronously readable. Record it as unavailable,
+    // but still allow the completion queue to read its clone asynchronously.
+    const hit = start(init?.method || request?.method, request ? request.url : input, init?.body ?? request)
     if (!hit) return fetch.apply(this, arguments)
     const body = request && init?.body == null ? readClone(request).catch(() => null) : text(init?.body)
     const { stub } = hit
@@ -113,7 +119,7 @@ function installNetwork(routes) {
   }
   proto.send = function(body) {
     const info = requests.get(this)
-    const hit = info && start(info.method, info.url)
+    const hit = info && start(info.method, info.url, body)
     if (!hit) return send.apply(this, arguments)
     const req = text(body)
     const { stub } = hit

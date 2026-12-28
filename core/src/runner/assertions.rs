@@ -36,7 +36,7 @@ pub(super) fn assert_callback(
             let element = Subject::Element(locator);
             let queries: Vec<&[_]> = call.checks.iter().map(|(read, _)| match read {
                 CallbackRead::Dom { queries, .. } => queries.as_slice(),
-                CallbackRead::Path(_) | CallbackRead::Counter(_) => &[],
+                CallbackRead::Path(_) | CallbackRead::Counter(_) | CallbackRead::Snapshot(_) => &[],
             }).collect();
             poll(stop, budget, || session.query_group(&element, &queries).map_err(classify), |states| {
                 if states.len() != queries.len() {

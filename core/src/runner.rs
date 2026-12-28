@@ -1,6 +1,7 @@
 mod cases;
 mod commands;
 mod assertions;
+mod snapshots;
 mod support;
 #[cfg(test)]
 mod tests;

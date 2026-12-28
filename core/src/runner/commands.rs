@@ -110,6 +110,12 @@ pub(super) fn apply_call(
             use crate::spec::TaskInput;
             let arg = match call.task_input.as_deref() {
                 Some(TaskInput::Static(arg)) => arg.clone(),
+                Some(TaskInput::Snapshot {read, prefix, suffix, field}) => {
+                    let snapshot = snapshots::Snapshot::load(session, read, field.as_deref())?;
+                    snapshot.check(call, base_url)?;
+                    if call.method == "routeCheck" { return Ok(()); }
+                    Some(snapshot.argument(read, prefix, suffix)?)
+                }
                 Some(TaskInput::CookiePresent { prefix }) => {
                     let Some(Subject::Cookie(key)) = subject else { return Err(StepError::Failed("task 缺少 Cookie 对象".into())); };
                     let present = session.cookie(key).map_err(classify)?.is_some();
@@ -157,18 +163,18 @@ pub(super) fn apply_call(
         "visit" => {
             let target = expand_base(&call.args[0], base_url);
             let url = resolve_url(base_url, &target).map_err(StepError::Failed)?;
-            session.flush_counters().map_err(classify)?;
+            session.flush_bindings().map_err(classify)?;
             session.navigate(&url).map_err(classify)?;
             *subject = None;
             Ok(())
         }
         "reload" => {
-            session.flush_counters().map_err(classify)?;
+            session.flush_bindings().map_err(classify)?;
             session.reload().map_err(classify)?;
             Ok(())
         }
         "go" => {
-            session.flush_counters().map_err(classify)?;
+            session.flush_bindings().map_err(classify)?;
             session.go(history_delta(&call.args[0])?).map_err(classify)?;
             Ok(())
         }
@@ -184,7 +190,7 @@ pub(super) fn apply_call(
         }
         "intercept" => {
             session
-                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str), call.counter)
+                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str), call.route.as_deref())
                 .map_err(classify)?;
             *subject = None;
             Ok(())

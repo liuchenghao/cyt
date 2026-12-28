@@ -198,6 +198,10 @@ fn next_subject(
                 let required = if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::CookiePresent { .. })) { "cookie" } else { "none" };
                 if subject != required { return Err(format!("task 需要 {required}，当前为 {subject}")); }
                 for (read, check) in &call.checks {
+                    if matches!(read, CallbackRead::Snapshot(_)) {
+                        next_subject("json", check, false)?;
+                        continue;
+                    }
                     if let (Some(crate::spec::TaskInput::Route { name, flag, .. }), CallbackRead::Counter(path)) = (call.task_input.as_deref(), read) {
                         if name == path {
                             if *flag {
@@ -238,7 +242,7 @@ fn next_subject(
             let kind = match read {
                 CallbackRead::Path(path) if path.is_empty() => subject,
                 CallbackRead::Path(path) => property_type(subject, path)?,
-                CallbackRead::Counter(_) => return Err("拦截计数只能用于独立 then".into()),
+                CallbackRead::Counter(_) | CallbackRead::Snapshot(_) => return Err("动态读取只能用于独立 then".into()),
                 CallbackRead::Dom { field, .. } if subject == "element" => match field {
                     CallbackField::Elements => "element",
                     CallbackField::Length => "number",

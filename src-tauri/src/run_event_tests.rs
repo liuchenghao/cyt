@@ -172,7 +172,7 @@ fn manual_runs_return_real_results_without_persisting_round_reports() {
 fn rust_node_login_history() {
     let root = std::env::var("TTT_TASK_PROJECT").unwrap();
     let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
-    let specs = [2, 4, 6, 7, 9, 13, 14, 15, 16, 17].map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js"));
+    let specs = [2, 4, 6, 7, 9, 13, 14, 15, 16, 17, 18, 19, 20].map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js"));
     let request = serde_json::from_value(json!({"project":root,"specs":specs,"engine":"rust-node",
         "browser":browser.path,"headless":true,"manual":true})).unwrap();
     let state = state();
@@ -185,7 +185,13 @@ fn rust_node_login_history() {
         serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks})).unwrap();
     }
     let failures: Vec<_> = result["tests"].as_array().unwrap().iter().filter(|t| t["status"] != "passed").collect();
-    assert_eq!(result["passed"], 48, "{failures:?}");
-    assert_eq!(result["failed"], 0);
-    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 22);
+    // NN2 asserts an empty body at 1200 ms. The app renders a six-unit error
+    // toast for the mocked business error, so its queued log must not run.
+    assert_eq!(result["passed"], 56, "{failures:?}");
+    assert_eq!(result["failed"], 1);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["spec"], "cypress/e2e/login-explore-r18.cy.js");
+    assert!(failures[0]["name"].as_str().unwrap().contains("NN2"));
+    assert_eq!(failures[0]["error"], "第 2 条 expect：bodyText 长度实际为 6，期望 0");
+    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 30);
 }

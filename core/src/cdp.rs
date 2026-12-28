@@ -11,6 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use crate::spec::{CaptureSource, RouteBinding};
+
+mod capture;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,7 +96,8 @@ fn json_path<'a>(root: &Value, mut parts: impl Iterator<Item = &'a str>) -> Opti
     Some(value.clone())
 }
 
-fn callback_path(root: &Value, path: &str) -> Result<Option<Value>, String> {
+pub(crate) fn callback_path(root: &Value, path: &str) -> Result<Option<Value>, String> {
+    if path.is_empty() { return Ok(Some(root.clone())); }
     let mut keys = path.split('.').peekable();
     let mut value = root;
     while let Some(key) = keys.next() {
@@ -162,7 +166,9 @@ struct RouteBranch {
 
 struct Route {
     id: u64,
-    counter: Option<usize>,
+    binding: Option<RouteBinding>,
+    captured: Result<Value, &'static str>,
+    capture_bytes: usize,
     mock: bool,
     method: String,
     pattern: String,
@@ -808,7 +814,7 @@ impl ChromeSession {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>, counter: Option<usize>) -> Result<(), String> {
+    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>, binding: Option<&RouteBinding>) -> Result<(), String> {
         // Retain native interception for resources outside fetch/XHR. A listener
         // alone never enables interception or supplies a synthetic response.
         if raw.is_some() && self.script.is_none() && self.native_stubs.is_none() {
@@ -817,7 +823,9 @@ impl ChromeSession {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (status, body, delay, branches) = split_stub_branches(raw.unwrap_or_default());
         self.routes.push(Route {
-            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(), counter,
+            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(), binding: binding.cloned(),
+            captured: Ok(if matches!(binding, Some(RouteBinding::Capture { history: true, .. })) { json!([]) } else { Value::Null }),
+            capture_bytes: 2,
             method: method.to_ascii_uppercase(), pattern: pattern.to_string(),
             status, body, delay, branches, alias: String::new(), hits: 0,
             completed: VecDeque::new(), overflow: false,
@@ -869,6 +877,8 @@ impl ChromeSession {
                         "body": route.body,
                         "id": route.id,
                         "mock": route.mock,
+                        "captureUrl": matches!(route.binding, Some(RouteBinding::Capture { source: CaptureSource::Query, .. } | RouteBinding::Capture { filter: Some(_), .. })),
+                        "captureBody": matches!(route.binding, Some(RouteBinding::Capture { source: CaptureSource::Body, .. })),
                         "delay": route.delay,
                         // query 条件分支也下发给 WebView 的 JS 拦截，
                         // 否则 WebView 模式仍返回静态默认 body（survey 数据丢失）。
@@ -923,7 +933,7 @@ impl ChromeSession {
             if item["overflow"] == true { return Err("网络记录超过缓存上限".into()); }
             let Some(route) = self.routes.iter_mut().find(|r| Some(r.id) == item["id"].as_u64()) else { continue };
             if item["started"] == true {
-                route.hits += 1;
+                route.started(item["url"].as_str(), item["requestBody"].as_str());
             } else {
                 let exchange = serde_json::from_value(item.clone()).map_err(|_| "网络记录格式错误")?;
                 route.complete(exchange);
@@ -953,12 +963,12 @@ impl ChromeSession {
             self.absorb_hits()?;
             String::new()
         };
-        self.routes.iter().rev().find(|route| route.counter == Some(slot))
+        self.routes.iter().rev().find(|route| route.binding == Some(RouteBinding::Counter(slot)))
             .map(|route| (route.hits, location)).ok_or_else(|| "计数变量没有对应的拦截".into())
     }
 
-    pub(crate) fn flush_counters(&mut self) -> Result<(), String> {
-        if self.routes.iter().any(|r| r.counter.is_some()) { self.absorb_hits()?; }
+    pub(crate) fn flush_bindings(&mut self) -> Result<(), String> {
+        if self.routes.iter().any(|r| r.binding.is_some()) { self.absorb_hits()?; }
         Ok(())
     }
 
@@ -1093,7 +1103,7 @@ impl ChromeSession {
         if !route.mock { return None; }
         let (status, body) = resolve_route_body(route, &url);
         let encoded = b64(body.as_bytes());
-        route.hits += 1;
+        route.started(Some(&url), request_body.as_deref());
         route.complete(Exchange {
             method, url, status,
             request_body: request_body.filter(|s| s.len() <= 1024 * 1024),
@@ -1118,12 +1128,9 @@ impl ChromeSession {
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
-        let posted = event
-            .pointer("/params/request/postData")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string();
-        let prepared = self.native_response(method, url, Some(posted));
+        let posted = event.pointer("/params/request/postData").and_then(Value::as_str)
+            .or_else(|| (event.pointer("/params/request/hasPostData") != Some(&Value::Bool(true))).then_some(""));
+        let prepared = self.native_response(method, url, posted.map(str::to_owned));
         if let Some((status, body)) = prepared {
             let id = self.send_only(
                 "Fetch.fulfillRequest",

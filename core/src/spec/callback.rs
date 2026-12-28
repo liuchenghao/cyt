@@ -59,6 +59,22 @@ pub(super) fn invalid_name(name: &str) -> bool {
 
 type Reads = HashMap<String, (CallbackRead, bool)>;
 
+fn location(path: &str) -> Option<String> {
+    path.strip_prefix("location.")
+        .filter(|key| matches!(*key, "pathname" | "href" | "search" | "hash" | "origin"))
+        .map(str::to_owned)
+}
+
+impl SnapshotRead {
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Request { slot, .. }, Self::Request { slot: other, .. }) => slot == other,
+            (Self::BodyText { .. }, Self::BodyText { .. }) => true,
+            _ => self == other,
+        }
+    }
+}
+
 impl Cursor<'_> {
     pub(super) fn has_task(&self, start: usize, end: usize) -> Result<bool, String> {
         let mut probe = Cursor {
@@ -126,6 +142,31 @@ impl Cursor<'_> {
         Ok(task)
     }
 
+    fn task_suffix(
+        &mut self,
+        reads: &mut Reads,
+        remaining: &mut usize,
+    ) -> Result<(String, Option<String>), String> {
+        self.skip_ws();
+        if !self.eat('+') {
+            return Ok((String::new(), None));
+        }
+        self.skip_ws();
+        let suffix = self.parse_quoted_static()?;
+        self.skip_ws();
+        if !self.eat('+') {
+            return Ok((suffix, None));
+        }
+        self.skip_ws();
+        let CallbackRead::Path(p) = self.callback_read(reads, remaining)? else {
+            return Err(self.err("需要 location 字段"));
+        };
+        Ok((
+            suffix,
+            Some(location(&p).ok_or_else(|| self.err("需要 location 字段"))?),
+        ))
+    }
+
     // Model the queued task separately from synchronous checks on the same snapshot.
     fn queued_task(
         &mut self,
@@ -159,36 +200,53 @@ impl Cursor<'_> {
             self.skip_ws();
             self.expect(')')?;
             TaskInput::CookiePresent { prefix }
+        } else if self.eat_ident("JSON") {
+            if reads.contains_key("JSON")
+                || env.static_values.contains_key("JSON")
+                || env.functions.contains_key("JSON")
+                || env.factories.contains_key("JSON")
+                || env.bindings.contains_key("JSON")
+            {
+                return Err(self.err("JSON 不能被遮蔽"));
+            }
+            self.route_tokens(&[".", "stringify", "("])?;
+            let CallbackRead::Snapshot(read @ SnapshotRead::Request { .. }) =
+                self.callback_expr(reads, remaining)?
+            else {
+                return Err(self.err("JSON.stringify 仅支持已绑定的请求采集变量"));
+            };
+            self.skip_ws();
+            self.expect(')')?;
+            TaskInput::Snapshot {
+                read,
+                prefix,
+                suffix: String::new(),
+                field: None,
+            }
+        } else if kind == "windowTask" && self.eat('(') {
+            self.skip_ws();
+            let CallbackRead::Snapshot(read @ SnapshotRead::Storage(_)) =
+                self.callback_read(reads, remaining)?
+            else {
+                return Err(self.err("存储任务只支持 (value !== null)"));
+            };
+            self.route_tokens(&["!==", "null", ")"])?;
+            let (suffix, field) = self.task_suffix(reads, remaining)?;
+            TaskInput::Snapshot {
+                read,
+                prefix,
+                suffix,
+                field,
+            }
         } else {
             let read = self.callback_read(reads, remaining)?;
-            let location = |path: &str| {
-                path.strip_prefix("location.")
-                    .filter(|key| {
-                        matches!(*key, "pathname" | "href" | "search" | "hash" | "origin")
-                    })
-                    .map(str::to_owned)
-            };
             if let CallbackRead::Counter(path) = read {
                 let var = env
                     .route_vars
                     .get(&path)
                     .filter(|v| v.bound.get())
                     .ok_or_else(|| self.err("需要已绑定的拦截变量"))?;
-                let mut suffix = String::new();
-                let mut field = None;
-                self.skip_ws();
-                if self.eat('+') {
-                    self.skip_ws();
-                    suffix = self.parse_quoted_static()?;
-                    self.skip_ws();
-                    if self.eat('+') {
-                        self.skip_ws();
-                        let CallbackRead::Path(p) = self.callback_read(reads, remaining)? else {
-                            return Err(self.err("需要 location 字段"));
-                        };
-                        field = Some(location(&p).ok_or_else(|| self.err("需要 location 字段"))?);
-                    }
-                }
+                let (suffix, field) = self.task_suffix(reads, remaining)?;
                 TaskInput::Route {
                     slot: var.slot,
                     name: path,
@@ -203,12 +261,61 @@ impl Cursor<'_> {
                 };
                 let field = location(&path)
                     .ok_or_else(|| self.err("需要已绑定的计数变量或 location 字段"))?;
-                TaskInput::Location { prefix, field }
+                self.skip_ws();
+                if self.eat('+') {
+                    self.skip_ws();
+                    let suffix = self.parse_quoted_static()?;
+                    self.route_tokens(&["+"])?;
+                    let CallbackRead::Snapshot(read @ SnapshotRead::BodyText { length: true }) =
+                        self.callback_read(reads, remaining)?
+                    else {
+                        return Err(self.err("location 后仅支持拼接正文长度"));
+                    };
+                    TaskInput::Snapshot {
+                        read,
+                        prefix,
+                        suffix,
+                        field: Some(field),
+                    }
+                } else {
+                    TaskInput::Location { prefix, field }
+                }
             }
         };
         self.skip_ws();
         self.expect(')')?;
         Ok((name, input))
+    }
+
+    fn callback_expr(
+        &mut self,
+        reads: &mut Reads,
+        remaining: &mut usize,
+    ) -> Result<CallbackRead, String> {
+        let read = self.callback_read(reads, remaining)?;
+        let CallbackRead::Snapshot(SnapshotRead::Request { slot, path, .. }) = &read else {
+            return Ok(read);
+        };
+        let end = self.i;
+        self.skip_ws();
+        if !self.rest().starts_with("&&") {
+            self.i = end;
+            return Ok(read);
+        }
+        self.route_tokens(&["&&"])?;
+        let mut right = self.callback_read(reads, remaining)?;
+        if let CallbackRead::Snapshot(SnapshotRead::Request {
+            slot: other,
+            guarded,
+            ..
+        }) = &mut right
+        {
+            if path.is_empty() && slot == other {
+                *guarded = true;
+                return Ok(right);
+            }
+        }
+        Err(self.err("短路表达式只能从同一请求变量的根读取字段"))
     }
 
     fn callback_read(
@@ -282,11 +389,17 @@ impl Cursor<'_> {
                 break;
             };
             match &mut read {
-                CallbackRead::Path(path) => {
+                CallbackRead::Path(path)
+                | CallbackRead::Snapshot(SnapshotRead::Request { path, .. }) => {
                     if !path.is_empty() {
                         path.push('.');
                     }
                     path.push_str(&field);
+                }
+                CallbackRead::Snapshot(SnapshotRead::BodyText { length })
+                    if !*length && field == "length" =>
+                {
+                    *length = true
                 }
                 CallbackRead::Dom {
                     field: kind @ CallbackField::Elements,
@@ -297,6 +410,11 @@ impl Cursor<'_> {
         }
         let size = match &read {
             CallbackRead::Path(path) | CallbackRead::Counter(path) => path.len(),
+            CallbackRead::Snapshot(SnapshotRead::Request { name, path, .. }) => {
+                name.len() + path.len()
+            }
+            CallbackRead::Snapshot(SnapshotRead::Storage(key)) => key.len(),
+            CallbackRead::Snapshot(SnapshotRead::BodyText { .. }) => 16,
             CallbackRead::Dom { queries, .. } => queries
                 .iter()
                 .map(|op| match op {
@@ -376,6 +494,59 @@ impl Cursor<'_> {
         probe.eat(')')
     }
 
+    fn window_read(
+        &mut self,
+        reads: &mut Reads,
+        env: &Env,
+    ) -> Result<Option<CallbackRead>, String> {
+        let mut probe = self.clone();
+        let Some(root) = probe.read_ident() else {
+            return Ok(None);
+        };
+        let window =
+            matches!(reads.get(&root), Some((CallbackRead::Path(path), _)) if path.is_empty());
+        if window {
+            probe.skip_ws();
+            if !probe.eat('.') {
+                return Ok(None);
+            }
+            probe.skip_ws();
+        }
+        let read = if window && probe.eat_ident("localStorage") {
+            probe.route_tokens(&[".", "getItem", "("])?;
+            let key = probe.parse_quoted_static()?;
+            probe.skip_ws();
+            probe.expect(')')?;
+            SnapshotRead::Storage(key)
+        } else if (window && probe.eat_ident("document")) || (!window && root == "document") {
+            if !window
+                && (reads.contains_key(&root)
+                    || env.static_values.contains_key(&root)
+                    || env.bindings.contains_key(&root)
+                    || env.functions.contains_key(&root)
+                    || env.factories.contains_key(&root))
+            {
+                return Err(self.err("document 不能被遮蔽"));
+            }
+            probe
+                .route_tokens(&[".", "body", ".", "innerText", ".", "trim", "("])
+                .map_err(|_| {
+                    self.err("document 仅读取 body.innerText.trim()，其他 DOM 操作需要官方 Cypress")
+                })?;
+            probe.expect(')')?;
+            SnapshotRead::BodyText { length: false }
+        } else {
+            return Ok(None);
+        };
+        if window {
+            if let Some((_, used)) = reads.get_mut(&root) {
+                *used = true;
+            }
+        }
+        *self = probe;
+        Ok(Some(CallbackRead::Snapshot(read)))
+    }
+
     // Only accept complete, read-only declarations and assertions. Never run
     // source text in the page, or extract a passing subset of a callback.
     pub(super) fn assertion_callback(&mut self, method: &str, env: &Env) -> Result<Call, String> {
@@ -385,7 +556,7 @@ impl Cursor<'_> {
         let mut reads = Reads::new();
         if (method == "windowTask" && empty) || matches!(method, "countTask" | "routeCheck") {
             if !empty {
-                return Err(self.err("cy.then 计数回调不能带参数"));
+                return Err(self.err("cy.then 拦截变量回调不能带参数"));
             }
             self.expect('(')?;
             self.skip_ws();
@@ -403,12 +574,22 @@ impl Cursor<'_> {
         if matches!(method, "windowTask" | "countTask" | "routeCheck") {
             for (name, var) in &env.route_vars {
                 if var.bound.get() {
-                    reads.insert(name.clone(), (CallbackRead::Counter(name.clone()), true));
+                    let read = if var.capture {
+                        CallbackRead::Snapshot(SnapshotRead::Request {
+                            slot: var.slot,
+                            name: name.clone(),
+                            path: String::new(),
+                            guarded: false,
+                        })
+                    } else {
+                        CallbackRead::Counter(name.clone())
+                    };
+                    reads.insert(name.clone(), (read, true));
                 }
             }
         }
         let block = self.eat('{');
-        if !block && matches!(method, "then" | "routeCheck") {
+        if !block && matches!(method, "then" | "routeCheck" | "windowCheck") {
             return Err(self.err("then 仅支持无返回值的断言块"));
         }
         let queued = matches!(method, "windowTask" | "cookieTask" | "countTask");
@@ -449,7 +630,15 @@ impl Cursor<'_> {
                 self.skip_ws();
                 self.expect('=')?;
                 self.skip_ws();
-                let read = self.callback_read(&mut reads, &mut remaining)?;
+                let window_read = if matches!(method, "windowTask" | "windowCheck") {
+                    self.window_read(&mut reads, env)?
+                } else {
+                    None
+                };
+                let read = match window_read {
+                    Some(read) => read,
+                    None => self.callback_read(&mut reads, &mut remaining)?,
+                };
                 reads.insert(name, (read, false));
                 self.callback_separator()?;
                 continue;
@@ -467,7 +656,7 @@ impl Cursor<'_> {
             self.skip_ws();
             self.expect('(')?;
             self.skip_ws();
-            let read = self.callback_read(&mut reads, &mut remaining)?;
+            let read = self.callback_expr(&mut reads, &mut remaining)?;
             self.skip_ws();
             if self.eat(',') {
                 self.skip_ws();
@@ -545,7 +734,33 @@ impl Cursor<'_> {
         if reads.values().any(|(_, used)| !used) {
             return Err(self.err("每个只读变量都必须用于断言"));
         }
-        if method == "routeCheck" {
+        if matches!(method, "windowCheck" | "routeCheck")
+            && call
+                .checks
+                .iter()
+                .any(|(r, _)| matches!(r, CallbackRead::Snapshot(_)))
+        {
+            let mut field = None;
+            let mut source = None;
+            for (read, _) in &call.checks {
+                match read {
+                    CallbackRead::Snapshot(value) => {
+                        source = Some(value.clone());
+                    }
+                    CallbackRead::Path(path) if method == "windowCheck" => {
+                        field = Some(location(path).ok_or_else(|| self.err("需要 location 字段"))?);
+                    }
+                    _ => return Err(self.err("只允许检查同一快照")),
+                }
+            }
+            call.method = "routeCheck".into();
+            call.task_input = Some(Box::new(TaskInput::Snapshot {
+                read: source.ok_or_else(|| self.err("缺少快照"))?,
+                field,
+                prefix: String::new(),
+                suffix: String::new(),
+            }));
+        } else if method == "routeCheck" {
             let Some((CallbackRead::Counter(name), _)) = call.checks.first() else {
                 return Err(self.err("缺少拦截计数断言"));
             };
@@ -563,7 +778,7 @@ impl Cursor<'_> {
                 field: None,
             }));
         }
-        if queued || method == "routeCheck" {
+        if queued || call.method == "routeCheck" {
             let input = call
                 .task_input
                 .as_deref()
@@ -576,9 +791,13 @@ impl Cursor<'_> {
                     !matches!(read, CallbackRead::Counter(p) if p == name) &&
                     !matches!(read, CallbackRead::Path(p) if field.as_ref().is_some_and(|key| *p == format!("location.{key}")))
                 }
+                TaskInput::Snapshot {read:source,field,..} => {
+                    !matches!(read, CallbackRead::Snapshot(r) if source.same_source(r)) &&
+                    !matches!(read, CallbackRead::Path(p) if field.as_ref().is_some_and(|key| *p == format!("location.{key}")))
+                }
                 _ => true,
             }) {
-                return Err(self.err("任务回调只能检查本次读取的拦截变量或 location 字段"));
+                return Err(self.err("回调只能检查同一拦截变量或同一次页面快照"));
             }
         } else if call.checks.is_empty() {
             return Err(self.err("断言回调不能为空"));

@@ -23,7 +23,12 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 仅审阅已有磁盘规格时，可标注「需 Rust + Node」：用户需在桌面显式选择可信项目，不支持会话覆盖。首次调用任务才加载项目配置，`e2e.setupNodeEvents` 只注册 `task`。支持 `cy.task('名称'[, 静态 JSON[, {timeout: 毫秒}]])`，结果为 JSON，可接 `its` 和断言；无返回内容须返回 `null`。回调内只接受单个任务，参数可为静态前缀拼接 `window` 参数的 `location.pathname/href/search/hash/origin` 或 `getCookie` 参数的 `(c !== null)`。
 
-该模式还支持 `intercept` 第三参为单参数箭头函数，调用 `req.reply({body, statusCode?, delay?})`。支持按单个 `req.query.key` 或 `String(req.query.key)` 与静态字符串做 `===`、`!==` 比较，两条分支均须明确响应（带花括号的 `if/else` 或命中后 `return` 加默认响应）。仅支持局部 `let n=0` 配 `n++`/`n+=1` 或 `let seen=false` 配 `seen=true`，在响应及分支之前更新，每个变量只绑定一条路由。在 `cy.then(()=>{expect(n).to.eq(1)})` 中读取一次，也可在同一块用 `cy.task('log','次数='+n)`，或在 `window().then` 中继续拼接静态文本和一个 location 字段。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
+该模式还支持 `intercept` 第三参为单参数箭头函数，调用 `req.reply({body, statusCode?, delay?})`。支持按单个 `req.query.key` 或 `String(req.query.key)` 与静态字符串做 `===`、`!==` 比较，两条分支均须明确响应（带花括号的 `if/else` 或命中后 `return` 加默认响应）。每条路由可在响应前更新一个局部变量，每个变量只绑定一条路由：
+
+- 计数或标志：`let n=0` 配 `n++`/`n+=1` 或 `let seen=false` 配 `seen=true`。用 `cy.then(()=>{expect(n).to.eq(1)})` 读取一次，也可在同一块用 `cy.task('log','次数='+n)`，或在 `window().then` 中继续拼接静态文本和一个 location 字段。
+- 请求采集：`let q=null` 配 `q=req.query` 或 `q=req.body`；`const seen=[]` 配 `seen.push(req.query)` 或 `seen.push(req.body)`。可用上述单字段条件过滤采集，所有请求仍须响应。按发起顺序保留，`wait` 不消费采集结果；历史最多 64 条、合计 1 MiB。请求体限可同步读取的文本或 JSON。`cy.then` 可检查同一变量的字段与固定下标，例如 `expect(seen[0].page).to.eq('1')`；允许同根短路 `q && q.name`，任务可拼接 `JSON.stringify(q)` 或该变量的字段。未命中时直接取 `q.name` 会失败，不能据此断言字段缺失。
+
+磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')`。每次只读一种来源和可选的一个 location 字段。任务仅可拼接正文长度（location 后追加静态前缀与 `t.length`）或存在性 `(v !== null)`。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
 
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 

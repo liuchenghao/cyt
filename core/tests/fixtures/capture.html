@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8">
+<button id="start">A😀</button><button id="post" aria-label="Submit"></button>
+<script>
+localStorage.setItem('empty', '')
+document.querySelector('#start').onclick = () => {
+  if (!location.search) {
+    fetch('/items?page=1&q=a+b%2Bc&tag=x&tag=y')
+    const xhr = new XMLHttpRequest()
+    xhr.open('GET', '/items?page=2')
+    xhr.send()
+  }
+  if (location.search === '?stream') fetch(new Request('/stream', {method:'POST', body:'stream'}))
+  if (location.search === '?overflow') {
+    for (let i = 0; i < 65; i++) fetch('/many?n=' + i)
+  }
+}
+document.querySelector('#post').onclick = () => {
+  fetch('/save', {method:'POST', body: JSON.stringify({active:false, rows:[{id:7}], note:null})})
+}
+</script>
