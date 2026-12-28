@@ -416,7 +416,7 @@ impl ChromeSession {
     pub(crate) fn navigate(&mut self, url: &str) -> Result<(), String> {
         if self.script.is_some() {
             let literal = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
-            return self.leave(&format!("location.replace({literal})"));
+            return self.leave(&format!("location.replace({literal})"), url == "about:blank");
         }
         if let Some(context) = self.context.clone() {
             self.call(
@@ -434,7 +434,7 @@ impl ChromeSession {
 
     pub(crate) fn reload(&mut self) -> Result<(), String> {
         if self.script.is_some() {
-            return self.leave("location.reload()");
+            return self.leave("location.reload()", false);
         }
         if let Some(context) = self.context.clone() {
             self.call(
@@ -569,7 +569,7 @@ impl ChromeSession {
         }
     }
 
-    fn leave(&mut self, statement: &str) -> Result<(), String> {
+    fn leave(&mut self, statement: &str, blank: bool) -> Result<(), String> {
         let before = self.eval_retry("location.href")?;
         let before = before.as_str().unwrap_or("").to_string();
         self.eval_retry("document.documentElement && (document.documentElement.dataset.tauriNav='1')")?;
@@ -578,7 +578,7 @@ impl ChromeSession {
             Err(err) if transient(&err) => {}
             Err(err) => return Err(err),
         }
-        self.wait_motion(&before)
+        self.wait_motion(&before, blank)
     }
 
     fn eval_retry(&mut self, expression: &str) -> Result<Value, String> {
@@ -598,7 +598,7 @@ impl ChromeSession {
         }
     }
 
-    fn wait_motion(&mut self, before: &str) -> Result<(), String> {
+    fn wait_motion(&mut self, before: &str, blank: bool) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if self.stopped() {
@@ -633,7 +633,7 @@ impl ChromeSession {
             };
             let moved = href != before || flag != "1";
             let ready = state == "complete" || state == "interactive";
-            if moved && ready && href != "about:blank" {
+            if moved && ready && (href == "about:blank") == blank {
                 thread::sleep(Duration::from_millis(40));
                 return Ok(());
             }
@@ -912,25 +912,55 @@ impl ChromeSession {
         }
     }
 
+    pub(crate) fn isolate(&mut self) -> Result<(), String> {
+        let href = self.eval_retry("location.href")?;
+        if href == "about:blank" { return Ok(()); }
+        if href.as_str().is_some_and(|url| url.starts_with("http://") || url.starts_with("https://")) {
+            self.eval_retry("(() => { localStorage.clear(); sessionStorage.clear(); return true })()")?;
+            self.clear_cookies()?;
+        }
+        self.navigate("about:blank")
+    }
+
     pub(crate) fn clear_cookies(&mut self) -> Result<(), String> {
         if self.script.is_some() {
-            self.eval("document.cookie.split(';').forEach(function (item) { var name = item.split('=')[0].trim(); if (name) document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'; });")?;
-            return Ok(());
-        }
-        if self.context.is_some() {
+            self.eval("document.cookie.split(';').forEach(item => { const name = item.split('=')[0].trim(); if (name) document.cookie = name + '=;Max-Age=0;path=/'; })")?;
+        } else if self.context.is_some() {
             self.call("storage.deleteCookies", json!({ "filter": {} }))?;
-            return Ok(());
+        } else {
+            self.call("Network.clearBrowserCookies", json!({}))?;
         }
-        let _ = self.call("Network.clearBrowserCookies", json!({}));
-        let _ = self.eval(
-            "document.cookie.split(';').forEach(function (item) { var name = item.split('=')[0].trim(); if (name) document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'; });",
-        );
         Ok(())
     }
 
-    pub(crate) fn clear_storage(&mut self) -> Result<(), String> {
-        let _ = self.eval("localStorage.clear(); sessionStorage.clear();");
+    pub(crate) fn clear_cookie(&mut self, name: &str) -> Result<(), String> {
+        if self.script.is_some() {
+            self.eval(&format!("document.cookie = {} + '=;Max-Age=0;path=/'", json!(name)))?;
+        } else if self.context.is_some() {
+            let domain = self.eval("location.hostname")?;
+            self.call("storage.deleteCookies", json!({"filter":{"name":name,"domain":domain}}))?;
+        } else {
+            let url = self.eval("location.href")?;
+            self.call("Network.deleteCookies", json!({"name":name,"url":url}))?;
+        }
+        if self.cookie(name)?.is_some() { return Err("未能清除当前页面的 Cookie".into()); }
         Ok(())
+    }
+
+    pub(crate) fn cookies(&mut self) -> Result<Value, String> {
+        if self.script.is_some() {
+            return self.eval("document.cookie.split(';').filter(v=>v.trim()).map(v=>{const i=v.indexOf('=');return {name:v.slice(0,i).trim(),value:v.slice(i+1)}})");
+        }
+        let response = if self.context.is_some() {
+            let domain = self.eval("location.hostname")?;
+            self.call("storage.getCookies", json!({"filter":{"domain":domain}}))?
+        } else {
+            self.call("Network.getCookies", json!({}))?
+        };
+        let cookies = response["result"]["cookies"].as_array().ok_or("未取得 Cookie 列表")?;
+        Ok(Value::Array(cookies.iter().map(|item| json!({
+            "name":item["name"], "value":cookie_text(&item["value"])
+        })).collect()))
     }
 
     pub(crate) fn set_cookie(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -955,43 +985,16 @@ impl ChromeSession {
         let url = href.as_str().unwrap_or("http://127.0.0.1/");
         self.call(
             "Network.setCookie",
-            json!({ "name": name, "value": value, "url": url }),
+            json!({ "name": name, "value": value, "url": url, "path":"/" }),
         )?;
         Ok(())
     }
 
     pub(crate) fn cookie(&mut self, name: &str) -> Result<Option<String>, String> {
-        if self.script.is_some() {
-            return self.cookie_from_document(name);
-        }
-        if self.context.is_some() {
-            let response = self.call("storage.getCookies", json!({}))?;
-            if let Some(list) = response["result"]["cookies"].as_array() {
-                if let Some(found) = list.iter().find(|item| item["name"].as_str() == Some(name)) {
-                    return Ok(cookie_text(&found["value"]));
-                }
-            }
-            return Ok(None);
-        }
-        let response = self.call("Network.getCookies", json!({}))?;
-        if let Some(list) = response["result"]["cookies"].as_array() {
-            if let Some(found) = list.iter().find(|item| item["name"].as_str() == Some(name)) {
-                return Ok(found["value"].as_str().map(str::to_string));
-            }
-        }
-        self.cookie_from_document(name)
-    }
-
-    fn cookie_from_document(&mut self, name: &str) -> Result<Option<String>, String> {
-        let raw = self.eval("document.cookie")?;
-        let raw = raw.as_str().unwrap_or("");
-        for part in raw.split(';') {
-            let mut pieces = part.trim().splitn(2, '=');
-            if pieces.next() == Some(name) {
-                return Ok(Some(pieces.next().unwrap_or("").to_string()));
-            }
-        }
-        Ok(None)
+        let list = self.cookies()?;
+        Ok(list.as_array().ok_or("未取得 Cookie 列表")?.iter()
+            .find(|item| item["name"] == name)
+            .and_then(|item| item["value"].as_str()).map(str::to_owned))
     }
 
     fn native_response(&mut self, method: String, url: String, request_body: Option<String>) -> Option<(u16, String)> {

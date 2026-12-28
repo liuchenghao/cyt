@@ -4,6 +4,7 @@
 mod cdp;
 pub use cdp::network_hook;
 mod project;
+mod fixture;
 mod platform;
 pub use platform::stop_browser_process;
 mod runner;
@@ -13,9 +14,9 @@ mod spec;
 mod design;
 pub use design::{describe_spec, CaseDesign, DesignPhase};
 
-pub use project::{browsers, example_project, load_project, Browser, ProjectInfo};
+pub use project::{browsers, example_project, load_project, Browser, ProjectInfo, RetryConfig};
 pub use runner::{
-    probe_browser, run_project, LiveSession, RunEvent, RunOptions, RunSummary, TestResult, Until,
+    probe_browser, run_project, LiveSession, RunMode, AttemptResult, RunEvent, RunOptions, RunSummary, TestResult, Until,
 };
 
 /// Validate an AI proposal against the same static command parser used for execution.

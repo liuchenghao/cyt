@@ -32,7 +32,7 @@ fn pinned_run_does_not_hide_failure_in_last_step() {
     let test = super::parse_spec(source).unwrap().remove(0);
     for command in [0, 1] {
         let limit = super::Until { spec: "spec.cy.js".into(), test: test.title(), command };
-        let result = super::run_case(&mut session, "spec.cy.js", &test, "http://localhost", &stop,
+        let result = super::run_case(&mut session, super::CasePolicy::new(), "spec.cy.js", &test, "http://localhost", &stop,
             Some(&limit), &|_| {}, &mut 1).ok().unwrap();
         assert_eq!(result.status, "failed", "步骤失败不能标成已停下");
         assert!(result.error.unwrap().contains("viewport"));
@@ -51,7 +51,7 @@ fn whole_case_reruns_report_the_result_and_execute_cleanup() {
         let test = super::parse_spec(&source).unwrap().remove(0);
         let limit = super::Until { spec: "spec.cy.js".into(), test: test.title(), command: 0 };
         let events = Mutex::new(Vec::new());
-        let result = super::run_case(&mut session, "spec.cy.js", &test, "http://localhost", &stop,
+        let result = super::run_case(&mut session, super::CasePolicy::new(), "spec.cy.js", &test, "http://localhost", &stop,
             Some(&limit), &|event| events.lock().unwrap().push(event), &mut 1).ok().unwrap();
         assert_eq!(result.status, expected, "整条用例执行后必须显示真实结果，包含清理步骤");
         assert_eq!(events.lock().unwrap().last().unwrap().status, expected);
@@ -90,6 +90,7 @@ fn run_project_executes_memory_override_without_changing_source() {
     let overlay = original.replace("Kitchen", "Overlay title");
     let summary = run_project(
         RunOptions {
+            mode: super::RunMode::Run,
             project: project.clone(),
             specs: vec![spec.into()],
             overrides: [(spec.to_string(), overlay)].into_iter().collect(),
@@ -150,7 +151,7 @@ fn named_static_responses_reach_the_browser_and_preserve_real_failures() {
     "#;
     let spec = project.0.join("cypress/e2e/response.cy.js");
     std::fs::write(&spec, source).unwrap();
-    let summary = run_project(RunOptions {
+    let summary = run_project(RunOptions { mode: super::RunMode::Run,
         project: project.0.clone(), specs: Vec::new(), overrides: Default::default(), browser: PathBuf::from(browser.path),
         headless: true, ignore_certificate_errors: false, viewport: None,
         base_url: Some(format!("http://127.0.0.1:{}", free_port().unwrap())),
@@ -286,7 +287,7 @@ fn then_reads_once_while_should_retries_the_whole_group() {
         }), stop.clone(), Arc::new(Mutex::new(None)));
         let source = format!("it('reads',()=>{{cy.title().{method}(t=>{{expect(t).to.include('a');expect(t).to.eq('ready')}})}})");
         let test = super::parse_spec(&source).unwrap().remove(0);
-        let result = super::run_case(&mut session, "spec", &test, "", &stop, None, &|_| {}, &mut 1).ok().unwrap();
+        let result = super::run_case(&mut session, super::CasePolicy::new(), "spec", &test, "", &stop, None, &|_| {}, &mut 1).ok().unwrap();
         assert_eq!(result.status, expected, "{result:?}");
         assert_eq!(*count.lock().unwrap(), reads);
     }
@@ -316,6 +317,7 @@ fn run_dom_fixture(html: &str, source: &str, passes: usize, errors: &[&str]) {
     let mut ran = false;
     for browser in browsers().into_iter().filter(|b| matches!(b.name.as_str(), "chrome" | "firefox")) {
         let summary = run_project(RunOptions {
+            mode: super::RunMode::Run,
             project: root.0.clone(), specs: Vec::new(), overrides: Default::default(), browser: PathBuf::from(browser.path),
             headless: true, ignore_certificate_errors: false, viewport: None, base_url: None,
             stop: Arc::new(AtomicBool::new(false)), pid: Arc::new(Mutex::new(None)), page: None, until: None, hold: None,
@@ -343,6 +345,7 @@ fn kitchen_reports_two_passes_and_one_failure() {
     let port = free_port().unwrap();
     let summary = run_project(
         RunOptions {
+            mode: super::RunMode::Run,
             project: example_project().unwrap(),
             specs: Vec::new(),
             overrides: Default::default(),
@@ -374,6 +377,7 @@ fn firefox_runs_kitchen_when_installed() {
     let port = free_port().unwrap();
     let summary = run_project(
         RunOptions {
+            mode: super::RunMode::Run,
             project: example_project().unwrap(),
             specs: Vec::new(),
             overrides: Default::default(),
@@ -408,6 +412,7 @@ fn login_r11_against_local_app() {
         .expect("本机需要 Chrome");
     let summary = run_project(
         RunOptions {
+            mode: super::RunMode::Run,
             project: PathBuf::from("/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front"),
             specs: vec!["cypress/e2e/login-explore-r11.cy.js".into()],
             overrides: Default::default(),
@@ -441,6 +446,7 @@ fn login_r16_against_local_app() {
         .expect("本机需要 Chrome");
     let summary = run_project(
         RunOptions {
+            mode: super::RunMode::Run,
             project: PathBuf::from("/Users/liu/company/zjs/workspace/WebProject/test/xhhp-front"),
             specs: vec!["cypress/e2e/login-explore-r16.cy.js".into()],
             overrides: Default::default(),
@@ -476,6 +482,7 @@ fn stops_at_the_chosen_command_and_keeps_the_browser() {
     let commands = Mutex::new(Vec::new());
     let summary = run_project(
         RunOptions {
+            mode: super::RunMode::Run,
             project: example_project().unwrap(),
             specs: vec!["cypress/e2e/home.cy.js".into()],
             overrides: Default::default(),

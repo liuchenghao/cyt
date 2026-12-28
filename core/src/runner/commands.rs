@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct CommandContext {
+    pub root: PathBuf,
+    pub aliases: HashMap<String, Subject>,
+}
+
 pub(super) fn exec_chains(
     session: &mut ChromeSession,
     base_url: &str,
@@ -10,10 +16,10 @@ pub(super) fn exec_chains(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
     stop_at: &mut Option<StopAt>,
-    aliases: &mut HashMap<String, Subject>,
+    context: &mut CommandContext,
 ) -> Result<(), StepError> {
     for chain in chains {
-        exec_chain(session, base_url, chain, spec, title, stop, report, next_id, stop_at, aliases)?;
+        exec_chain(session, base_url, chain, spec, title, stop, report, next_id, stop_at, context)?;
     }
     Ok(())
 }
@@ -28,7 +34,7 @@ pub(super) fn exec_chain(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
     stop_at: &mut Option<StopAt>,
-    aliases: &mut HashMap<String, Subject>,
+    context: &mut CommandContext,
 ) -> Result<(), StepError> {
     let mut subject: Option<Subject> = None;
     let mut query_timeout = None;
@@ -56,7 +62,7 @@ pub(super) fn exec_chain(
             _ => query_timeout = call.timeout_ms,
         }
         let budget = call.timeout_ms.or(query_timeout).map(Duration::from_millis).unwrap_or(COMMAND_TIMEOUT);
-        match apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, aliases) {
+        match apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, context) {
             Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, "")),
             Err(StepError::Stopped) => {
                 emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
@@ -94,7 +100,7 @@ pub(super) fn apply_call(
     stop: &AtomicBool,
     defer_exist: bool,
     budget: Duration,
-    aliases: &mut HashMap<String, Subject>,
+    context: &mut CommandContext,
 ) -> Result<(), StepError> {
     match call.method.as_str() {
         "visit" => {
@@ -129,6 +135,11 @@ pub(super) fn apply_call(
             *subject = None;
             Ok(())
         }
+        "fixture" => {
+            let value = crate::fixture::load(&context.root, &call.args[0]).map_err(StepError::Failed)?;
+            *subject = Some(Subject::Data { path: "fixture".into(), value: Some(value) });
+            Ok(())
+        }
         "wrap" => {
             let value = serde_json::from_str(&call.args[0]).map_err(|_| StepError::Failed("wrap 静态值无效".into()))?;
             *subject = Some(Subject::Data { path: "wrap".into(), value: Some(value) });
@@ -136,14 +147,31 @@ pub(super) fn apply_call(
         }
         "as" => {
             if let Some(current) = subject.as_ref() {
-                aliases.insert(call.args[0].clone(), current.clone());
+                context.aliases.insert(call.args[0].clone(), current.clone());
                 Ok(())
             } else {
                 session.alias_last(&call.args[0]).map_err(classify)
             }
         }
         "clearCookies" => session.clear_cookies().map_err(classify),
-        "clearLocalStorage" => session.clear_storage().map_err(classify),
+        "clearCookie" => session.clear_cookie(&call.args[0]).map_err(classify),
+        "getCookies" => {
+            *subject = Some(Subject::Data { path: "cookies".into(), value: Some(session.cookies().map_err(classify)?) });
+            Ok(())
+        }
+        "getLocalStorage" | "getSessionStorage" | "setLocalStorage" | "setSessionStorage"
+        | "clearLocalStorage" | "clearSessionStorage" => {
+            let store = if call.method.ends_with("LocalStorage") { "localStorage" } else { "sessionStorage" };
+            let expr = match (call.method.as_str(), call.args.as_slice()) {
+                ("getLocalStorage" | "getSessionStorage", [key]) => format!("{store}.getItem({})", json!(key)),
+                (_, [key, value]) => format!("{store}.setItem({}, {})", json!(key), json!(value)),
+                (_, [key]) => format!("{store}.removeItem({})", json!(key)),
+                _ => format!("{store}.clear()"),
+            };
+            let value = session.page_eval(&expr).map_err(classify)?;
+            *subject = call.method.starts_with("get").then(|| Subject::Data { path: store.into(), value: Some(value) });
+            Ok(())
+        }
         "clearSession" => session.page_eval("sessionStorage.clear()").map(|_| ()).map_err(classify),
         "writeStorage" => {
             let key = serde_json::to_string(&call.args[0]).unwrap_or_else(|_| "\"\"".into());
@@ -223,7 +251,7 @@ pub(super) fn apply_call(
         }
         "get" if call.args[0].starts_with('@') => {
             let alias = &call.args[0][1..];
-            if let Some(saved) = aliases.get(alias) {
+            if let Some(saved) = context.aliases.get(alias) {
                 *subject = Some(saved.clone());
                 if matches!(saved, Subject::Element(_)) && !defer_exist {
                     wait_found(session, saved, stop, budget)?;

@@ -286,3 +286,32 @@ test('malformed evidence is rejected before creating report output',t=>{
   }
   assert.equal(fs.existsSync(path.join(project,'reports')),false)
 })
+
+test('one round preserves retry failures but takes final assertions only from the last attempt',t=>{
+  const project=directory(t),store=new ReportStore()
+  const recovered={...result('passed'),flaky:true,attempts:[
+    {attempt:1,status:'failed',error:'first failure: original-secret'},
+    {attempt:2,status:'passed',error:null},
+  ]}
+  const summary={...pass,tests:[recovered]}
+  const evidence={events:[
+    {phase:'command',status:'failed',spec:recovered.spec,test:recovered.name,attempt:1,command:'should "eq", "ready"'},
+    {phase:'command',status:'passed',spec:recovered.spec,test:recovered.name,attempt:2,command:'then { subject should "eq", "ready" }'},
+  ]}
+  const run=store.write({project,summary,evidence},'original-secret')
+  const batch=store.batch({project,reportIds:[run.reportId],requestedRounds:1})
+  for(const report of [run,batch]) {
+    assert.ok(report.files.every(file=>!file.content.includes('original-secret')))
+    for(const file of report.files.slice(0,2)) {
+      assert.match(file.content,/重试后通过（不稳定）/)
+      assert.match(file.content,/第 1 次：失败 · first failure/)
+      assert.match(file.content,/第 2 次：通过/)
+    }
+    assert.match(report.files[0].content,/已完成轮次：1 \/ 1/)
+    assert.equal(report.postReview.findings.length,0)
+    assert.equal(report.postReview.unstable.length,1)
+    assert.deepEqual(report.postReview.finalStates.map(s=>[s.attempt,s.expected]),[[2,evidence.events[1].command]])
+  }
+  const truncated=store.write({project,summary,evidence:{truncated:true,events:evidence.events.slice(0,1)}},'original-secret')
+  assert.equal(truncated.postReview.finalStates[0].expected,null)
+})

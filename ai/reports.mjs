@@ -12,7 +12,12 @@ function validateSummary(summary) {
     || JSON.stringify(summary).length > 1024*1024) throw new Error('测试报告摘要无效或超过 1 MiB / 10000 个结果')
   for (const test of summary.tests) {
     if (!test || typeof test.spec !== 'string' || typeof test.name !== 'string' || !Object.hasOwn(statusLabels,test.status)
-      || test.error != null && typeof test.error !== 'string') throw new Error('测试报告用例结果无效')
+      || test.error != null && typeof test.error !== 'string'
+      || test.attempts != null && (!Array.isArray(test.attempts) || test.attempts.length>11
+        || test.attempts.some((attempt,index)=>attempt?.attempt!==index+1
+          || attempt.status!==(index===test.attempts.length-1 ? test.status : 'failed')
+          || attempt.error!=null && typeof attempt.error!=='string'))
+      || test.flaky!=null && test.flaky!==(test.status==='passed' && test.attempts?.length>1)) throw new Error('测试报告用例结果无效')
   }
 }
 
@@ -30,6 +35,7 @@ export class ReportStore {
     for(const test of snapshot.tests) {
       test.name=redactReportText(test.name,secret);test.spec=redactReportText(test.spec,secret)
       if(test.error!=null)test.error=redactReportText(test.error,secret)
+      for(const attempt of test.attempts || []) if(attempt.error!=null)attempt.error=redactReportText(attempt.error,secret)
     }
     const recordOptions={round,browser:redactReportText(options.browser || '',secret),startedAt:options.startedAt || Date.now(),baseUrl:redactReportText(options.baseUrl || '',secret),overriddenSpecs:(options.overriddenSpecs || []).map(value=>redactReportText(value,secret))}
     const completedRounds=options.completedRounds ?? (options.incomplete || options.summary.cancelled || options.summary.tests.some(test=>test.status==='pinned') ? 0 : 1)
@@ -40,6 +46,7 @@ export class ReportStore {
     if (options.evidence != null && (typeof options.evidence !== 'object' || Array.isArray(options.evidence) || Buffer.byteLength(JSON.stringify(options.evidence)) > 24*1024*1024
       || options.evidence.events != null && (!Array.isArray(options.evidence.events)
         || options.evidence.events.length > 20000 || options.evidence.events.some(event => !event || typeof event !== 'object' || Array.isArray(event)
+          || event.attempt!=null && (!Number.isInteger(event.attempt) || event.attempt<0 || event.attempt>11)
           || ['phase','status','spec','test','command','detail'].some(key => event[key] != null && typeof event[key] !== 'string'))))) throw new Error('运行证据格式无效或超过 24 MiB')
     const raw = evidenceFile({version:1,project:root,runId:options.runId || '',round,createdAt,summary:options.summary,
       evidence:options.evidence || null,sourceReports:options.sourceReports || [],sourceFinalStates:options.sourceFinalStates,

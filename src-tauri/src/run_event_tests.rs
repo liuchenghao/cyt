@@ -13,7 +13,7 @@ fn state() -> AppState {
 fn run_events_include_request_id_and_preserve_legacy_payloads() {
     let state = state();
     let receiver = state.events.subscribe();
-    let event = RunEvent { id: 1, phase: "test".into(), status: "passed".into(), spec: "cypress/e2e/test.cy.js".into(), test: "case".into(), command: String::new(), detail: String::new() };
+    let event = RunEvent { id: 1, attempt: 1, phase: "test".into(), status: "passed".into(), spec: "cypress/e2e/test.cy.js".into(), test: "case".into(), command: String::new(), detail: String::new() };
     publish(None, &state, &event, Some("batch-round-2"));
     let value: Value = serde_json::from_str(&receiver.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
     assert_eq!(value["runId"], "batch-round-2");
@@ -53,6 +53,7 @@ fn manual_runs_return_real_results_without_persisting_round_reports() {
     let project=std::env::temp_dir().join(format!("ttt-manual-run-{}-{nonce}",std::process::id()));
     let spec="cypress/e2e/manual.cy.js";
     std::fs::create_dir_all(project.join("cypress/e2e")).unwrap();
+    std::fs::write(project.join("cypress.config.js"),"module.exports={retries:2}").unwrap();
     let results=[200,0].into_iter().map(|width| {
         std::fs::write(project.join(spec),format!("it('manual',()=>{{cy.viewport({width},100)}})")).unwrap();
         let request:RunRequest=serde_json::from_value(json!({"project":project,"specs":[spec],"browser":browser.path,
@@ -67,6 +68,7 @@ fn manual_runs_return_real_results_without_persisting_round_reports() {
         assert_eq!(result["passed"],if index==0 {1} else {0},"{result}");
         assert_eq!(result["failed"],if index==0 {0} else {1},"{result}");
         assert_eq!(result["tests"][0]["name"],"manual");
+        assert_eq!(result["tests"][0]["attempts"].as_array().unwrap().len(),1);
         assert!(result.get("report").is_none());
         assert!(result.get("reportError").is_none());
         assert!(!recorded,"manual execution must not persist reports or post-round exploration records");

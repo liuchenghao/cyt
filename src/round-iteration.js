@@ -131,7 +131,7 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     for(const spec of failed) {
       if(cancelled)break
       activeId=runRequestId();qaStatus.set(`正在结合本轮探索迭代原用例：${spec}`)
-      const test=entry.result.tests.find(test=>test.spec===spec)?.name || ''
+      const test=entry.result.tests.find(test=>test.spec===spec && test.status==='failed')?.name || ''
       try {
         const result=await call('ai_adjust',{request:{id:activeId,project:entry.project,spec,test,skillPath:null,
           reportId:entry.report.reportId,analysisId:value.analysisId,explorationNotes:notes.input.value,

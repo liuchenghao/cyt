@@ -286,7 +286,7 @@ function rowFor(event, kind) {
     if (kind === 'case' && event.test) {
       const adjust = el('button', 'ai-adjust', 'AI 调整')
       const select = (open = false) => {
-        const steps = [...(node.parentElement.querySelectorAll('.cmd') || [])].map(row => ({
+        const steps = [...(node.parentElement.querySelectorAll('.cmd:not([data-retry])') || [])].map(row => ({
           index: Number(row.dataset.index), command: row.dataset.command || '',
         }))
         if (onAdjust({ spec: event.spec, test: event.test, steps }, open) === false) return
@@ -312,7 +312,11 @@ function rowFor(event, kind) {
     } else {
       const steps = group.querySelector('.steps')
       steps.append(node)
-      node.dataset.index = String(steps.querySelectorAll('.cmd').length)
+      // Retry rows are evidence, not additional steps in the source script.
+      if (event.attempt > 1) {
+        node.dataset.retry = String(event.attempt)
+        run.replaceWith(el('span', 'retry-placeholder'))
+      } else node.dataset.index = String(steps.querySelectorAll('.cmd').length)
     }
   }
   paint(node, event, kind)

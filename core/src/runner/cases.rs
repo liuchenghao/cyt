@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn run_spec(
     session: &mut ChromeSession,
-    root: &Path,
+    policy: CasePolicy<'_>,
     spec: &str,
     base_url: &str,
     stop: &AtomicBool,
@@ -11,12 +11,13 @@ pub(super) fn run_spec(
     next_id: &mut u64,
     source_override: Option<&str>,
 ) -> Result<Vec<TestResult>, StepError> {
-    let path = resolve_spec(root, spec).map_err(StepError::Failed)?;
+    let path = resolve_spec(policy.root, spec).map_err(StepError::Failed)?;
     let disk_source;
     let source = if let Some(source) = source_override {
         source
     } else {
-        disk_source = fs::read_to_string(&path).map_err(|err| StepError::Failed(format!("{spec}: {err}")))?;
+        disk_source =
+            fs::read_to_string(&path).map_err(|err| StepError::Failed(format!("{spec}: {err}")))?;
         &disk_source
     };
     let tests = match parse_spec(source) {
@@ -26,6 +27,7 @@ pub(super) fn run_spec(
                 name: "没有可运行的测试".into(),
                 status: "failed".into(),
                 error: Some("文件里没有 it".into()),
+                ..Default::default()
             }]);
         }
         Ok(tests) => tests,
@@ -35,7 +37,10 @@ pub(super) fn run_spec(
     let mut matched = until.is_none();
     for test in tests {
         if stop.load(Ordering::Relaxed) {
-            return Err(StepError::Stopped);
+            if results.is_empty() {
+                return Err(StepError::Stopped);
+            }
+            break;
         }
         if let Some(limit) = until {
             if limit.test != test.title() {
@@ -43,10 +48,12 @@ pub(super) fn run_spec(
             }
             matched = true;
         }
-        let result = run_case(session, spec, &test, base_url, stop, until, report, next_id)?;
-        let pinned = result.status == "pinned";
+        let result = run_case(
+            session, policy, spec, &test, base_url, stop, until, report, next_id,
+        )?;
+        let finished = matches!(result.status.as_str(), "pinned" | "cancelled");
         results.push(result);
-        if pinned || until.is_some() {
+        if finished || until.is_some() {
             break;
         }
     }
@@ -56,8 +63,27 @@ pub(super) fn run_spec(
     Ok(results)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CasePolicy<'a> {
+    pub root: &'a Path,
+    pub isolate: bool,
+    pub retries: u8,
+}
+
+#[cfg(test)]
+impl CasePolicy<'static> {
+    pub fn new() -> Self {
+        Self {
+            root: Path::new("."),
+            isolate: false,
+            retries: 0,
+        }
+    }
+}
+
 pub(super) fn run_case(
     session: &mut ChromeSession,
+    policy: CasePolicy<'_>,
     spec: &str,
     test: &TestCase,
     base_url: &str,
@@ -66,68 +92,109 @@ pub(super) fn run_case(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
 ) -> Result<TestResult, StepError> {
-    let mut aliases = HashMap::new();
-    session.reset_routes().map_err(classify)?;
     let title = test.title();
     let id = bump(next_id);
     emit(report, event(id, "test", "running", spec, &title, "", ""));
-    let mut failure: Option<String> = None;
-    let mut stop_at = until.filter(|limit| limit.command > 0).map(|limit| StopAt { left: limit.command });
-    for (chains, required, body) in [
-        (&test.before, true, false),
-        (&test.before_each, true, false),
-        (&test.commands, true, true),
-        (&test.after_each, false, false),
-        (&test.after, false, false),
-    ] {
-        if stop_at.is_some() && !required {
-            continue;
-        }
-        if required && failure.is_some() {
-            continue;
-        }
-        if let Err(err) = exec_chains(
-            session, base_url, chains, spec, &title, stop, report, next_id, &mut stop_at, &mut aliases,
-        ) {
-            match err {
-                StepError::Stopped => return Err(StepError::Stopped),
-                StepError::Pinned => {
-                    emit(report, event(id, "test", "pinned", spec, &title, "", "停在这一步"));
-                    return Ok(pinned_result(spec, title));
-                }
-                StepError::Failed(message) if failure.is_none() => failure = Some(message),
-                StepError::Failed(_) => {}
+    let retries = if until.is_some() { 0 } else { policy.retries };
+    let mut attempts = Vec::new();
+    let mut stop_at = until.filter(|limit| limit.command > 0).map(|limit| StopAt {
+        left: limit.command,
+    });
+    loop {
+        let attempt = attempts.len() as u8 + 1;
+        let notify = |mut e: RunEvent| {
+            e.attempt = attempt;
+            report(e);
+        };
+        let mut context = CommandContext {
+            root: policy.root.to_owned(),
+            ..Default::default()
+        };
+        let mut retryable = false;
+        let result = (|| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StepError::Stopped);
             }
+            session.reset_routes().map_err(classify)?;
+            if policy.isolate {
+                session.isolate().map_err(classify)?;
+            }
+            let mut failure = None;
+            let mut before_failed = false;
+            for (phase, chains) in [
+                ("before", &test.before),
+                ("beforeEach", &test.before_each),
+                ("body", &test.commands),
+                ("afterEach", &test.after_each),
+                ("after", &test.after),
+            ] {
+                match phase {
+                    "before" if attempt > 1 => continue,
+                    "beforeEach" | "body" if failure.is_some() => continue,
+                    "afterEach" | "after" if stop_at.is_some() => continue,
+                    "after" if failure.is_some() && !before_failed && attempt <= retries => {
+                        retryable = true;
+                        break;
+                    }
+                    _ => (),
+                }
+                match exec_chains(
+                    session,
+                    base_url,
+                    chains,
+                    spec,
+                    &title,
+                    stop,
+                    &notify,
+                    next_id,
+                    &mut stop_at,
+                    &mut context,
+                ) {
+                    Err(StepError::Failed(message)) => {
+                        before_failed |= phase == "before";
+                        failure.get_or_insert(message);
+                    }
+                    Err(err) => return Err(err),
+                    Ok(()) => (),
+                }
+                if phase == "body"
+                    && failure.is_none()
+                    && stop_at.as_ref().is_some_and(|limit| limit.left == 0)
+                {
+                    return Err(StepError::Pinned);
+                }
+            }
+            failure.map_or(Ok(()), |message| Err(StepError::Failed(message)))
+        })();
+        let (status, error) = match result {
+            Ok(()) => ("passed", None),
+            Err(StepError::Stopped) => ("cancelled", None),
+            Err(StepError::Pinned) => ("pinned", None),
+            Err(StepError::Failed(message)) => ("failed", Some(message)),
+        };
+        attempts.push(AttemptResult {
+            attempt,
+            status: status.into(),
+            error: error.clone(),
+        });
+        if retryable && !stop.load(Ordering::Relaxed) {
+            continue;
         }
-        if failure.is_none() && body && stop_at.as_ref().is_some_and(|limit| limit.left == 0) {
-            emit(report, event(id, "test", "pinned", spec, &title, "", "停在这一步"));
-            return Ok(pinned_result(spec, title));
-        }
-    }
-    if let Some(message) = failure {
-        emit(report, event(id, "test", "failed", spec, &title, "", &message));
+        let flaky = attempt > 1 && status == "passed";
+        let detail = match status {
+            "passed" if flaky => format!("第 {attempt} 次尝试通过（不稳定）"),
+            "pinned" => "停在这一步".into(),
+            "cancelled" => "已停止".into(),
+            _ => error.clone().unwrap_or_default(),
+        };
+        notify(event(id, "test", status, spec, &title, "", &detail));
         return Ok(TestResult {
-            spec: spec.to_string(),
+            spec: spec.into(),
             name: title,
-            status: "failed".into(),
-            error: Some(message),
+            status: status.into(),
+            error,
+            flaky,
+            attempts,
         });
     }
-    emit(report, event(id, "test", "passed", spec, &title, "", ""));
-    Ok(TestResult {
-        spec: spec.to_string(),
-        name: title,
-        status: "passed".into(),
-        error: None,
-    })
 }
-
-pub(super) fn pinned_result(spec: &str, title: String) -> TestResult {
-    TestResult {
-        spec: spec.to_string(),
-        name: title,
-        status: "pinned".into(),
-        error: None,
-    }
-}
-

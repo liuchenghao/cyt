@@ -9,7 +9,8 @@ export function tttSummary(result, spec) {
     const state = test.state || test.attempts?.[test.attempts.length-1]?.state || 'pending'
     const last=test.attempts?.[test.attempts.length-1]
     const error = state==='failed' ? test.displayError || last?.error?.message || '' : ''
-    return {spec:run.spec?.relative || run.spec?.name || spec?.relative || '',name:Array.isArray(test.title)?test.title.join(' / '):String(test.title || ''),
+    const attempts = (test.attempts || []).map((item,index)=>({attempt:index+1,status:item.state,error:item.error?.message || ''}))
+    return {attempts,flaky:state==='passed' && attempts.some(item=>item.status==='failed'),spec:run.spec?.relative || run.spec?.name || spec?.relative || '',name:Array.isArray(test.title)?test.title.join(' / '):String(test.title || ''),
       status:['passed','failed','pending','skipped'].includes(state)?state:'pending',error}
   }))
   if (!tests.length && result?.status==='failed') tests.push({spec:'',name:'Cypress 运行器错误',status:'failed',error:String(result.message || '运行未完成')})

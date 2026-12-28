@@ -194,3 +194,30 @@ test('native QA browser script returns actual read-only element states and masks
     assert.deepEqual(browser.exceptions,[])
   }finally {await browser.close()}
 })
+
+test('a recovered attempt stays in one round and only a final failure is selected for revision',{timeout:30000},async()=>{
+  const browser=await openBrowser(qaFixture),{evaluate:js,waitFor}=browser
+  try {
+    await js(`document.querySelector('[aria-label=项目目录]').value='/project';__click('打开')`)
+    await waitFor('document.querySelectorAll(".spec input").length===1')
+    await js(`__click('运行',document.querySelector('.bar'))`)
+    await waitFor('!!window.__finishRun')
+    await js(`(()=>{
+      const spec='cypress/e2e/home.cy.js',test='首页 / case';
+      __runEvent('running');__commandEvent('failed');
+      __emit({id:'step-2',phase:'command',attempt:2,status:'passed',spec,test,command:'get ".old"'});
+      __emit({id:'case-1',phase:'test',attempt:2,status:'passed',spec,test,detail:'第 2 次尝试通过（不稳定）'});
+      __emit({id:'case-2',phase:'test',attempt:1,status:'failed',spec,test:'second',detail:'failed'});
+      __finishRun({passed:1,failed:1,cancelled:false,tests:[{spec,name:test,status:'passed',flaky:true,attempts:[{attempt:1,status:'failed'},{attempt:2,status:'passed'}]},{spec,name:'second',status:'failed'}]});
+    })()`)
+    await waitFor('!!window.__finishQa');await js('__finishQa()')
+    await waitFor('!document.querySelector(".result-round-tabs [role=tab]").disabled')
+    assert.equal(await js('__calls.filter(c=>c.command==="ai_qa_explore").length'),1)
+    assert.equal(await js('__calls.find(c=>c.command==="ai_adjust").args.request.test'),'second')
+    assert.equal(await js('document.querySelectorAll(".result-round-tabs [role=tab]").length'),2)
+    assert.match(await js('document.querySelector(".cmd[data-retry] .line").textContent'),/第 2 次/)
+    assert.equal(await js('document.querySelectorAll(".cmd .run").length'),1)
+    assert.deepEqual(await js('[...document.querySelectorAll(".metric b")].slice(0,2).map(n=>n.textContent)'),['1','1'])
+    assert.deepEqual(browser.exceptions,[])
+  }finally {await browser.close()}
+})

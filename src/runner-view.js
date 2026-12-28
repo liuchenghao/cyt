@@ -140,7 +140,7 @@ export function paintRow(node, event, kind) {
   node.classList.add(event.status || 'info')
   node.querySelector('.tag').textContent = statusText(event.status)
   const text = event.phase === 'command'
-    ? `${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
+    ? `${event.attempt>1 ? `第 ${event.attempt} 次 · ` : ''}${event.command || ''}${event.detail ? ' — ' + event.detail : ''}`
     : `${event.test || event.spec || ''}${event.detail ? ' — ' + event.detail : ''}`.trim()
   node.querySelector('.line').textContent = text
   node.querySelector('.line').title = text
@@ -163,7 +163,7 @@ export function casesFromGroups(groups) {
     const spec = key.slice(0, separator)
     const test = key.slice(separator + 1)
     if (!test) return []
-    return [{ spec, test, steps: [...group.querySelectorAll('.cmd')].map(row => ({
+    return [{ spec, test, steps: [...group.querySelectorAll('.cmd:not([data-retry])')].map(row => ({
       index: Number(row.dataset.index), command: row.dataset.command || '',
     })) }]
   })
@@ -187,6 +187,8 @@ export function describeRun(summary, command = 0) {
   if (summary.tests?.some(test => test.status === 'pinned')) return {
     label: '已停下', message: command > 0 ? `已停在第 ${command} 步，用例尚未执行完成。` : '用例已停下，尚未执行完成。', kind: '',
   }
+  const unstable = summary.tests?.filter(test=>test.flaky).length || 0
+  if (unstable) return { label: '重试后通过', message: `通过 ${summary.passed} 条，其中 ${unstable} 条重试后通过（不稳定）。`, kind: '' }
   if (summary.passed) return { label: '已通过', message: `运行通过：${summary.passed} 条用例通过。`, kind: 'ok' }
   return { label: '无结果', message: '没有已完成的用例，请查看运行日志。', kind: '' }
 }
@@ -223,7 +225,7 @@ export function renderSummary(log, summary, rowFor, round = 0) {
       phase: 'test',
       spec: test.spec || '',
       test: test.name || test.spec || '未命名',
-      detail: test.error || '',
+      detail: test.flaky ? '重试后通过（不稳定）' : test.error || '',
     }, 'case')
   })
 }

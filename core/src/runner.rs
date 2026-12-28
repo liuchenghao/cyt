@@ -5,6 +5,8 @@ mod support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod state_tests;
+#[cfg(test)]
 mod certificates_tests;
 use cases::*;
 use commands::*;
@@ -35,6 +37,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_millis(4_000);
 #[serde(rename_all = "camelCase")]
 pub struct RunEvent {
     pub id: u64,
+    pub attempt: u8,
     pub phase: String,
     pub status: String,
     pub spec: String,
@@ -45,7 +48,17 @@ pub struct RunEvent {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AttemptResult {
+    pub attempt: u8,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct TestResult {
+    pub attempts: Vec<AttemptResult>,
+    pub flaky: bool,
     pub spec: String,
     pub name: String,
     pub status: String,
@@ -111,7 +124,11 @@ impl LiveSession {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum RunMode { Run, Open, Manual }
+
 pub struct RunOptions {
+    pub mode: RunMode,
     pub project: PathBuf,
     pub specs: Vec<String>,
     pub overrides: HashMap<String, String>,
@@ -170,6 +187,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
         report,
         RunEvent {
             id: 0,
+            attempt: 0,
             phase: "base".into(),
             status: "info".into(),
             spec: String::new(),
@@ -196,6 +214,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
             name: "没有规格文件".into(),
             status: "failed".into(),
             error: Some("没有找到 cypress/e2e 下的规格".into()),
+            ..Default::default()
         });
         drop(server);
         return Ok(summary);
@@ -212,6 +231,9 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
         if tests.is_empty() { return Err(format!("{spec} 覆盖内容没有可运行用例")); }
     }
     let browser = options.browser.clone();
+    if project.test_isolation {
+        if let Some(held) = &options.hold { held.clear(); }
+    }
     let mut session = if let Some(mut existing) = options.hold.as_ref().and_then(|hold| hold.take_for(&browser, options.ignore_certificate_errors)) {
         match existing.prepare_reuse() {
             Ok(()) => existing,
@@ -225,6 +247,15 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
     // 设成配置的 viewport（见 open_session / ChromeSession::launch），物理窗口=CSS 视口，
     // 无坐标错配，既让登录/首页内容不溢出，又不破坏 tooltip。
     options.viewport = project.viewport;
+    let policy = CasePolicy {
+        root: Path::new(&project.root),
+        isolate: project.test_isolation,
+        retries: match options.mode {
+            RunMode::Run => project.retries.run_mode,
+            RunMode::Open => project.retries.open_mode,
+            RunMode::Manual => 0,
+        },
+    };
     let mut next_id = 1u64;
     for spec in &specs {
         if options.stop.load(Ordering::Relaxed) {
@@ -238,7 +269,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
         }
         match run_spec(
             &mut session,
-            Path::new(&project.root),
+            policy,
             spec,
             &base_url,
             &options.stop,
@@ -250,7 +281,8 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
             Ok(results) => {
                 let pinned = results.iter().any(|item| item.status == "pinned");
                 record(&mut summary, results);
-                if pinned {
+                summary.cancelled |= options.stop.load(Ordering::Relaxed);
+                if pinned || summary.cancelled {
                     break;
                 }
             }
@@ -271,6 +303,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
                     name: "运行中断".into(),
                     status: "failed".into(),
                     error: Some(message),
+                    ..Default::default()
                 });
             }
         }
@@ -282,6 +315,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
             name: "没有找到这一步".into(),
             status: "failed".into(),
             error: Some("规格里没有这条用例".into()),
+            ..Default::default()
         });
     }
     if !summary.cancelled {
@@ -316,6 +350,7 @@ fn record(summary: &mut RunSummary, results: Vec<TestResult>) {
     for result in results {
         match result.status.as_str() {
             "passed" => summary.passed += 1,
+            "cancelled" => summary.cancelled = true,
             "pinned" => {}
             _ => summary.failed += 1,
         }

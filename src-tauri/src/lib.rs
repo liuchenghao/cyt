@@ -183,7 +183,8 @@ fn execute_run(
     let mut evidence_bytes = 0usize;
     let mut evidence_truncated = false;
     let root = std::fs::canonicalize(&request.project).map_err(|e| e.to_string())?;
-    let evidence_paths = if request.specs.is_empty() { load_project(&root)?.specs } else { request.specs.clone() };
+    let info = load_project(&root)?;
+    let evidence_paths = if request.specs.is_empty() { info.specs } else { request.specs.clone() };
     for spec in &evidence_paths {
         let disk = std::fs::canonicalize(root.join(spec)).ok().filter(|p| p.starts_with(&root));
         let content = request.overrides.get(spec).cloned().or_else(|| disk.and_then(|p| {
@@ -207,7 +208,9 @@ fn execute_run(
     state.control.reset();
     *state.active_browser.lock().map_err(|e| e.to_string())? = request.browser.clone();
     let keep = request.keep_open || !request.headless;
-    if !keep {
+    let isolated = info.test_isolation;
+    let held_isolated = state.page.lock().ok().is_some_and(|slot| slot.as_ref().is_some_and(|w| w.label()=="aut-isolated"));
+    if !keep || isolated || held_isolated {
         release_page(state);
     }
     let aut = if request.browser == "webview://tauri" {
@@ -215,7 +218,7 @@ fn execute_run(
             .cloned()
             .or_else(|| state.app.lock().ok().and_then(|slot| slot.clone()))
             .ok_or("系统 WebView 需要桌面窗口")?;
-        let (window, reused) = open_aut_window(&handle, request.headless, request.ignore_certificate_errors)?;
+        let (window, reused) = open_aut_window(&handle, request.headless, request.ignore_certificate_errors, isolated)?;
         if !reused {
             state.live.clear();
         }
@@ -245,6 +248,7 @@ fn execute_run(
     let evidence_events = Mutex::new((Vec::<Value>::new(), 0usize, false));
     let execution = run_project(
         RunOptions {
+            mode: if request.manual { ttt_core::RunMode::Manual } else if request.headless { ttt_core::RunMode::Run } else { ttt_core::RunMode::Open },
             project: Path::new(&request.project).to_path_buf(),
             specs: request.specs,
             overrides: request.overrides,
@@ -263,7 +267,7 @@ fn execute_run(
             publish(app, state, &event, run_id.as_deref());
             if let Ok(mut capture) = evidence_events.lock() {
                 let value = json!({"receivedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t|t.as_millis() as u64).unwrap_or(0),
-                    "id":event.id,"runId":run_id,"phase":event.phase,"status":event.status,"spec":event.spec,"test":event.test,"command":event.command,"detail":event.detail});
+                    "id":event.id,"attempt":event.attempt,"runId":run_id,"phase":event.phase,"status":event.status,"spec":event.spec,"test":event.test,"command":event.command,"detail":event.detail});
                 let size = value.to_string().len();
                 if capture.0.len() < 20000 && capture.1 + size <= 8 * 1024 * 1024 { capture.0.push(value); capture.1 += size; }
                 else { capture.2 = true; }
@@ -282,7 +286,7 @@ fn execute_run(
     report_request["durationMs"]=json!(started.elapsed().as_millis() as u64);
     let capture = evidence_events.into_inner().map_err(|e|e.to_string())?;
     report_request["evidence"]=json!({"request":evidence_request,"specs":evidence_specs,"events":capture.0,
-        "truncated":evidence_truncated || capture.2,"runtime":env!("CARGO_PKG_VERSION"),"cwd":root,"initialFixture":null,"finalState":null});
+        "truncated":evidence_truncated || capture.2,"testIsolation":isolated,"retries":info.retries,"runtime":env!("CARGO_PKG_VERSION"),"cwd":root,"initialFixture":null,"finalState":null});
     report_request["interruption"]=json!(interruption);
     report_request["incomplete"]=json!(interruption.is_some());
     report_request["deferPostReview"]=json!(request.round.is_some());
@@ -315,8 +319,15 @@ fn release_page(state: &AppState) {
     }
 }
 
-fn open_aut_window(app: &AppHandle, headless: bool, ignore: bool) -> Result<(WebviewWindow, bool), String> {
-    if let Some(existing) = reusable_window(app, "aut", ignore)? {
+fn open_aut_window(app: &AppHandle, headless: bool, ignore: bool, isolated: bool) -> Result<(WebviewWindow, bool), String> {
+    let label = if isolated { "aut-isolated" } else { "aut" };
+    if isolated {
+        let start = std::time::Instant::now();
+        while app.get_webview_window(label).is_some() {
+            if start.elapsed() > Duration::from_secs(5) { return Err("关闭旧隔离窗口超时".into()); }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else if let Some(existing) = reusable_window(app, label, ignore)? {
         reveal(app, &existing, headless)?;
         return Ok((existing, true));
     }
@@ -330,11 +341,11 @@ fn open_aut_window(app: &AppHandle, headless: bool, ignore: bool) -> Result<(Web
                 return;
             }
         };
-        let built = WebviewWindowBuilder::new(&app_for_window, "aut", WebviewUrl::External(blank))
+        let built = WebviewWindowBuilder::new(&app_for_window, label, WebviewUrl::External(blank))
             .title("被测页面")
             .inner_size(1100.0, 800.0)
             .visible(false)
-            .incognito(ignore)
+            .incognito(ignore || isolated)
             .on_navigation(|_| true)
             .build()
             .map_err(|err| err.to_string());
@@ -435,6 +446,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let started=std::time::Instant::now();
     let summary = run_project(
         RunOptions {
+            mode: ttt_core::RunMode::Run,
             project,
             specs: info.specs.clone(),
             overrides: Default::default(),

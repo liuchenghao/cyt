@@ -5,6 +5,12 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 # 项目 API 规范
 
+`cy.fixture('data/users')` 读取当前项目 `cypress/fixtures/` 中的静态文件。只支持 UTF-8、最多 1 MiB，省略后缀按 json、txt、csv、html、xml 查找。JSON 按类型返回，其他为字符串。使用 `its`、`as`、`should` 或只读 `then` 核验，不能把别名当成 JavaScript 变量。没有文件路径证据时不要编造夹具。
+
+访问页面后再操作存储。`clearLocalStorage(key?)` 只清当前源 localStorage。`getLocalStorage`、`getSessionStorage`、`setLocalStorage`、`setSessionStorage`、`clearSessionStorage(key?)` 是 ttt 扩展，读取为字符串快照，缺失是 null。`getCookies()` 返回 name/value 数组，`clearCookie(name)` 清指定项。WebView 仅支持 JS 可见、可写的根路径 Cookie，不推断 HttpOnly 或跨域状态。
+
+`testIsolation` 和 `retries` 属于项目静态配置，不是 `cy` 命令。每次尝试都重建别名和路由；需要重试的前置放在 `beforeEach`，不要依赖上一条用例。
+
 普通别名 `.as('name')` 保留当前对象，`cy.get('@name')` 可在本例多次读取。DOM 和页面属性按查询重新求值，不重放动作；`cy.wrap` 的静态值与 `cy.wait` 已取得的响应是快照。拦截别名只用于等待和命中统计，不能与普通别名重名。`cy.wrap` 可用静态对象、数组、字符串、整数、布尔值、null 和已声明的静态 const，`its('rows.0.id')` 用点分路径。
 
 `then`、`should`、`and` 仅支持单参数箭头断言块，如 `.then(r => { expect(r.response.statusCode).to.eq(200); expect(r.response.body.rows[0].id).to.eq(42) })`。只读参数或静态字段；期望为静态标量，不能执行其他语句。`then` 只取一次，`should` 和 `and` 对 DOM 或页面查询按同一次观测整组重试。每块最多一种元素属性名。

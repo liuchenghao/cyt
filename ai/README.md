@@ -262,7 +262,14 @@ The bundled [API manifest](../.agents/skills/runner-api/references/api.json) is 
 Update the manifest, implementation and behavior tests together, then rebuild both runtimes.
 `args` lists positional slots (`min` defaults to their count); `from` constrains the previous
 subject, `yields` sets the next one, and assertion arity excludes the assertion name.
-Manifest v5 uses `note` for argument-dependent results. DOM traversals are replayed in
+Manifest v6 adds static project fixtures, cookie lists/deletion and scoped local/session
+storage operations. Fixture lookup is restricted to `cypress/fixtures` (UTF-8, 1 MiB).
+Storage getters yield strings or null, and are ttt extensions. Attempt numbers are local
+to a single case within a round. Only the final attempt contributes assertion evidence
+to the final-state review. Earlier failures remain in `attempts` and raw events; a
+recovered case is `flaky` and counts as one pass, without triggering another round.
+
+The manifest uses `note` for argument-dependent results. DOM traversals are replayed in
 chain order when checking an assertion; earlier actions are not replayed. `its('length')`
 yields a number, including zero. `invoke('text')` reads concatenated text, `invoke('val')`
 and `invoke('attr', name)` read the first match, and `invoke('val', value)` sets the

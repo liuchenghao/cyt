@@ -284,6 +284,10 @@ fn next_subject(
             ("val", 2) => return Ok("element"),
             _ => return Err("仅支持 invoke('text')、invoke('val')、invoke('val', value) 与 invoke('attr', name)".into()),
         },
+        "fixture" => crate::fixture::validate(&args[0])?,
+        "getCookie" | "setCookie" | "clearCookie" if args[0].is_empty() || !args[0].bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) => {
+            return Err(format!("{method} 需要合法的 Cookie 名称"));
+        }
         "type" => {
             type_keys(&args[0])?;
         }

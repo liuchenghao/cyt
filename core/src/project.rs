@@ -22,11 +22,20 @@ pub struct ProjectInfo {
     pub base_url: Option<String>,
     pub spec_pattern: String,
     pub specs: Vec<String>,
+    pub test_isolation: bool,
+    pub retries: RetryConfig,
     /// cypress.config.js 里的 viewportWidth / viewportHeight（像素）。
     /// 引擎启动浏览器时窗口尺寸是写死的，与配置的视口不一致会导致有头模式下
     /// 页面横向溢出、tooltip/校验提示被裁剪，`be.visible` 判负。这里读出来，
     /// 由 runner 在会话建立后用 Emulation.setDeviceMetricsOverride 应用。
     pub viewport: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryConfig {
+    pub run_mode: u8,
+    pub open_mode: u8,
 }
 
 const DEFAULT_SPEC_PATTERN: &str = "cypress/e2e/**/*.cy.{js,jsx,ts,tsx}";
@@ -116,45 +125,33 @@ pub fn load_project(root: &Path) -> Result<ProjectInfo, String> {
     if !root.is_dir() {
         return Err("项目路径不是目录".into());
     }
-    let (config_file, base_url, spec_pattern, viewport) = read_config(&root)?;
+    let config_file = CONFIG_FILES.iter().find(|name| root.join(name).is_file()).copied();
+    let source = match config_file {
+        Some(name) => fs::read_to_string(root.join(name)).map_err(|err| format!("读配置失败: {err}"))?,
+        None => String::new(),
+    };
+    let clean = strip_comments(&source);
+    let (base_url, pattern, viewport) = config_from_clean_source(&clean);
+    let (test_isolation, retries) = crate::spec::config::execution_options(&clean)?;
+    let spec_pattern = pattern.unwrap_or_else(|| DEFAULT_SPEC_PATTERN.to_string());
     let specs = collect_specs(&root, &spec_pattern)?;
     Ok(ProjectInfo {
         root: root.to_string_lossy().into_owned(),
-        config_file,
-        base_url,
-        spec_pattern,
-        specs,
-        viewport,
+        config_file: config_file.map(str::to_owned),
+        base_url, spec_pattern, specs, viewport, test_isolation, retries,
     })
 }
 
-fn read_config(
-    root: &Path,
-) -> Result<(Option<String>, Option<String>, String, Option<(u32, u32)>), String> {
-    let Some(name) = CONFIG_FILES.iter().find(|name| root.join(name).is_file()) else {
-        return Ok((None, None, DEFAULT_SPEC_PATTERN.to_string(), None));
-    };
-    let text = fs::read_to_string(root.join(name)).map_err(|err| format!("读配置失败: {err}"))?;
-    let (base_url, spec_pattern, viewport) = config_from_source(&text);
-    Ok((
-        Some((*name).to_string()),
-        base_url,
-        spec_pattern.unwrap_or_else(|| DEFAULT_SPEC_PATTERN.to_string()),
-        viewport,
-    ))
-}
-
-fn config_from_source(source: &str) -> (Option<String>, Option<String>, Option<(u32, u32)>) {
-    let clean = strip_comments(source);
+fn config_from_clean_source(clean: &str) -> (Option<String>, Option<String>, Option<(u32, u32)>) {
     let base_url = Regex::new(r#"baseUrl\s*:\s*['"]([^'"]+)['"]"#)
         .expect("baseUrl regex")
-        .captures(&clean)
+        .captures(clean)
         .and_then(|caps| caps.get(1).map(|item| item.as_str().to_string()));
     let spec_pattern = Regex::new(r#"specPattern\s*:\s*['"]([^'"]+)['"]"#)
         .expect("specPattern regex")
-        .captures(&clean)
+        .captures(clean)
         .and_then(|caps| caps.get(1).map(|item| item.as_str().to_string()));
-    let viewport = parse_viewport(&clean);
+    let viewport = parse_viewport(clean);
     (base_url, spec_pattern, viewport)
 }
 
@@ -358,7 +355,7 @@ fn star_match(pattern: &[u8], segment: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{config_from_source, glob_match, load_project};
+    use super::{config_from_clean_source, strip_comments, glob_match, load_project};
     use crate::example_project;
 
     #[test]
@@ -376,7 +373,7 @@ mod tests {
             // baseUrl: 'http://commented.example'
             module.exports = { e2e: { baseUrl: "http://127.0.0.1:47653" } }
         "#;
-        let (base_url, _, _) = config_from_source(source);
+        let (base_url, _, _) = config_from_clean_source(&strip_comments(source));
         assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:47653"));
     }
 
@@ -389,18 +386,18 @@ mod tests {
                 viewportHeight: 900,
             } }
         "#;
-        let (_, _, viewport) = config_from_source(source);
+        let (_, _, viewport) = config_from_clean_source(&strip_comments(source));
         assert_eq!(viewport, Some((1440, 900)));
         // 注释里的 viewport 不应生效
         let commented = r#"
             // viewportWidth: 800
             module.exports = { e2e: { viewportWidth: 1024, viewportHeight: 768 } }
         "#;
-        let (_, _, viewport) = config_from_source(commented);
+        let (_, _, viewport) = config_from_clean_source(&strip_comments(commented));
         assert_eq!(viewport, Some((1024, 768)));
         // 缺一项则不应用
         let partial = "module.exports = { e2e: { viewportWidth: 1024 } }";
-        let (_, _, viewport) = config_from_source(partial);
+        let (_, _, viewport) = config_from_clean_source(partial);
         assert_eq!(viewport, None);
     }
 

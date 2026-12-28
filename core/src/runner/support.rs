@@ -120,6 +120,7 @@ pub(super) fn event(
 ) -> RunEvent {
     RunEvent {
         id,
+        attempt: 1,
         phase: phase.to_string(),
         status: status.to_string(),
         spec: spec.to_string(),

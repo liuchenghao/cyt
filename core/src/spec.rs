@@ -1,4 +1,5 @@
 mod callback;
+pub(crate) mod config;
 use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

@@ -82,8 +82,16 @@
 | 动作 | `click`、`dblclick`、`rightclick`、`type`、`clear`、`check`、`uncheck`、`focus`、`blur`、`select`、`submit`、`scrollIntoView`、`trigger` |
 | 别名与等待 | `wrap`、`as`、`wait`（毫秒或 `@拦截别名`）、`get('@别名')`、`get('@别名.all')` |
 | 网络 | `intercept(method, url)` 监听真实 fetch/XHR，第三参为静态模拟响应，支持延迟。后注册的匹配项优先 |
-| Cookie 与存储 | `getCookie`、`setCookie`、`clearCookies`、`clearLocalStorage` |
+| Cookie | `getCookie`、`getCookies`、`setCookie`、`clearCookie`、`clearCookies` |
+| 页面存储 | `clearLocalStorage(key?)`；项目扩展 `clearSessionStorage(key?)`、`getLocalStorage`、`setLocalStorage`、`getSessionStorage`、`setSessionStorage` |
+| 静态夹具 | `fixture(path)` |
 | 集合与属性 | `its('length')`、`invoke('text')`、`invoke('attr', 属性名)`、`invoke('val')`、`invoke('val', 值)` |
+
+`cy.fixture('data/users')` 在 `cypress/fixtures/` 读取 UTF-8 文件，最多 1 MiB。省略后缀按 json、txt、csv、html、xml 查找；JSON 保留原始类型，其他为字符串。不能越出夹具目录。`getCookies()` 返回 name/value 数组；WebView 只读 JS 可见 Cookie，只清 JS 可写的根路径 Cookie。存储命令在访问页面后针对当前源执行，读取返回字符串或 null；两种存储独立，清理可指定键。
+
+项目可在 `module.exports = {...}` / `export default defineConfig({...})` 的顶层或 `e2e` 内设置 `testIsolation: true` 与 `retries: {runMode: 1, openMode: 0}`，`e2e` 优先。为兼容已有项目，默认关闭隔离、重试 0 次。重试也可填 0–10 的整数；CLI 与桌面无头运行用 runMode，桌面有头用 openMode，手动及定点始终不重试。隔离模式每次运行打开临时会话，每例和重试前清当前页面源的 localStorage、sessionStorage 和可清理 Cookie，回到空白页；不保证清除曾访问的所有源、IndexedDB 或服务端数据。
+
+每次尝试重置别名和拦截，重跑 beforeEach、正文和 afterEach；before / after 仅在套件首尾执行，其失败不触发重试。重试可能重复业务操作，应只对可重复执行的流程开启。单例只按最终状态计数，重试后通过标为不稳定。报告保留 `attempts`、失败原因和命令序号所属尝试，终态复盘只读取最后一次，不增加探索轮次。
 
 `cy.wrap` 接受静态对象、数组、整数、字符串、布尔值、null 和静态 const。普通别名按用例隔离，允许在 `beforeEach` 声明。`get('@name')` 对元素、DOM 读值和页面属性重新查询，不重放动作；静态数据和已完成的请求保留快照。`cy.wait('@save').as('saved')` 后可多次 `cy.get('@saved').its(...)` 核验同一请求。普通别名与拦截别名不能重名，`.all` 和 `wait` 仅用于拦截别名。
 
