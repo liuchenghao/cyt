@@ -194,6 +194,15 @@ fn next_subject(
     // Internal steps lowered from legacy callbacks are never public cy commands.
     if !proposal {
         match method {
+            "task" => {
+                let required = if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::CookiePresent { .. })) { "cookie" } else { "none" };
+                if subject != required { return Err(format!("task 需要 {required}，当前为 {subject}")); }
+                for (_, check) in &call.checks {
+                    if check.expected_scalar.is_some() { return Err("location 断言需要字符串".into()); }
+                    next_subject("page", check, false)?;
+                }
+                return Ok("json");
+            }
             "readStorage" | "latestHits" => return Ok("text"),
             "clearSession" | "writeStorage" => return Ok("none"),
             _ => (),
@@ -519,6 +528,33 @@ mod tests {
         let source = "it('first',()=>{cy.wrap(1).as('v').should('eq',1)});it('second',()=>{cy.get('@v').should('eq',1)})";
         assert!(validate_spec(source).unwrap_err().contains("未注册"));
         assert!(parse_run(source).unwrap_err().contains("未注册"));
+    }
+
+    #[test]
+    fn tasks_require_explicit_host_and_complete_callbacks() {
+        use crate::spec::parse_with_tasks;
+        let clear = parse_with_tasks(&spec("cy.window().then((win) => { win.sessionStorage.clear(); })")).unwrap();
+        assert_eq!(clear[0].commands[0][0].method, "clearSessionStorage");
+        for code in ["cy.task('log', 'private')", "cy.window().then(w=>cy.task('log','url='+w.location.pathname))",
+            "cy.getCookie('theme').then(c=>{cy.task('log','found='+(c !== null))})"] {
+            let src = spec(code);
+            assert!(parse_run(&src).is_err());
+            assert!(validate_spec(&src).is_err());
+            let parsed = parse_with_tasks(&src).unwrap();
+            assert!(!parsed[0].commands[0].last().unwrap().label().contains("private"));
+        }
+        for code in ["cy.task('')", "cy.task('log',undefined)", "cy.task('log',null,{timeout:-1})", "cy.task('log',false,{log:false})",
+            "cy.task('log',foo())", "cy.get('a').task('log')", "cy.task('log').click()", "cy.on('x',()=>false)",
+            "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);return 1})",
+            "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);expect(w.location.hash).to.eq('x')})",
+            "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);cy.task('log','again='+w.location.pathname)})",
+            "cy.window().then(w=>{expect(w.location.pathname).to.eq('/');unknown()})",
+            "cy.window().then(w=>{other.sessionStorage.clear()})",
+            "cy.window().then(w=>{w.sessionStorage.clear();unknown()})",
+            "cy.title().should(t=>{cy.task('log',t);expect(t).to.eq('ok')})",
+            "cy.intercept('GET','/items',(r)=>{count++;r.reply({body:1})})"] {
+            assert!(parse_with_tasks(&spec(code)).is_err(), "{code}");
+        }
     }
 
     #[test]

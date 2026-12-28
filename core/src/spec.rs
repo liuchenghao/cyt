@@ -19,6 +19,14 @@ pub(crate) struct Call {
     // Preserve scalar types for network assertions; legacy commands use string args.
     pub expected_scalar: Option<Value>,
     pub checks: Vec<(CallbackRead, Call)>,
+    pub task_input: Option<Box<TaskInput>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskInput {
+    Static(Option<Value>),
+    Location { prefix: String, field: String },
+    CookiePresent { prefix: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +44,13 @@ pub(crate) enum CallbackField { Elements, Length, Text }
 
 impl Call {
     pub(crate) fn label(&self) -> String {
+        if self.method == "task" {
+            let mut label = format!("task {:?}", self.args[0]);
+            for (read, check) in &self.checks {
+                if let CallbackRead::Path(path) = read { label.push_str(&format!("; {path} {}", check.label())); }
+            }
+            return label;
+        }
         if !self.checks.is_empty() {
             let labels = self.checks.iter().map(|(read, check)| {
                 let path = match read {
@@ -128,7 +143,7 @@ struct Factory {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { Design, Run, Proposal }
+enum Mode { Design, Run, Tasks, Proposal }
 
 #[derive(Clone)]
 struct Env {
@@ -154,6 +169,10 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
 
 pub(crate) fn parse_run(source: &str) -> Result<Vec<TestCase>, String> {
     parse(source, Mode::Run)
+}
+
+pub(crate) fn parse_with_tasks(source: &str) -> Result<Vec<TestCase>, String> {
+    parse(source, Mode::Tasks)
 }
 
 pub(crate) fn parse_proposal(source: &str) -> Result<Vec<TestCase>, String> {
@@ -703,6 +722,9 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_route_handler(&mut self, env: &Env) -> Result<String, String> {
+        if env.mode == Mode::Tasks {
+            return Err(self.err("Rust + Node 仅支持静态 intercept，请使用官方 Cypress 执行请求回调"));
+        }
         env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("使用命名静态对象的 intercept 只支持静态响应参数，不支持请求回调"));
         let _ = self.capture_balanced('(', ')')?;
         self.skip_ws();
@@ -1706,12 +1728,61 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_chain_from(&mut self, env: &Env, mut calls: Vec<Call>) -> Result<Vec<Call>, String> {
+        let mut window = false;
         loop {
             self.skip_ws();
             self.expect('.')?;
             self.skip_ws();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             self.skip_ws();
+            if method == "task" && env.mode == Mode::Tasks {
+                if !calls.is_empty() { return Err(self.err("task 需要从 cy 开始")); }
+                calls.push(self.static_task(env)?);
+                self.skip_ws();
+                if self.peek() == Some('.') { continue; }
+                break;
+            }
+            if method == "then" && matches!(env.mode, Mode::Tasks | Mode::Run) {
+                let (start, end) = self.clone().capture_balanced('(', ')')?;
+                let has_task = self.has_task(start, end)?;
+                if has_task && env.mode == Mode::Run && (window || calls.last().is_some_and(|prev| prev.method == "getCookie")) {
+                    return Err(self.err("回调含 cy.task，请选择「Rust + Node」或「官方 Cypress」"));
+                }
+                if has_task && env.mode == Mode::Tasks {
+                    let kind = if window && calls.is_empty() { "windowTask" }
+                        else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
+                        else { return Err(self.err("回调内的 cy.task 仅支持 window 的 location 字段或 Cookie 存在性")); };
+                    calls.push(self.assertion_callback(kind, env)?);
+                    window = false;
+                    self.skip_ws();
+                    if self.peek() == Some('.') { continue; }
+                    break;
+                }
+                if window && env.mode == Mode::Tasks {
+                    let mut clear = self.clone();
+                    if let Ok(call) = clear.window_clear() {
+                        *self = clear;
+                        calls.push(call);
+                        self.skip_ws();
+                        if self.peek() == Some('.') { return Err(self.err("window 清理后不支持链式命令")); }
+                        break;
+                    }
+                    let mut check = self.assertion_callback("then", env)?;
+                    let Some((CallbackRead::Path(first), _)) = check.checks.first() else {
+                        return Err(self.err("window 只支持同一个 location 字段的断言"));
+                    };
+                    let field = first.strip_prefix("location.").ok_or_else(|| self.err("window 只支持 location 字段"))?.to_owned();
+                    if check.checks.iter().any(|(path, _)| !matches!(path, CallbackRead::Path(p) if p == first)) {
+                        return Err(self.err("window 断言必须使用同一个 location 字段"));
+                    }
+                    for (path, _) in &mut check.checks { *path = CallbackRead::Path(String::new()); }
+                    calls.push(plain_call("location", vec![field]));
+                    calls.push(check);
+                    self.skip_ws();
+                    if self.peek() == Some('.') { return Err(self.err("window 断言块不支持后续链式命令")); }
+                    break;
+                }
+            }
             let callback = matches!(method.as_str(), "should" | "and") && self.starts_callback();
             let mut strict = self.clone();
             let parsed = if callback || method == "then" {
@@ -1719,7 +1790,7 @@ impl<'a> Cursor<'a> {
             } else { None };
             // Keep historical window/cookie/parseInt conversions separate. Never
             // fall back to partial extraction for new value or exchange callbacks.
-            let legacy = env.mode != Mode::Proposal && method == "then" && match calls.last() {
+            let legacy = matches!(env.mode, Mode::Design | Mode::Run) && method == "then" && match calls.last() {
                 None => true,
                 Some(prev) if prev.method == "getCookie" => true,
                 Some(prev) if prev.method == "invoke" && parsed.as_ref().is_some_and(Result::is_err) => {
@@ -1736,16 +1807,19 @@ impl<'a> Cursor<'a> {
                 break;
             }
             if matches!(method.as_str(), "then" | "window" | "task" | "on") {
-                if env.mode == Mode::Proposal || (env.mode == Mode::Run && matches!(method.as_str(), "task" | "on")) {
+                if method == "task" && env.mode == Mode::Run { return Err(self.err("cy.task 需要选择「Rust + Node」或「官方 Cypress」")); }
+                if env.mode == Mode::Proposal || (matches!(env.mode, Mode::Run | Mode::Tasks) && method == "on") {
                     return Err(self.err(&format!("不支持的命令 {method}，请使用静态命令链")));
                 }
-                env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持 JavaScript 回调或 window/task/on 命令；请使用静态命令链"));
+                if env.mode != Mode::Tasks {
+                    env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持 JavaScript 回调或 window/task/on 命令；请使用静态命令链"));
+                }
             }
             if method == "then" {
                 let (start, end) = self.capture_balanced('(', ')')?;
                 let body = &self.src[start..end];
                 let lowered = sync_from_then(body);
-                if env.mode == Mode::Run {
+                if matches!(env.mode, Mode::Run | Mode::Tasks) {
                     let assertions = lowered.iter().filter(|c| c.method == "should").count();
                     let cookies = lowered.iter().filter(|c| c.method == "setCookie").count();
                     if lowered.is_empty() || body.matches("expect(").count() > assertions || body.matches("cy.").count() > cookies {
@@ -1754,9 +1828,11 @@ impl<'a> Cursor<'a> {
                 }
                 calls.extend(lowered);
             } else if matches!(method.as_str(), "window" | "task" | "on") {
+                window = method == "window";
+                if env.mode == Mode::Tasks && !calls.is_empty() { return Err(self.err("window 需要从 cy 开始")); }
                 let (start, end) = self.capture_balanced('(', ')')?;
                 self.skip_ws();
-                if env.mode == Mode::Run && (!self.src[start..end].trim().is_empty() || !self.rest().starts_with(".then(")) {
+                if matches!(env.mode, Mode::Run | Mode::Tasks) && (!self.src[start..end].trim().is_empty() || !self.rest().starts_with(".then(")) {
                     return Err(self.err("window 仅兼容可转换为静态步骤的旧 then 回调"));
                 }
             } else {
@@ -1773,6 +1849,7 @@ impl<'a> Cursor<'a> {
                     force: parsed.force,
                     expected_scalar: parsed.expected_scalar,
                     checks: Vec::new(),
+                    task_input: None,
                 });
             }
             self.skip_ws();
@@ -2009,6 +2086,7 @@ fn plain_call(method: &str, args: Vec<String>) -> Call {
         force: false,
         expected_scalar: None,
         checks: Vec::new(),
+        task_input: None,
     }
 }
 
@@ -3156,7 +3234,8 @@ mod tests {
         let mut cases = 0;
         for file in &files {
             let name = file.file_name().unwrap().to_string_lossy();
-            match super::parse_run(&std::fs::read_to_string(file).unwrap()) {
+            let parse = if std::env::var_os("TTT_HISTORY_TASKS").is_some() { super::parse_with_tasks } else { super::parse_run };
+            match parse(&std::fs::read_to_string(file).unwrap()) {
                 Ok(tests) if !tests.is_empty() => {
                     passed += 1;
                     cases += tests.len();

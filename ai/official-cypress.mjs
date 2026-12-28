@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { tttSummary } from './ttt-report.mjs'
 
-// Separate process from the AI service. Only an explicit official run loads project JS.
+// Separate from the AI service and Rust + Node task host. Only official runs load Cypress specs as JS.
 function installedCypress(project) {
   const require = createRequire(path.join(project, 'package.json'))
   const explicit = process.env.TTT_CYPRESS_MODULE

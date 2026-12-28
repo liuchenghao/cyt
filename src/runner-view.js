@@ -43,12 +43,12 @@ side.append(brand, projectHead, projectInput, baseInput, specHead, sourceTabs, s
 const bar = el('header', 'bar')
 const engineSelect = el('select', 'runner-engine')
 engineSelect.setAttribute('aria-label', '运行器')
-for (const [value, label] of [['rust','Rust'], ['cypress','官方 Cypress']]) {
+for (const [value, label] of [['rust','Rust'], ['rust-node','Rust + Node'], ['cypress','官方 Cypress']]) {
   const option = el('option', null, label)
   option.value = value
   engineSelect.append(option)
 }
-const engineNotice = el('p', 'muted', '请运行可信项目。官方 Cypress 会加载磁盘上的规格、配置和插件，并按配置生成产物。轮后 AI 只能复盘报告；不支持单步或会话覆盖。')
+const engineNotice = el('p', 'muted')
 engineNotice.hidden = true
 const browserSelect = el('select')
 browserSelect.setAttribute('aria-label', '浏览器')

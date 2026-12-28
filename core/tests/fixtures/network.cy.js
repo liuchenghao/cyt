@@ -53,6 +53,13 @@ it('later stub takes precedence and explicit null exists as a property', () => {
   cy.get('@real.all').should('have.length',0)
   cy.get('#result').should('include','201:')
 })
+it('loads a lazy route during a timed wait with network stubs enabled', () => {
+  cy.intercept('GET','/unused',{body:{}})
+  cy.visit('/')
+  cy.get('#late').click()
+  cy.wait(450)
+  cy.location('pathname').then(path => { expect(path).to.eq('/ready') })
+})
 it('wrong status fails', () => {
   cy.intercept('POST','/save').as('post'); cy.visit('/'); cy.get('#post').click()
   cy.wait('@post',{timeout:3000}).its('response.statusCode').should('eq',200)

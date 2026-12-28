@@ -16,7 +16,7 @@ pub use design::{describe_spec, CaseDesign, DesignPhase};
 
 pub use project::{browsers, example_project, inspect_project, load_project, Browser, ProjectInfo, RetryConfig};
 pub use runner::{
-    probe_browser, run_project, LiveSession, RunMode, AttemptResult, RunEvent, RunOptions, RunSummary, TestResult, Until,
+    probe_browser, run_project, run_project_with_tasks, TaskRunner, LiveSession, RunMode, AttemptResult, RunEvent, RunOptions, RunSummary, TestResult, Until,
 };
 
 /// Validate an AI proposal against the same static command parser used for execution.

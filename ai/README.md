@@ -317,6 +317,18 @@ Mocks and HTTP status alone cannot prove business success. Legacy
 `then` conversions are limited to known patterns; they are not a JavaScript runtime. Explicit
 `viewport` requires Chrome or Firefox. Static validation cannot establish a business result.
 
+For trusted **existing disk specs** only, the desktop main window can select `rust-node`.
+The first `cy.task` starts `project-tasks.mjs` and loads the project's JS/CJS/MJS config
+with its installed dependencies. `e2e.setupNodeEvents` may register only `task` handlers.
+Handlers share state for one run and can return promises. Pass one static JSON value or
+omit it; return JSON (up to 1 MiB), including explicit `null` for no result. The command
+`timeout` overrides `taskTimeout` (default 60 s). A timeout or stop closes the process;
+the transport never resends a task. Plugin output goes to stderr, outside the result stream.
+The parser also recognizes a single queued task using a string prefix plus a location
+field or cookie presence. Synchronous location checks use the same snapshot before dispatch.
+This mode requires static intercepts and rejects overlays. It does not enable tasks in AI
+drafts, the HTTP bridge or the default Rust engine. Use official Cypress for general JS.
+
 Only `link` requires page probing. Document/manual-only generation needs no opened project;
 tests require an opened project but grant no general code-reading access. Unselected stale inputs
 are removed before prompting. The read tools permit the composed Skill directories and, only

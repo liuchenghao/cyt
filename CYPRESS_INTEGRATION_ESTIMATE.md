@@ -1,10 +1,22 @@
 # 官方 Cypress 接入：改动、依赖与体积评估
 
-## 当前可用：复用本机 Cypress
+## 桌面运行器选择
 
-桌面版默认保留 Rust 运行器。历史规格使用动态 `then`、事件或 `cy.task()` 时，可在运行页选择「官方 Cypress」，勾选规格后点「运行」。它使用原项目的磁盘规格、配置和插件，支持整批或整规格运行、停止和导出报告。报告分别显示规格编译中断与实际用例失败。
+| 运行器 | 适用场景 | 首页和登录 50 份原始规格的执行预检 |
+| --- | --- | --- |
+| Rust（默认） | 项目 API、生成用例、会话覆盖，不加载项目插件 | 登录 R4、R9，2 份共 11 条 |
+| Rust + Node | 可信项目的磁盘规格，需要项目注册的 `cy.task` | 增加登录 R13、R14、R15，合计 5 份共 27 条 |
+| 官方 Cypress | 动态拦截、复杂 DOM 运算、任意 JavaScript 回调及其他插件 | 由官方运行器编译和执行，不使用 Rust 预检 |
 
-Rust 已支持断言回调中的只读 `const`、元素集合的 `find` / `first` / `length` / `text`，以及静态 URL 编码和模板插值。用原始首页和登录项目的 50 份规格做 Rust 执行预检，完整通过的仍为登录 R4、R9 两份，共 11 条。首页 R1、R2 等规格越过了局部变量，仍有插件调用、动态 DOM 逻辑等阻塞；登录 R18 越过了 URL 编码，仍有动态 `window` 回调。可用 `TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture` 复查首个阻塞点；预检不会运行浏览器。
+2026-12-28：在 macOS 用 Chrome 手动实跑 Rust + Node 的 5 份规格，27 条全部通过，原项目 `log` 任务成功 7 次。`cy.wait(ms)` 期间继续处理 Chrome/Firefox 的拦截请求，避免懒加载路由卡到下一条命令；`then` 仍只取一次。剩余 45 份中有 24 份的首个阻塞点是请求回调，需保留条件响应、计数及其后续断言。预检只统计整份可解析的规格，不表示业务通过。
+
+预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目和本地应用就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 5 份规格。
+
+Rust + Node 保留 Rust 浏览器控制、手动定位和轮次功能。切换项目后需重新选择该模式。首次执行任务才加载磁盘上的 `cypress.config.js/.cjs/.mjs`，项目需已安装配置所依赖的模块。仅支持 `e2e.setupNodeEvents` 中的 `on('task', …)`，不会运行 Cypress 的其他生命周期。任务共享本次运行的插件状态，超时或停止时关闭任务进程。使用其他插件、TypeScript 配置或动态回调时，请在运行页改选「官方 Cypress」。
+
+## 复用本机 Cypress
+
+官方模式使用原项目的磁盘规格、配置和插件，支持整批或整规格运行、停止和导出报告。报告分别显示规格编译中断与实际用例失败。
 
 优先使用测试项目已安装的 Cypress npm 包，也会尝试查找全局安装。需已有版本匹配的 Cypress 二进制；不会自动安装或下载。如果从 macOS Finder 启动，应用可能找不到由 nvm 配置的全局包，可在启动应用时设置 `TTT_CYPRESS_MODULE` 指向 Cypress npm 包目录（相对路径以测试项目根目录为准）。
 

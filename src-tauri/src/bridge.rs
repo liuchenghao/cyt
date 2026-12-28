@@ -28,8 +28,8 @@ pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Val
         "run_specs" => {
             let request: RunRequest = serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
                 .map_err(|error| error.to_string())?;
-            if request.engine == RunEngine::Cypress {
-                return Err("官方 Cypress 只能从 ttt 桌面主窗口运行。".into());
+            if request.engine != RunEngine::Rust {
+                return Err("项目插件只能从 ttt 桌面主窗口运行。".into());
             }
             execute_run(None, state, request)
         }

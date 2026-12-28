@@ -1,7 +1,12 @@
 <!doctype html><meta charset="utf-8">
 <button id="post">Post</button><button id="batch">Batch</button><button id="xhr">XHR</button>
-<button id="abort">Abort</button><p id="result"></p>
+<button id="abort">Abort</button><button id="late">Load route</button><p id="result"></p>
 <script>
+document.querySelector('#late').onclick = () => setTimeout(() => {
+  const script = document.createElement('script')
+  script.src = '/late.js'
+  document.head.append(script)
+}, 60)
 const result = document.querySelector('#result')
 if (location.search === '?startup') fetch('/items.json').then(r => r.json()).then(data => result.textContent = data.rows[0].id)
 document.querySelector('#post').onclick = async () => {

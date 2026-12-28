@@ -60,6 +60,120 @@ fn invalid_name(name: &str) -> bool {
 type Reads = HashMap<String, (CallbackRead, bool)>;
 
 impl Cursor<'_> {
+    pub(super) fn has_task(&self, start: usize, end: usize) -> Result<bool, String> {
+        let mut probe = Cursor {
+            src: self.src,
+            i: start,
+            end,
+        };
+        while probe.i < end {
+            probe.skip_ws();
+            if probe.at_string() {
+                probe.skip_string()?;
+            } else if let Some(name) = probe.read_ident() {
+                if name == "cy" {
+                    probe.skip_ws();
+                    if probe.eat('.') {
+                        probe.skip_ws();
+                        if probe.eat_ident("task") {
+                            return Ok(true);
+                        }
+                    }
+                }
+            } else {
+                probe.bump();
+            }
+        }
+        Ok(false)
+    }
+
+    fn task_name(&mut self) -> Result<String, String> {
+        self.expect('(')?;
+        self.skip_ws();
+        let name = self.parse_quoted_static()?;
+        if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            return Err(self.err("task 需要非空的静态任务名（最多 256 字节）"));
+        }
+        self.skip_ws();
+        Ok(name)
+    }
+
+    pub(super) fn static_task(&mut self, env: &Env) -> Result<Call, String> {
+        let mut task = plain_call("task", vec![self.task_name()?]);
+        let mut input = None;
+        if self.eat(',') {
+            let arg = self.parse_js_value(env)?;
+            if arg.to_string().len() > STATIC_VALUE_BYTES {
+                return Err(self.err("task 参数超过 1 MiB"));
+            }
+            input = Some(arg);
+            self.skip_ws();
+            if self.eat(',') {
+                let options = self.parse_js_value(env)?;
+                let timeout = options
+                    .get("timeout")
+                    .and_then(Value::as_u64)
+                    .filter(|n| {
+                        *n <= u32::MAX as u64 && options.as_object().is_some_and(|o| o.len() == 1)
+                    })
+                    .ok_or_else(|| self.err("task 选项仅支持 { timeout: 非负整数毫秒 }"))?;
+                task.timeout_ms = Some(timeout);
+                self.skip_ws();
+            }
+        }
+        self.expect(')')?;
+        task.task_input = Some(Box::new(TaskInput::Static(input)));
+        Ok(task)
+    }
+
+    // Model the queued task separately from synchronous checks on the same snapshot.
+    fn queued_task(
+        &mut self,
+        kind: &str,
+        reads: &mut Reads,
+        remaining: &mut usize,
+    ) -> Result<(String, TaskInput), String> {
+        self.skip_ws();
+        self.expect('.')?;
+        self.skip_ws();
+        self.expect_str("task")?;
+        self.skip_ws();
+        let name = self.task_name()?;
+        self.expect(',')?;
+        self.skip_ws();
+        let prefix = self.parse_quoted_static()?;
+        self.skip_ws();
+        self.expect('+')?;
+        self.skip_ws();
+        let input = if kind == "cookieTask" {
+            self.expect('(')?;
+            self.skip_ws();
+            if self.callback_read(reads, remaining)? != CallbackRead::Path(String::new()) {
+                return Err(self.err("Cookie 任务只支持 (cookie !== null)"));
+            }
+            self.skip_ws();
+            self.expect_str("!==")?;
+            self.skip_ws();
+            self.expect_str("null")?;
+            self.skip_ws();
+            self.expect(')')?;
+            TaskInput::CookiePresent { prefix }
+        } else {
+            let CallbackRead::Path(path) = self.callback_read(reads, remaining)? else {
+                return Err(self.err("window 任务需要 location 字段"));
+            };
+            let field = path
+                .strip_prefix("location.")
+                .filter(|key| matches!(*key, "pathname" | "href" | "search" | "hash" | "origin"))
+                .ok_or_else(|| self.err("window 任务只支持指定的 location 字段"))?
+                .to_owned();
+            TaskInput::Location { prefix, field }
+        };
+        self.skip_ws();
+        self.expect(')')?;
+        Ok((name, input))
+    }
+
     fn callback_read(
         &mut self,
         reads: &mut Reads,
@@ -169,9 +283,7 @@ impl Cursor<'_> {
         Ok(())
     }
 
-    // Only accept complete, read-only declarations and assertions. Never run
-    // source text in the page, or extract a passing subset of a callback.
-    pub(super) fn assertion_callback(&mut self, method: &str, env: &Env) -> Result<Call, String> {
+    fn arrow_parameter(&mut self) -> Result<String, String> {
         self.expect('(')?;
         self.skip_ws();
         let parens = self.eat('(');
@@ -189,17 +301,60 @@ impl Cursor<'_> {
         }
         self.expect_str("=>")?;
         self.skip_ws();
+        Ok(parameter)
+    }
+
+    pub(super) fn window_clear(&mut self) -> Result<Call, String> {
+        let parameter = self.arrow_parameter()?;
+        let block = self.eat('{');
+        self.skip_ws();
+        if !self.eat_ident(&parameter) {
+            return Err(self.err("需要 window 回调参数"));
+        }
+        for token in [".", "sessionStorage", ".", "clear", "(", ")"] {
+            self.skip_ws();
+            self.expect_str(token)?;
+        }
+        self.skip_ws();
+        if block {
+            self.eat(';');
+            self.skip_ws();
+            self.expect('}')?;
+            self.skip_ws();
+        }
+        self.expect(')')?;
+        Ok(plain_call("clearSessionStorage", vec![]))
+    }
+
+    // Only accept complete, read-only declarations and assertions. Never run
+    // source text in the page, or extract a passing subset of a callback.
+    pub(super) fn assertion_callback(&mut self, method: &str, env: &Env) -> Result<Call, String> {
+        let parameter = self.arrow_parameter()?;
         let block = self.eat('{');
         if !block && method == "then" {
             return Err(self.err("then 仅支持无返回值的断言块"));
         }
-        let mut call = plain_call(method, Vec::new());
+        let queued = matches!(method, "windowTask" | "cookieTask");
+        let mut call = plain_call(if queued { "task" } else { method }, Vec::new());
         let mut reads = Reads::from([(parameter, (CallbackRead::Path(String::new()), false))]);
         let mut remaining = STATIC_VALUE_BYTES;
         loop {
             self.skip_ws();
             if block && self.eat('}') {
                 break;
+            }
+            if queued && self.eat_ident("cy") {
+                if !call.args.is_empty() {
+                    return Err(self.err("每个 then 仅支持一个 cy.task"));
+                }
+                let (name, input) = self.queued_task(method, &mut reads, &mut remaining)?;
+                call.args.push(name);
+                call.task_input = Some(Box::new(input));
+                if !block {
+                    break;
+                }
+                self.callback_separator()?;
+                continue;
             }
             if block && self.eat_ident("const") {
                 self.skip_ws();
@@ -314,7 +469,20 @@ impl Cursor<'_> {
         if reads.values().any(|(_, used)| !used) {
             return Err(self.err("每个只读变量都必须用于断言"));
         }
-        if call.checks.is_empty() {
+        if queued {
+            let input = call
+                .task_input
+                .as_deref()
+                .ok_or_else(|| self.err("缺少 cy.task"))?;
+            if call.checks.iter().any(|(read, _)| match input {
+                TaskInput::Location { field, .. } => {
+                    *read != CallbackRead::Path(format!("location.{field}"))
+                }
+                _ => true,
+            }) {
+                return Err(self.err("任务回调中的 expect 必须检查同一个 location 字段"));
+            }
+        } else if call.checks.is_empty() {
             return Err(self.err("断言回调不能为空"));
         }
         self.skip_ws();

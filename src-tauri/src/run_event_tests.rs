@@ -1,6 +1,6 @@
 use super::*;
 
-fn state() -> AppState {
+pub(super) fn state() -> AppState {
     AppState {
         stop: Arc::new(AtomicBool::new(false)), control: RunControl::default(), ai: AiService::default(),
         running: Arc::new(AtomicBool::new(false)), pid: Arc::new(Mutex::new(None)),
@@ -47,11 +47,13 @@ fn empty_or_oversized_request_ids_do_not_start_a_run() {
 }
 
 #[test]
-fn debug_bridge_cannot_start_official_cypress() {
-    let reply = dispatch(&state(), "run_specs", &json!({"request": {
-        "project":"/unused", "specs":[], "engine":"cypress", "browser":"electron", "headless":true
-    }}));
-    assert!(reply.unwrap_err().contains("桌面主窗口"));
+fn debug_bridge_cannot_start_project_plugins() {
+    for engine in ["cypress", "rust-node"] {
+        let reply = dispatch(&state(), "run_specs", &json!({"request": {
+            "project":"/unused", "specs":[], "engine":engine, "browser":"electron", "headless":true
+        }}));
+        assert!(reply.unwrap_err().contains("桌面主窗口"));
+    }
 }
 
 #[test]
@@ -163,4 +165,26 @@ fn manual_runs_return_real_results_without_persisting_round_reports() {
         assert!(result.get("reportError").is_none());
         assert!(!recorded,"manual execution must not persist reports or post-round exploration records");
     }
+}
+
+#[test]
+#[ignore = "requires TTT_TASK_PROJECT with the historical login specs and its local app"]
+fn rust_node_login_history() {
+    let root = std::env::var("TTT_TASK_PROJECT").unwrap();
+    let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
+    let specs = [4, 9, 13, 14, 15].map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js"));
+    let request = serde_json::from_value(json!({"project":root,"specs":specs,"engine":"rust-node",
+        "browser":browser.path,"headless":true,"manual":true})).unwrap();
+    let state = state();
+    let events = state.events.subscribe();
+    let result = execute_run(None, &state, request).unwrap();
+    let tasks: Vec<_> = events.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .filter(|event| event["command"].as_str().is_some_and(|s| s.starts_with("task "))).collect();
+    if let Some(file) = std::env::var_os("TTT_TASK_RESULT") {
+        let mut output = std::fs::File::create_new(file).unwrap();
+        serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks})).unwrap();
+    }
+    assert_eq!(result["passed"], 27, "{result}");
+    assert_eq!(result["failed"], 0);
+    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 7);
 }

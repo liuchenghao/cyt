@@ -5,6 +5,46 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn project_tasks_wait_for_synchronous_checks_and_yield_typed_results() {
+    use serde_json::{json, Value};
+    struct Tasks(Mutex<Vec<Value>>);
+    impl super::TaskRunner for Tasks {
+        fn execute(&self, name: &str, arg: Option<Value>, timeout: Option<u64>, _: &mut dyn FnMut() -> Result<(), String>) -> Result<Value, String> {
+            self.0.lock().unwrap().push(json!([name, arg, timeout]));
+            Ok(json!({"items":[{"active":false}]}))
+        }
+    }
+    let source = r#"
+        it('ok',()=>{
+            const payload = {id:42, value:null}
+            cy.task('save',payload,{timeout:500}).its('items.0.active').should('eq',false)
+            cy.window().then(win=>{
+                const current = win.location.pathname
+                cy.task('record','path=' + current)
+                expect(current).to.eq('/ready')
+            }).its('items').should('have.length',1)
+        })
+        it('failed',()=>{cy.window().then(w=>{
+            cy.task('never','path='+w.location.pathname)
+            expect(w.location.pathname).to.eq('/other')
+        })})
+    "#;
+    let tasks = Tasks(Mutex::new(vec![]));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut session = super::ChromeSession::from_script(Box::new(|expression| {
+        assert_eq!(expression, "location.pathname");
+        Ok(json!("/ready"))
+    }), stop.clone(), Arc::new(Mutex::new(None)));
+    let tests = crate::spec::parse_with_tasks(source).unwrap();
+    for (test, expected) in tests.iter().zip(["passed","failed"]) {
+        let policy = super::CasePolicy { tasks: Some(&tasks), ..super::CasePolicy::new() };
+        let result = super::run_case(&mut session, policy, "file", test, "", &stop, None, &|_|{}, &mut 1).ok().unwrap();
+        assert_eq!(result.status, expected, "{result:?}");
+    }
+    assert_eq!(*tasks.0.lock().unwrap(), [json!(["save",{"id":42,"value":null},500]),json!(["record","path=/ready",null])]);
+}
+
+#[test]
 fn stopping_at_a_command_boundary_prevents_dispatch() {
     use std::sync::atomic::Ordering;
     let stop = Arc::new(AtomicBool::new(false));
@@ -12,7 +52,7 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new() };
+    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
@@ -249,7 +289,7 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new() };
+    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None };
     let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
@@ -298,7 +338,7 @@ fn network_exchanges_in_browsers() {
     run_dom_fixture(
         include_str!("../../tests/fixtures/network.html"),
         include_str!("../../tests/fixtures/network.cy.js"),
-        7,
+        8,
         &["实际为 405", "不存在", "不满足 eq", "等待 @list 超时", "等待 @post 超时", "网络请求失败"],
     );
 }
@@ -313,6 +353,7 @@ fn run_dom_fixture(html: &str, source: &str, passes: usize, errors: &[&str]) {
     assert_eq!(crate::validate_spec(source).unwrap().len(), passes + errors.len());
     std::fs::write(root.0.join("index.html"), html).unwrap();
     std::fs::write(root.0.join("items.json"), r#"{"rows":[{"id":42}]}"#).unwrap();
+    std::fs::write(root.0.join("late.js"), "history.pushState({}, '', '/ready')").unwrap();
     std::fs::write(root.0.join("cypress/e2e/dom.cy.js"), source).unwrap();
     let mut ran = false;
     for browser in browsers().into_iter().filter(|b| matches!(b.name.as_str(), "chrome" | "firefox")) {

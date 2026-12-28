@@ -43,19 +43,50 @@ test('small/high-DPI windows keep controls on one text line and preserve a usabl
   } finally {await browser.close()}
 })
 
-test('desktop Cypress mode fits small windows and sends a whole-spec run', {timeout:30000}, async()=>{
-  const browser=await openBrowser(fixture+`
+function openDesktop() {
+  return openBrowser(fixture+`
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       async invoke(command, args) {
         if(command==='plugin:event|listen')return 1;
-        if(command==='example_path')return '/legacy';
+        if(command==='example_path')return window.__examplePath || '/legacy';
         if(command==='app_info')return {browsers:[{label:'WebView',path:'webview://tauri'},{label:'Chrome',path:'/chrome'}]};
         if(['feedback_command','ai_config_package_command'].includes(command)){command=args.command;args=args.request;}
         const response=await fetch('http://127.0.0.1:14721/call',{body:JSON.stringify({command,args:args || {}})});
         return (await response.json()).data;
       },
     };`,sizes[0])
+}
+
+test('Rust + Node keeps WebView and requires a fresh choice for a different project', {timeout:30000}, async()=>{
+  const browser=await openDesktop()
+  try {
+    await browser.waitFor(`document.querySelector('[aria-label="浏览器"]').options.length===2`)
+    await browser.evaluate(`__click('示例')`)
+    await browser.waitFor(`Boolean(document.querySelector('.spec input'))`)
+    assert.equal(await browser.evaluate(`document.querySelector('.runner-engine').value`),'rust')
+    await browser.evaluate(`(() => {
+      const select=document.querySelector('.runner-engine');
+      select.value='rust-node'; select.dispatchEvent(new Event('change'));
+      if(!document.querySelector('.spec input').checked)__click('全选');
+      document.querySelector('.auto-qa input').click();
+      __click('运行',document.querySelector('.bar'));
+    })()`)
+    await browser.waitFor('Boolean(window.__finishRun)')
+    const request=await browser.evaluate(`__calls.find(entry=>entry.command==='run_specs').args.request`)
+    assert.equal(request.engine,'rust-node')
+    assert.equal(request.browser,'webview://tauri')
+    await browser.evaluate(`__finishRun({passed:1,failed:0,cancelled:false,tests:[{spec:'cypress/e2e/home.cy.js',name:'case',status:'passed'}]})`)
+    await browser.waitFor(`!document.querySelector('.runner-engine').disabled`)
+    await browser.evaluate(`window.__examplePath='/other'; __click('示例')`)
+    await browser.waitFor(`document.querySelector('[aria-label="项目目录"]').value==='/other'`)
+    assert.equal(await browser.evaluate(`document.querySelector('.runner-engine').value`),'rust')
+    assert.deepEqual(browser.exceptions,[])
+  } finally {await browser.close()}
+})
+
+test('desktop Cypress mode fits small windows and sends a whole-spec run', {timeout:30000}, async()=>{
+  const browser=await openDesktop()
   try {
     await browser.waitFor(`document.querySelector('[aria-label="浏览器"]').options.length===2`)
     await browser.evaluate(`(() => {

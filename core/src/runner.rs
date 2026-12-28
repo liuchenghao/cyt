@@ -173,8 +173,27 @@ pub fn probe_browser(browser: &Path) -> Result<String, String> {
     Ok(session.version.clone())
 }
 
-pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<RunSummary, String> {
+pub trait TaskRunner {
+    /// Call `poll` before dispatch and while waiting to handle cancellation and
+    /// browser requests. A polling error must abort the pending task.
+    fn execute(
+        &self,
+        name: &str,
+        arg: Option<serde_json::Value>,
+        timeout_ms: Option<u64>,
+        poll: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<serde_json::Value, String>;
+}
+
+pub fn run_project(options: RunOptions, report: &dyn Fn(RunEvent)) -> Result<RunSummary, String> {
+    run_project_with_tasks(options, report, None)
+}
+
+pub fn run_project_with_tasks(mut options: RunOptions, report: &dyn Fn(RunEvent), tasks: Option<&dyn TaskRunner>) -> Result<RunSummary, String> {
     let project = load_project(&options.project)?;
+    if tasks.is_some() && !options.overrides.is_empty() {
+        return Err("Rust + Node 只运行磁盘规格，请先保存或取消会话覆盖。".into());
+    }
     let override_url = options
         .base_url
         .as_deref()
@@ -248,6 +267,7 @@ pub fn run_project(mut options: RunOptions, report: &dyn Fn(RunEvent)) -> Result
     // 无坐标错配，既让登录/首页内容不溢出，又不破坏 tooltip。
     options.viewport = project.viewport;
     let policy = CasePolicy {
+        tasks,
         root: Path::new(&project.root),
         isolate: project.test_isolation,
         retries: match options.mode {

@@ -1,7 +1,8 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct CommandContext {
+pub(super) struct CommandContext<'a> {
+    pub tasks: Option<&'a dyn TaskRunner>,
     pub root: PathBuf,
     pub aliases: HashMap<String, Subject>,
 }
@@ -104,6 +105,37 @@ pub(super) fn apply_call(
     context: &mut CommandContext,
 ) -> Result<(), StepError> {
     match call.method.as_str() {
+        "task" => {
+            let tasks = context.tasks.ok_or_else(|| StepError::Failed("cy.task 需要 Rust + Node".into()))?;
+            use crate::spec::TaskInput;
+            let arg = match call.task_input.as_deref() {
+                Some(TaskInput::Static(arg)) => arg.clone(),
+                Some(TaskInput::CookiePresent { prefix }) => {
+                    let Some(Subject::Cookie(key)) = subject else { return Err(StepError::Failed("task 缺少 Cookie 对象".into())); };
+                    let present = session.cookie(key).map_err(classify)?.is_some();
+                    Some(json!(format!("{prefix}{present}")))
+                }
+                Some(TaskInput::Location { prefix, field }) => {
+                    // Synchronous assertions run before the enqueued task. Both use the same snapshot.
+                    let actual = session.read_page(field).map_err(classify)?;
+                    for (i, (_, check)) in call.checks.iter().enumerate() {
+                        let name = crate::runner_api::assertion_name(&check.args[0]);
+                        let expected = expand_base(&check.args[1], base_url);
+                        if !matches!(judge_text(name, &expected, &actual), Attempt::Done) {
+                            return Err(StepError::Failed(format!("第 {} 条 expect：location.{field} 不满足 {name}", i + 1)));
+                        }
+                    }
+                    Some(json!(format!("{prefix}{actual}")))
+                }
+                None => return Err(StepError::Failed("task 参数无效".into())),
+            };
+            let value = tasks.execute(&call.args[0], arg, call.timeout_ms, &mut || {
+                if stop.load(Ordering::Relaxed) { return Err("已停止".into()); }
+                session.pump_intercepts()
+            }).map_err(classify)?;
+            *subject = Some(Subject::Data { path: "task".into(), value: Some(value) });
+            Ok(())
+        }
         "visit" => {
             let target = expand_base(&call.args[0], base_url);
             let url = resolve_url(base_url, &target).map_err(StepError::Failed)?;
@@ -126,7 +158,7 @@ pub(super) fn apply_call(
                 *subject = Some(Subject::Exchange(exchange));
                 Ok(())
             } else {
-                wait_ms(&call.args[0], stop)
+                wait_ms(session, &call.args[0], stop)
             }
         }
         "intercept" => {
@@ -325,7 +357,7 @@ pub(super) fn number_arg(raw: &str) -> Result<i64, StepError> {
         .map_err(|_| StepError::Failed(format!("期望数字，得到 {raw}")))
 }
 
-pub(super) fn wait_ms(raw: &str, stop: &AtomicBool) -> Result<(), StepError> {
+fn wait_ms(session: &mut ChromeSession, raw: &str, stop: &AtomicBool) -> Result<(), StepError> {
     let ms = number_arg(raw)?;
     if !(0..=10_000).contains(&ms) {
         return Err(StepError::Failed("等待需要在 0 到 10000 毫秒之间".into()));
@@ -335,7 +367,8 @@ pub(super) fn wait_ms(raw: &str, stop: &AtomicBool) -> Result<(), StepError> {
         if stop.load(Ordering::Relaxed) {
             return Err(StepError::Stopped);
         }
-        thread::sleep(Duration::from_millis(20));
+        session.pump_intercepts().map_err(classify)?;
+        thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
     }
     Ok(())
 }

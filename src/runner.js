@@ -30,6 +30,7 @@ let manualResult=null
 let runnerApi
 let installedBrowsers = []
 const official = () => engineSelect.value === 'cypress'
+const nodeTasks = () => engineSelect.value === 'rust-node'
 
 function historySummary() {
   return {passed:history.reduce((sum,item)=>sum+(item.result?.passed || 0),0),
@@ -203,6 +204,10 @@ function selectedSpecs() {
 
 function renderProject(info) {
   const changed = state.project?.root !== info.root
+  if (changed && nodeTasks()) {
+    engineSelect.value = 'rust'
+    engineNotice.hidden = true
+  }
   if (changed) resetLog()
   if (!baseInput.value || changed) baseInput.value = info.baseUrl || ''
   state.project = info
@@ -333,6 +338,7 @@ function rowFor(event, kind) {
 async function runTarget(spec, test, command = 0, selectedGroup) {
   if (!state.project || state.running || state.pageBusy || official()) return
   if (!spec || !test) return
+  if (nodeTasks() && specOverrides.get(spec)) return setError('Rust + Node 只运行磁盘版本，请先保存或取消会话覆盖。')
   if(selectedRound!=null)selectRound(null)
   let group = selectedGroup?.dataset.round==='0' ? selectedGroup : groups.get(`${spec}\n${test}`)
   if(!group || group.dataset.round!=='0') {
@@ -369,6 +375,7 @@ async function runTarget(spec, test, command = 0, selectedGroup) {
       request: {
         project: state.project.root,
         specs: [spec],
+        engine: engineSelect.value,
         manual: true,
         runId: state.activeRunId,
         ignoreCertificateErrors: certificate.input.checked,
@@ -460,7 +467,10 @@ function renderBrowsers() {
 }
 
 engineSelect.addEventListener('change', () => {
-  engineNotice.hidden = !official()
+  engineNotice.hidden = !official() && !nodeTasks()
+  engineNotice.textContent = nodeTasks()
+    ? '仅用于可信项目。执行 cy.task 时会加载项目配置并运行 Node 插件。仅支持磁盘规格。'
+    : '请运行可信项目。官方 Cypress 会加载磁盘上的规格、配置和插件，并按配置生成产物。轮后 AI 只能复盘报告；不支持单步或会话覆盖。'
   certificate.root.hidden = official()
   verifyBtn.hidden = official()
   if (official()) modeSelect.value = 'headless'
@@ -526,7 +536,8 @@ runBtn.addEventListener('click', async () => {
   const selected = selectedSpecs()
   const overrides = specOverrides.selected(selected)
   if (official() && Object.keys(overrides).length) return setError('官方 Cypress 只运行磁盘版本。请先保存或取消所选规格的会话覆盖。')
-  const engine = official() ? 'cypress' : 'rust'
+  if (nodeTasks() && Object.keys(overrides).length) return setError('Rust + Node 只运行磁盘版本，请先保存或取消会话覆盖。')
+  const engine = engineSelect.value
   const baseUrl = baseInput.value.trim()
   const request = { project: state.project.root, specs: selected, overrides, engine,
     ignoreCertificateErrors: !official() && certificate.input.checked, browser: browserSelect.value,

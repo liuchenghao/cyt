@@ -20,7 +20,8 @@ pub(super) fn run_spec(
             fs::read_to_string(&path).map_err(|err| StepError::Failed(format!("{spec}: {err}")))?;
         &disk_source
     };
-    let tests = match parse_spec(source) {
+    let parse = if policy.tasks.is_some() { crate::spec::parse_with_tasks } else { parse_spec };
+    let tests = match parse(source) {
         Ok(tests) if tests.is_empty() => {
             return Ok(vec![TestResult {
                 spec: spec.to_string(),
@@ -65,6 +66,7 @@ pub(super) fn run_spec(
 
 #[derive(Clone, Copy)]
 pub(super) struct CasePolicy<'a> {
+    pub tasks: Option<&'a dyn TaskRunner>,
     pub root: &'a Path,
     pub isolate: bool,
     pub retries: u8,
@@ -74,6 +76,7 @@ pub(super) struct CasePolicy<'a> {
 impl CasePolicy<'static> {
     pub fn new() -> Self {
         Self {
+            tasks: None,
             root: Path::new("."),
             isolate: false,
             retries: 0,
@@ -107,6 +110,7 @@ pub(super) fn run_case(
             report(e);
         };
         let mut context = CommandContext {
+            tasks: policy.tasks,
             root: policy.root.to_owned(),
             ..Default::default()
         };

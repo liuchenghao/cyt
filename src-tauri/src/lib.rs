@@ -17,6 +17,7 @@ mod artifacts;
 use artifacts::*;
 mod reporting;
 mod official_cypress;
+mod project_tasks;
 use reporting::*;
 mod feedback;
 use feedback::*;
@@ -129,7 +130,7 @@ struct RunRequest {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-enum RunEngine { #[default] Rust, Cypress }
+enum RunEngine { #[default] Rust, #[serde(rename = "rust-node")] RustNode, Cypress }
 
 #[tauri::command]
 fn app_info() -> AppInfo {
@@ -161,8 +162,8 @@ async fn run_specs(
     state: State<'_, Arc<AppState>>,
     request: RunRequest,
 ) -> Result<Value, String> {
-    if request.engine == RunEngine::Cypress && window.label() != "main" {
-        return Err("官方 Cypress 只能从 ttt 桌面主窗口运行。".into());
+    if request.engine != RunEngine::Rust && window.label() != "main" {
+        return Err("项目插件只能从 ttt 桌面主窗口运行。".into());
     }
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || execute_run(Some(&app), &state, request))
@@ -196,6 +197,10 @@ fn execute_run(
     let root = std::fs::canonicalize(&request.project).map_err(|e| e.to_string())?;
     let official = request.engine == RunEngine::Cypress;
     let info = if official { inspect_project(&root)? } else { load_project(&root)? };
+    let tasks = if request.engine == RunEngine::RustNode {
+        report_request["browser"] = json!(format!("Rust + Node · {}", request.browser));
+        Some(project_tasks::Tasks::new(app, &root, &info, &request)?)
+    } else { None };
     let evidence_paths = if request.specs.is_empty() { &info.specs } else { &request.specs };
     if official {
         official_cypress::validate(&request, &root, evidence_paths, &info.specs)?;
@@ -289,7 +294,7 @@ fn execute_run(
             }
             Ok(summary)
         })
-    } else { run_project(
+    } else { ttt_core::run_project_with_tasks(
         RunOptions {
             mode: if request.manual { ttt_core::RunMode::Manual } else if request.headless { ttt_core::RunMode::Run } else { ttt_core::RunMode::Open },
             project: Path::new(&request.project).to_path_buf(),
@@ -307,7 +312,9 @@ fn execute_run(
             hold: keep.then(|| Arc::clone(&state.live)),
         },
         &record_event,
+        tasks.as_ref().map(|tasks| tasks as &dyn ttt_core::TaskRunner),
     ) };
+    drop(tasks);
     if !state.stop.load(Ordering::Relaxed) || !official {
         interruption = interruption.or_else(|| execution.as_ref().err().cloned());
     }

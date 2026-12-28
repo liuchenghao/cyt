@@ -722,6 +722,16 @@ impl ChromeSession {
         Ok(response["result"]["result"]["value"].clone())
     }
 
+    // Native interception pauses even unmatched requests until take() services
+    // the protocol connection. Keep it moving without evaluating page JS.
+    pub(crate) fn pump_intercepts(&mut self) -> Result<(), String> {
+        if self.native_stubs.is_some() {
+            let method = if self.context.is_some() { "session.status" } else { "Browser.getVersion" };
+            self.call(method, json!({}))?;
+        }
+        Ok(())
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.send_only(method, params)?;
         self.take(id, method)
