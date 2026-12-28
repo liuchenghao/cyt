@@ -18,14 +18,46 @@ pub(crate) struct Call {
     pub force: bool,
     // Preserve scalar types for network assertions; legacy commands use string args.
     pub expected_scalar: Option<Value>,
-    pub checks: Vec<(String, Call)>,
+    pub checks: Vec<(CallbackRead, Call)>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallbackRead {
+    Path(String),
+    Dom { queries: Vec<CallbackQuery>, field: CallbackField },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "op", content = "selector", rename_all = "camelCase")]
+pub(crate) enum CallbackQuery { Find(String), First }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallbackField { Elements, Length, Text }
 
 impl Call {
     pub(crate) fn label(&self) -> String {
         if !self.checks.is_empty() {
-            let labels = self.checks.iter().map(|(path, check)| {
-                format!("{} {}", if path.is_empty() { "subject" } else { path }, check.label())
+            let labels = self.checks.iter().map(|(read, check)| {
+                let path = match read {
+                    CallbackRead::Path(path) if path.is_empty() => "subject".into(),
+                    CallbackRead::Path(path) => path.clone(),
+                    CallbackRead::Dom { queries, field } => {
+                        let mut path = String::from("subject");
+                        for query in queries {
+                            match query {
+                                CallbackQuery::Find(selector) => path.push_str(&format!(".find({selector:?})")),
+                                CallbackQuery::First => path.push_str(".first()"),
+                            }
+                        }
+                        path.push_str(match field {
+                            CallbackField::Elements => "",
+                            CallbackField::Length => ".length",
+                            CallbackField::Text => ".text()",
+                        });
+                        path
+                    }
+                };
+                format!("{path} {}", check.label())
             }).collect::<Vec<_>>();
             return format!("{} {{ {} }}", self.method, labels.join("; "));
         }
@@ -402,6 +434,9 @@ impl<'a> Cursor<'a> {
 
     fn ident_value(&mut self, env: &Env, name: &str) -> Result<String, String> {
         if name == "encodeURIComponent" {
+            if env.mode != Mode::Design {
+                return self.parse_encode_component(env);
+            }
             self.skip_ws();
             self.expect('(')?;
             let value = self.parse_arg(env)?;
@@ -439,6 +474,46 @@ impl<'a> Cursor<'a> {
             .get(name)
             .cloned()
             .ok_or_else(|| self.err(&format!("不支持 {name}")))
+    }
+
+    fn parse_encode_component(&mut self, env: &Env) -> Result<String, String> {
+        const NAME: &str = "encodeURIComponent";
+        if env.static_values.contains_key(NAME) || env.bindings.contains_key(NAME)
+            || env.factories.contains_key(NAME) || env.functions.contains_key(NAME) {
+            return Err(self.err("不支持被遮蔽的 encodeURIComponent"));
+        }
+        self.skip_ws();
+        self.expect('(')?;
+        self.skip_ws();
+        let value = if self.at_string() {
+            self.parse_static_string(env)?
+        } else {
+            let start = self.i;
+            if let Some(name) = self.read_ident() {
+                if matches!(name.as_str(), "true" | "false" | "null") {
+                    name
+                } else {
+                    env.static_values.get(&name).filter(|v| !v.is_array() && !v.is_object())
+                        .filter(|v| !v.is_number() || v.as_i64().is_some_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991))
+                        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                        .ok_or_else(|| self.err("encodeURIComponent 只接受静态标量"))?
+                }
+            } else {
+                self.i = start;
+                let raw = self.parse_number()?;
+                let number = raw.parse::<i64>().map_err(|_| self.err("URI 参数需要安全整数"))?;
+                if number.unsigned_abs() > 9_007_199_254_740_991 || (raw != "-0" && raw != number.to_string()) {
+                    return Err(self.err("URI 参数需要安全整数"));
+                }
+                number.to_string()
+            }
+        };
+        self.skip_ws();
+        self.expect(')')?;
+        if value.contains(BASE_URL_MARK) || value.contains("${") || value.len() > STATIC_VALUE_BYTES / 3 {
+            return Err(self.err("encodeURIComponent 需要有界的静态标量"));
+        }
+        Ok(encode_uri_component(&value))
     }
 
     fn call_factory(&mut self, env: &Env, factory: &Factory) -> Result<String, String> {
@@ -495,8 +570,10 @@ impl<'a> Cursor<'a> {
         while self.i < self.end {
             let ch = self.bump().ok_or_else(|| self.err("字符串没有结束"))?;
             if ch == '\\' {
-                if let Some(escaped) = self.bump() {
-                    value.push(escaped);
+                if env.mode == Mode::Design {
+                    if let Some(escaped) = self.bump() { value.push(escaped); }
+                } else {
+                    self.push_static_escape(&mut value)?;
                 }
                 continue;
             }
@@ -507,8 +584,17 @@ impl<'a> Cursor<'a> {
                 self.bump();
                 self.skip_ws();
                 let name = self.read_ident().ok_or_else(|| self.err("期望插值"))?;
-                let piece = env.bindings.get(&name).cloned().unwrap_or_default();
-                value.push_str(&piece);
+                if env.mode == Mode::Design {
+                    if let Some(piece) = env.bindings.get(&name) { value.push_str(piece); }
+                } else if let Some(piece) = env.static_values.get(&name) {
+                    if piece.is_object() || piece.is_array() { return Err(self.err("模板插值只支持静态标量")); }
+                    if let Some(text) = piece.as_str() { value.push_str(text); }
+                    else { value.push_str(&piece.to_string()); }
+                } else if let Some(piece) = env.bindings.get(&name) {
+                    value.push_str(piece);
+                } else {
+                    return Err(self.err(&format!("未定义的模板插值 {name}")));
+                }
                 self.skip_ws();
                 self.expect('}')?;
                 continue;
@@ -516,6 +602,38 @@ impl<'a> Cursor<'a> {
             value.push(ch);
         }
         Err(self.err("字符串没有结束"))
+    }
+
+    fn parse_static_string(&mut self, env: &Env) -> Result<String, String> {
+        if env.mode == Mode::Design { return self.parse_string(); }
+        if self.peek() == Some('`') { return self.parse_template(env); }
+        self.parse_quoted_static()
+    }
+
+    fn parse_quoted_static(&mut self) -> Result<String, String> {
+        let quote = self.bump().filter(|ch| matches!(ch, '\'' | '"')).ok_or_else(|| self.err("期望字符串"))?;
+        let mut value = String::new();
+        while let Some(ch) = self.bump() {
+            if ch == quote { return Ok(value); }
+            match ch {
+                '\\' => self.push_static_escape(&mut value)?,
+                '\r' | '\n' => return Err(self.err("引号内的换行需要转义")),
+                _ => value.push(ch),
+            }
+        }
+        Err(self.err("字符串没有结束"))
+    }
+
+    fn push_static_escape(&mut self, value: &mut String) -> Result<(), String> {
+        let escaped = self.bump().ok_or_else(|| self.err("字符串转义不完整"))?;
+        value.push(match escaped {
+            'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => '\u{8}', 'f' => '\u{c}', 'v' => '\u{b}',
+            '\\' | '\'' | '"' | '`' | '$' => escaped,
+            '\n' => return Ok(()),
+            '\r' => { self.eat('\n'); return Ok(()); }
+            _ => return Err(self.err("不支持此字符串转义，请使用直接字符")),
+        });
+        Ok(())
     }
 
     fn apply_repeat(&mut self, value: String) -> Result<String, String> {
@@ -649,7 +767,7 @@ impl<'a> Cursor<'a> {
     fn parse_js_value(&mut self, env: &Env) -> Result<Value, String> {
         self.skip_ws();
         if self.at_string() {
-            let text = self.parse_string()?;
+            let text = self.parse_static_string(env)?;
             let text = self.apply_repeat(text)?;
             return Ok(Value::String(text));
         }        if self.eat_ident("true") {
@@ -1045,7 +1163,7 @@ impl<'a> Cursor<'a> {
                 env.bindings.remove(&name);
                 env.static_values.insert(name, value);
             } else if self.at_string() {
-                let value = self.parse_string()?;
+                let value = self.parse_static_string(env)?;
                 let value = self.apply_repeat(value)?;
                 env.static_values.insert(name.clone(), Value::String(value.clone()));
                 env.bindings.insert(name, value);
@@ -1068,7 +1186,12 @@ impl<'a> Cursor<'a> {
                 let mark = self.i;
                 if let Some(rhs) = self.read_ident() {
                     self.skip_ws();
-                    if self.peek() == Some('(') && env.functions.contains_key(&rhs) {
+                    if rhs == "encodeURIComponent" && self.peek() == Some('(') {
+                        if name == rhs { return Err(self.err("不支持被遮蔽的 encodeURIComponent")); }
+                        let value = self.parse_encode_component(env)?;
+                        env.static_values.insert(name.clone(), Value::String(value.clone()));
+                        env.bindings.insert(name, value);
+                    } else if self.peek() == Some('(') && env.functions.contains_key(&rhs) {
                         self.i = mark;
                         spawned.extend(self.finish_invocation(&rhs, env)?);
                     } else if rhs == "new" {
@@ -1411,8 +1534,18 @@ fn parse_commands(
     end: usize,
     env: &mut Env,
 ) -> Result<Vec<Vec<Call>>, String> {
+    parse_commands_with_return(src, start, end, env).map(|(chains, _)| chains)
+}
+
+fn parse_commands_with_return(
+    src: &str,
+    start: usize,
+    end: usize,
+    env: &mut Env,
+) -> Result<(Vec<Vec<Call>>, bool), String> {
     let mut cursor = Cursor { src, i: start, end };
     let mut chains = Vec::new();
+    let mut returns_chain = false;
     loop {
         cursor.skip_ws();
         if cursor.i >= cursor.end {
@@ -1431,9 +1564,20 @@ fn parse_commands(
             "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
+                let after_return = cursor.i;
                 cursor.skip_ws();
                 if cursor.rest().starts_with("cy.") {
+                    if env.mode != Mode::Design && cursor.src[after_return..cursor.i].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                        return Err(cursor.err("返回的 cy 命令链必须和 return 同行"));
+                    }
                     chains.extend(cursor.parse_invocation(env)?);
+                    returns_chain = true;
+                    cursor.skip_ws();
+                    cursor.eat(';');
+                    cursor.skip_ws();
+                    if env.mode != Mode::Design && cursor.i < cursor.end {
+                        return Err(cursor.err("不支持 return 后的语句"));
+                    }
                 } else {
                     if env.mode != Mode::Design { return Err(cursor.err("不支持返回动态 JavaScript 表达式")); }
                     env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象不支持返回 JavaScript 表达式"));
@@ -1458,7 +1602,7 @@ fn parse_commands(
     if env.used_static_object.get() {
         if let Some(error) = env.unsupported_static_js.borrow().as_ref() { return Err(error.clone()); }
     }
-    Ok(chains)
+    Ok((chains, returns_chain))
 }
 
 impl<'a> Cursor<'a> {
@@ -1538,7 +1682,7 @@ impl<'a> Cursor<'a> {
             local.static_values.remove(&param.name);
             local.bindings.insert(param.name.clone(), value);
         }
-        let mut body = parse_commands(self.src, function.start, function.end, &mut local)?;
+        let (mut body, returns_chain) = parse_commands_with_return(self.src, function.start, function.end, &mut local)?;
         if !leading.is_empty() {
             let mut merged = leading;
             merged.append(&mut body);
@@ -1546,12 +1690,11 @@ impl<'a> Cursor<'a> {
         }
         self.skip_ws();
         if self.peek() == Some('.') {
-            let extra = self.parse_chain(env)?;
-            if let Some(last) = body.last_mut() {
-                last.extend(extra);
-            } else {
-                body.push(extra);
+            if env.mode != Mode::Design && !returns_chain {
+                return Err(self.err("继续链式调用的辅助函数必须显式返回 cy 命令链"));
             }
+            let prefix = body.pop().unwrap_or_default();
+            body.push(self.parse_chain_from(env, prefix)?);
         }
         self.skip_ws();
         let _ = self.eat(';');
@@ -1559,7 +1702,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_chain(&mut self, env: &Env) -> Result<Vec<Call>, String> {
-        let mut calls: Vec<Call> = Vec::new();
+        self.parse_chain_from(env, Vec::new())
+    }
+
+    fn parse_chain_from(&mut self, env: &Env, mut calls: Vec<Call>) -> Result<Vec<Call>, String> {
         loop {
             self.skip_ws();
             self.expect('.')?;
@@ -2957,7 +3103,71 @@ fn is_ident_char(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_spec;
+    use super::{parse_run, parse_spec};
+
+    #[test]
+    fn static_url_encoding_and_interpolation_preserve_values() {
+        let source = r#"
+            const raw = '中文 &/😀\n-_.!~*\'()'
+            const key = encodeURIComponent(raw)
+            const n = encodeURIComponent(-0)
+            const url = `/login?q=${key}&n=${n}`
+            it('case', () => { cy.visit(url); cy.title().should('eq', 'Login') })
+        "#;
+        let tests = parse_run(source).unwrap();
+        crate::validate_spec(source).unwrap();
+        assert_eq!(tests[0].commands[0][0].args, ["/login?q=%E4%B8%AD%E6%96%87%20%26%2F%F0%9F%98%80%0A-_.!~*'()&n=0"]);
+        for declaration in [
+            "const url=`/${missing}`",
+            "const url=encodeURIComponent(window.location.href)",
+            "const url=encodeURIComponent({id:1})",
+            "const url=encodeURIComponent(9007199254740992)",
+            "const url=encodeURIComponent('\\u0041')",
+            "const encodeURIComponent=(s)=>({value:s});const url=encodeURIComponent('a')",
+        ] {
+            let source = format!("{declaration};it('case',()=>{{cy.visit(url);cy.title().should('eq','Login')}})");
+            assert!(parse_run(&source).is_err(), "{declaration}");
+            assert!(crate::validate_spec(&source).is_err(), "{declaration}");
+        }
+        assert!(parse_run("it('case',()=>{cy.visit(`/${missing}`)})").unwrap_err().contains("未定义的模板插值"));
+    }
+
+    #[test]
+    fn helper_chain_uses_strict_dom_callback_after_its_returned_query() {
+        let source = "function card(){return cy.get('article').first()} it('case',()=>{card().then(el=>{const text=el.find('h2').text();expect(text).to.eq('Title')})})";
+        let tests = parse_run(source).unwrap();
+        assert_eq!(tests[0].commands[0][2].method, "then");
+        assert_eq!(tests[0].commands[0][2].checks.len(), 1);
+        let blocked = source.replace("expect(text)", "cy.task('log',text);expect(text)");
+        assert!(parse_run(&blocked).unwrap_err().contains("cy.task"));
+        assert!(parse_run(&source.replace("return cy", "cy")).unwrap_err().contains("必须显式返回"));
+        assert!(parse_run(&source.replace("return cy", "return\ncy")).unwrap_err().contains("必须和 return 同行"));
+    }
+
+    #[test]
+    #[ignore = "requires TTT_HISTORY_SPECS pointing to a local directory of Cypress specs"]
+    fn historical_run_inventory() {
+        let root = std::env::var_os("TTT_HISTORY_SPECS").expect("set TTT_HISTORY_SPECS");
+        let mut files: Vec<_> = std::fs::read_dir(root).unwrap().map(|file| file.unwrap().path())
+            .filter(|file| file.file_name().unwrap().to_string_lossy().ends_with(".cy.js")).collect();
+        files.sort();
+        assert!(!files.is_empty());
+        let mut passed = 0;
+        let mut cases = 0;
+        for file in &files {
+            let name = file.file_name().unwrap().to_string_lossy();
+            match super::parse_run(&std::fs::read_to_string(file).unwrap()) {
+                Ok(tests) if !tests.is_empty() => {
+                    passed += 1;
+                    cases += tests.len();
+                    println!("OK {name}: {} cases", tests.len());
+                }
+                Ok(_) => println!("EMPTY {name}"),
+                Err(error) => println!("BLOCKED {name}: {error}"),
+            }
+        }
+        println!("Run preflight: {passed}/{} specs, {cases} cases", files.len());
+    }
 
     #[test]
     fn resolves_named_static_intercept_responses() {
@@ -3341,11 +3551,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(methods(0), ["wait:@phoneCode", "then:"]);
-        assert_eq!(tests[0].commands[0][1].checks[0].0, "request.url");
+        assert_eq!(tests[0].commands[0][1].checks[0].0, super::CallbackRead::Path("request.url".into()));
         assert_eq!(tests[0].commands[0][1].checks[0].1.args, ["include", "phoneNumber=abc"]);
         let checks = &tests[0].commands[1][1].checks;
         assert_eq!(checks.len(), 2);
-        assert!(checks.iter().all(|(path, _)| path == "request.body"));
+        assert!(checks.iter().all(|(path, _)| matches!(path, super::CallbackRead::Path(p) if p == "request.body")));
         assert_eq!(checks[0].1.args, ["have.property", "key"]);
         assert_eq!(checks[1].1.args, ["have.property", "reqBody"]);
         assert_eq!(

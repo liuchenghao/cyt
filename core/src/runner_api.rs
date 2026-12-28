@@ -1,5 +1,5 @@
 //! The bundled AI service reads the same manifest. User skills cannot extend this API.
-use crate::spec::{Call, TestCase};
+use crate::spec::{Call, CallbackField, CallbackRead, TestCase};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashMap, sync::OnceLock};
@@ -211,8 +211,23 @@ fn next_subject(
             return Err(format!("{subject} 不支持断言回调"));
         }
         let mut attribute = None;
-        for (path, check) in &call.checks {
-            let kind = if path.is_empty() { subject } else { property_type(subject, path)? };
+        for (read, check) in &call.checks {
+            let kind = match read {
+                CallbackRead::Path(path) if path.is_empty() => subject,
+                CallbackRead::Path(path) => property_type(subject, path)?,
+                CallbackRead::Dom { field, .. } if subject == "element" => match field {
+                    CallbackField::Elements => "element",
+                    CallbackField::Length => "number",
+                    CallbackField::Text => {
+                        if !matches!(assertion_name(&check.args[0]), "eq" | "not.eq" | "contain" | "include"
+                            | "not.contain" | "not.include" | "be.empty" | "not.be.empty" | "match") {
+                            return Err("元素 text() 不支持此断言".into());
+                        }
+                        "text"
+                    }
+                },
+                CallbackRead::Dom { .. } => return Err("find/first/text 回调方法只支持元素集合".into()),
+            };
             if kind == "exchange" { return Err("请在 expect 中指定 request 或 response 字段".into()); }
             if kind == "number" && !check.expected_scalar.as_ref().is_some_and(Value::is_i64) {
                 return Err("数量断言需要整数".into());
@@ -476,12 +491,30 @@ mod tests {
             "cy.wrap(1).then(v=>{})",
             "cy.wrap(1).then(v=>{return v})",
             "cy.wrap(1).should(v=>{expect(v).to.eq(v)})",
+            "cy.wrap({id:1}).then(v=>{const id=v.id; expect(id).to.eq(id)})",
+            "cy.wrap({id:1}).then(v=>{const id=other; expect(id).to.eq(1)})",
+            "cy.wrap({id:1}).then(v=>{const id=v.id; const id=v; expect(id).to.eq(1)})",
+            "cy.wrap({id:1}).then(v=>{const id=v.id; id=2; expect(id).to.eq(1)})",
+            "cy.wrap({id:1}).then(v=>{const unused=v.missing.deep; expect(v.id).to.eq(1)})",
+            "cy.wrap({id:1}).then(v=>{const id=v.id expect(id).to.eq(1)})",
+            "cy.wrap({id:1}).then(v=>{const id=v.id; expect(id).to.eq(1); cy.task('log')})",
+            "cy.wrap({id:1}).then(v=>{expect(v.find('x').length).to.eq(1)})",
+            "cy.get('main').then(el=>{expect(el.find(dynamic).length).to.eq(0)})",
+            "cy.get('main').then(el=>{expect(el.find('button').click()).to.exist})",
+            "cy.get('main').then(el=>{expect(el.find('p').text()).to.eq(1)})",
             "cy.get('a').should(el=>{expect(el).to.have.attr('id');expect(el).to.have.attr('href')})",
             "cy.intercept('GET','/items').as('items');cy.wait('@items').then(r=>{expect(r.request.url).to.include('items');expect(r.response.headers).to.exist})",
         ] {
             let source = spec(&format!("{body};cy.title().should('eq','OK')"));
             assert!(validate_spec(&source).is_err(), "{body}");
             assert!(parse_run(&source).is_err(), "{body}");
+        }
+        for body in [
+            "const id=42;cy.wrap({id:1}).then(v=>{const id=v.id; expect(id).to.eq(1)})",
+            "const v='outer';cy.wrap('inner').then(v=>{expect(v).to.eq(`${v}`)})",
+        ] {
+            assert!(validate_spec(&spec(body)).is_err(), "{body}");
+            assert!(parse_run(&spec(body)).is_err(), "{body}");
         }
         let source = "it('first',()=>{cy.wrap(1).as('v').should('eq',1)});it('second',()=>{cy.get('@v').should('eq',1)})";
         assert!(validate_spec(source).unwrap_err().contains("未注册"));

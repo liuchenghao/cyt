@@ -13,7 +13,9 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 普通别名 `.as('name')` 保留当前对象，`cy.get('@name')` 可在本例多次读取。DOM 和页面属性按查询重新求值，不重放动作；`cy.wrap` 的静态值与 `cy.wait` 已取得的响应是快照。拦截别名只用于等待和命中统计，不能与普通别名重名。`cy.wrap` 可用静态对象、数组、字符串、整数、布尔值、null 和已声明的静态 const，`its('rows.0.id')` 用点分路径。
 
-`then`、`should`、`and` 仅支持单参数箭头断言块，如 `.then(r => { expect(r.response.statusCode).to.eq(200); expect(r.response.body.rows[0].id).to.eq(42) })`。只读参数或静态字段；期望为静态标量，不能执行其他语句。`then` 只取一次，`should` 和 `and` 对 DOM 或页面查询按同一次观测整组重试。每块最多一种元素属性名。
+`then`、`should`、`and` 支持单参数箭头断言块，例如 `.then(r => { const row = r.response.body.rows[0]; expect(r.response.statusCode).to.eq(200); expect(row.id).to.eq(42) })`。局部 `const` 只能来自参数或前面已声明的只读路径，必须用于断言，不能遮蔽或读取运行时值作为期望。元素集合可用 `.find('静态 CSS')`、`.first()`、`.length` 和 `.text()`；`text()` 按集合拼接原始文本，空集合为空字符串。`then` 只取一次，`should` 和 `and` 按同一次观测整组重试。每块最多一种元素属性名。不能返回、修改对象、使用分支或再调用 `cy`。
+
+静态 URL 可用模板插值，例如 `` const key = encodeURIComponent('首页 /'); cy.visit(`/?q=${key}`) ``。编码仅接受静态字符串、安全整数、布尔值、null 或相应常量；未定义插值不执行。
 
 `from` 中 `|` 表示任选一种前置对象。网络监听用两参 `intercept(method, url)`，三参才模拟。`wait('@别名')` 一次只取一条已完成记录，超时可传 `{timeout: 毫秒}`；`get('@别名.all')` 统计本例发起数，含未完成请求。`its('response.statusCode')` 用整数，`its('request.body.rows.0.id')` 等路径保留 JSON 类型，`be.undefined` 判断字段缺失，`be.null` 判断显式 null。`networkBody` 的 `have.property` 只查当前对象的键，可再传标量期望；`have.length` 只查数组。只使用页面 fetch/XHR 的可读文本或 JSON；每个体最多 1 MiB。
 

@@ -269,8 +269,8 @@ fn aliases_and_callbacks_in_browsers() {
     run_dom_fixture(
         include_str!("../../tests/fixtures/aliases.html"),
         include_str!("../../tests/fixtures/aliases.cy.js"),
-        3,
-        &["第 2 条 expect", "条 expect", "不满足 eq"],
+        4,
+        &["第 2 条 expect", "条 expect", "不满足 eq", "第 2 条 expect", "中间字段不存在"],
     );
 }
 

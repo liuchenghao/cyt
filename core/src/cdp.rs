@@ -93,6 +93,33 @@ fn json_path<'a>(root: &Value, mut parts: impl Iterator<Item = &'a str>) -> Opti
     Some(value.clone())
 }
 
+fn callback_path(root: &Value, path: &str) -> Result<Option<Value>, String> {
+    let mut keys = path.split('.').peekable();
+    let mut value = root;
+    while let Some(key) = keys.next() {
+        if value.is_null() {
+            return Err(format!("无法读取 {path}：中间字段为 null"));
+        }
+        let next = if value.is_array() { key.parse::<usize>().ok().and_then(|i| value.get(i)) } else { value.get(key) };
+        if let Some(next) = next {
+            value = next;
+        } else if key == "length" && (value.is_array() || value.is_string()) {
+            // Reading a missing field of the resulting number produces undefined;
+            // reading further through that undefined would throw.
+            return match (keys.next(), keys.next()) {
+                (None, _) => Ok(json_path(value, [key].into_iter())),
+                (Some(_), None) => Ok(None),
+                _ => Err(format!("无法读取 {path}：中间字段不存在")),
+            };
+        } else if keys.peek().is_none() {
+            return Ok(None);
+        } else {
+            return Err(format!("无法读取 {path}：中间字段不存在"));
+        }
+    }
+    Ok(Some(value.clone()))
+}
+
 impl Subject {
     pub(crate) fn property(&self, key: &str) -> Result<Self, String> {
         match self {
@@ -103,6 +130,23 @@ impl Subject {
             }),
             _ => Err("该对象不支持读取字段".into()),
         }
+    }
+
+    pub(crate) fn callback_property(&self, path: &str) -> Result<Self, String> {
+        let value = match self {
+            Self::Data { value: Some(value), .. } => callback_path(value, path)?,
+            Self::Data { value: None, .. } => return Err(format!("无法读取 {path}：回调对象不存在")),
+            Self::Exchange(exchange) => {
+                if let Some((head, tail)) = ["request.body", "response.body"].into_iter().find_map(|head| {
+                    path.strip_prefix(head).and_then(|tail| tail.strip_prefix('.')).map(|tail| (head, tail))
+                }) {
+                    let body = exchange.property(head)?.ok_or("无法读取请求或响应体")?;
+                    callback_path(&body, tail)?
+                } else { exchange.property(path)? }
+            }
+            _ => return Err("该对象不支持读取字段".into()),
+        };
+        Ok(Self::Data { path: path.into(), value })
     }
 }
 
@@ -530,6 +574,17 @@ impl ChromeSession {
     pub(crate) fn query(&mut self, subject: &Subject) -> Result<QueryState, String> {
         let value = self.eval(&dom_script(subject, "return readState(nodes, spec.attr)")?)?;
         serde_json::from_value(value).map_err(|err| format!("无法确认查询结果：{err}"))
+    }
+
+    pub(crate) fn query_group(
+        &mut self, subject: &Subject, queries: &[&[crate::spec::CallbackQuery]],
+    ) -> Result<Vec<QueryState>, String> {
+        let queries = serde_json::to_string(queries).map_err(|err| err.to_string())?;
+        let body = format!("return {queries}.map(ops => readState(ops.reduce((selected, op) => (\
+            op.op === 'first' ? selected.slice(0, 1) : traverse(selected, {{op: 'find', sel: op.selector}})\
+        ), nodes), spec.attr))");
+        let value = self.eval(&dom_script(subject, &body)?)?;
+        serde_json::from_value(value).map_err(|err| format!("无法确认整组查询结果：{err}"))
     }
 
     pub(crate) fn act(

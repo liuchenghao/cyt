@@ -80,8 +80,9 @@ pub(super) fn exec_chain(
 
 pub(super) fn expects_absence(call: &Call) -> bool {
     if !call.checks.is_empty() {
-        return call.checks.iter().any(|(path, check)| {
-            path == "length" || (path.is_empty() && expects_absence(check))
+        return call.checks.iter().any(|(read, check)| {
+            matches!(read, crate::spec::CallbackRead::Path(path)
+                if path == "length" || (path.is_empty() && expects_absence(check)))
         });
     }
     match (call.method.as_str(), call.args.as_slice()) {

@@ -290,11 +290,14 @@ without replaying actions. Wrapped data and completed exchanges are snapshots. R
 `cy.wait('@save').as('saved')` once to check several fields via `cy.get('@saved').its(...)`.
 Only intercept aliases support `wait` and `.all`.
 
-`then`, `should` and `and` accept a restricted single-parameter arrow callback containing
-only `expect` statements, e.g. `.then(r => { expect(r.response.statusCode).to.eq(200);
-expect(r.response.body.rows[0].id).to.eq(42) })`. No assignments, control flow, nested
-commands, or return values. `then` reads once. For a DOM or page query, `should` and
-`and` retry the complete group against one snapshot at a time. See `runnerApi.callbacks`.
+`then`, `should` and `and` accept a restricted single-parameter arrow callback with
+`expect` statements and read-only `const` declarations rooted in the parameter. For
+example, `.then(r => { const row = r.response.body.rows[0]; expect(row.id).to.eq(42) })`.
+Element collections support `find('CSS')`, `first()`, `length` and `text()`. There are
+no assignments, control flow, nested commands, or return values. `then` reads once.
+For DOM and page queries, `should` and `and` retry the complete group against one
+snapshot at a time. Static URL construction can use `encodeURIComponent` and known
+scalar template substitutions. See `runnerApi.callbacks` and `runnerApi.staticUrl`.
 
 Only portable commands are eligible for drafts. Missing capabilities belong in the summary
 as 待支持, with the test point, expectation and missing API. This is distinct from missing evidence.

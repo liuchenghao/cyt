@@ -1,4 +1,5 @@
 use super::*;
+use crate::spec::{CallbackField, CallbackRead};
 use serde_json::Value;
 
 // A should callback retries the entire list against ONE observation per poll.
@@ -12,12 +13,12 @@ pub(super) fn assert_callback(
     budget: Duration,
 ) -> Result<(), StepError> {
     let budget = if call.method == "then" { Duration::ZERO } else { budget };
-    let group = |judge: &mut dyn FnMut(&str, &str, &str, Option<&str>) -> Attempt| {
-        for (index, (path, check)) in call.checks.iter().enumerate() {
+    let group = |judge: &mut dyn FnMut(usize, &CallbackRead, &str, &str, Option<&str>) -> Attempt| {
+        for (index, (read, check)) in call.checks.iter().enumerate() {
             let name = crate::runner_api::assertion_name(&check.args[0]);
             let expected = expand_base(check.args.get(1).map_or("", String::as_str), base_url);
             let third = check.args.get(2).map(|s| expand_base(s, base_url));
-            match judge(path, name, &expected, third.as_deref()) {
+            match judge(index, read, name, &expected, third.as_deref()) {
                 Attempt::Done => (),
                 Attempt::Retry(e) => return Attempt::Retry(format!("第 {} 条 expect：{e}", index + 1)),
                 Attempt::Fail(e) => return Attempt::Fail(format!("第 {} 条 expect：{e}", index + 1)),
@@ -33,29 +34,41 @@ pub(super) fn assert_callback(
                     .then(|| expand_base(&check.args[1], base_url))
             });
             let element = Subject::Element(locator);
-            poll(stop, budget, || session.query(&element).map_err(classify), |state| {
-                group(&mut |path, name, expected, third| {
-                    if path == "length" {
-                        judge_dom_value(DomField::Length, state, name, expected)
-                    } else { judge(name, expected, third, state) }
+            let queries: Vec<&[_]> = call.checks.iter().map(|(read, _)| match read {
+                CallbackRead::Dom { queries, .. } => queries.as_slice(),
+                CallbackRead::Path(_) => &[],
+            }).collect();
+            poll(stop, budget, || session.query_group(&element, &queries).map_err(classify), |states| {
+                if states.len() != queries.len() {
+                    return Attempt::Fail("整组查询结果数量不符".into());
+                }
+                group(&mut |index, read, name, expected, third| {
+                    let state = &states[index];
+                    match read {
+                        CallbackRead::Path(path) if path == "length" => judge_dom_value(DomField::Length, state, name, expected),
+                        CallbackRead::Dom { field: CallbackField::Length, .. } => judge_dom_value(DomField::Length, state, name, expected),
+                        CallbackRead::Dom { field: CallbackField::Text, .. } => judge_text(name, expected, &state.collection_text),
+                        _ => judge(name, expected, third, state),
+                    }
                 })
             }).map(|_| ())
         }
         Subject::DomValue(locator, field) => {
             let element = Subject::Element(locator);
             poll(stop, budget, || session.query(&element).map_err(classify), |state| {
-                group(&mut |_, name, expected, _| judge_dom_value(field, state, name, expected))
+                group(&mut |_, _, name, expected, _| judge_dom_value(field, state, name, expected))
             }).map(|_| ())
         }
         Subject::Page(key) => {
             poll(stop, budget, || session.read_page(&key).map_err(classify), |value| {
-                group(&mut |_, name, expected, _| judge_text(name, expected, value))
+                group(&mut |_, _, name, expected, _| judge_text(name, expected, value))
             }).map(|_| ())
         }
         _ => {
-            for (index, (path, check)) in call.checks.iter().enumerate() {
+            for (index, (read, check)) in call.checks.iter().enumerate() {
+                let CallbackRead::Path(path) = read else { return Err(StepError::Failed("该对象不支持元素回调查询".into())); };
                 let selected = if path.is_empty() { subject.clone() } else {
-                    subject.property(path).map_err(StepError::Failed)?
+                    subject.callback_property(path).map_err(|error| StepError::Failed(format!("第 {} 条 expect：{error}", index + 1)))?
                 };
                 assert_should(session, selected, check, stop, base_url, budget).map_err(|err| match err {
                     StepError::Failed(e) => StepError::Failed(format!("第 {} 条 expect：{e}", index + 1)),

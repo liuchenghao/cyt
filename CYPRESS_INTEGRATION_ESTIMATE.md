@@ -2,7 +2,9 @@
 
 ## 当前可用：复用本机 Cypress
 
-桌面版默认保留 Rust 运行器。历史规格使用动态 `then`、带局部变量的断言回调、事件或 `cy.task()` 时，可在运行页选择「官方 Cypress」，勾选规格后点「运行」。它使用原项目的磁盘规格、配置和插件，支持整批或整规格运行、停止和导出报告。报告分别显示规格编译中断与实际用例失败。
+桌面版默认保留 Rust 运行器。历史规格使用动态 `then`、事件或 `cy.task()` 时，可在运行页选择「官方 Cypress」，勾选规格后点「运行」。它使用原项目的磁盘规格、配置和插件，支持整批或整规格运行、停止和导出报告。报告分别显示规格编译中断与实际用例失败。
+
+Rust 已支持断言回调中的只读 `const`、元素集合的 `find` / `first` / `length` / `text`，以及静态 URL 编码和模板插值。用原始首页和登录项目的 50 份规格做 Rust 执行预检，完整通过的仍为登录 R4、R9 两份，共 11 条。首页 R1、R2 等规格越过了局部变量，仍有插件调用、动态 DOM 逻辑等阻塞；登录 R18 越过了 URL 编码，仍有动态 `window` 回调。可用 `TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture` 复查首个阻塞点；预检不会运行浏览器。
 
 优先使用测试项目已安装的 Cypress npm 包，也会尝试查找全局安装。需已有版本匹配的 Cypress 二进制；不会自动安装或下载。如果从 macOS Finder 启动，应用可能找不到由 nvm 配置的全局包，可在启动应用时设置 `TTT_CYPRESS_MODULE` 指向 Cypress npm 包目录（相对路径以测试项目根目录为准）。
 
