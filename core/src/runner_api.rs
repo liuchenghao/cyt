@@ -150,7 +150,7 @@ fn assertion(subject: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_response(raw: &str) -> Result<(), String> {
+pub(crate) fn check_response(raw: &str) -> Result<(), String> {
     let response: Value = serde_json::from_str(raw).map_err(|_| "intercept 需要静态响应对象")?;
     let fields = response.as_object().ok_or("intercept 需要静态响应对象")?;
     if !fields.contains_key("body")
@@ -194,14 +194,28 @@ fn next_subject(
     // Internal steps lowered from legacy callbacks are never public cy commands.
     if !proposal {
         match method {
-            "task" => {
+            "task" | "routeCheck" => {
                 let required = if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::CookiePresent { .. })) { "cookie" } else { "none" };
                 if subject != required { return Err(format!("task 需要 {required}，当前为 {subject}")); }
-                for (_, check) in &call.checks {
+                for (read, check) in &call.checks {
+                    if let (Some(crate::spec::TaskInput::Route { name, flag, .. }), CallbackRead::Counter(path)) = (call.task_input.as_deref(), read) {
+                        if name == path {
+                            if *flag {
+                                if !check.expected_scalar.as_ref().is_some_and(Value::is_boolean) || !matches!(assertion_name(&check.args[0]), "eq" | "not.eq") {
+                                    return Err("拦截标志需要布尔值等式断言".into());
+                                }
+                                next_subject("json", check, false)?;
+                            } else {
+                                if !check.expected_scalar.as_ref().is_some_and(Value::is_i64) { return Err("拦截计数需要整数".into()); }
+                                next_subject("number", check, false)?;
+                            }
+                            continue;
+                        }
+                    }
                     if check.expected_scalar.is_some() { return Err("location 断言需要字符串".into()); }
                     next_subject("page", check, false)?;
                 }
-                return Ok("json");
+                return Ok(if method == "routeCheck" { "none" } else { "json" });
             }
             "readStorage" | "latestHits" => return Ok("text"),
             "clearSession" | "writeStorage" => return Ok("none"),
@@ -224,6 +238,7 @@ fn next_subject(
             let kind = match read {
                 CallbackRead::Path(path) if path.is_empty() => subject,
                 CallbackRead::Path(path) => property_type(subject, path)?,
+                CallbackRead::Counter(_) => return Err("拦截计数只能用于独立 then".into()),
                 CallbackRead::Dom { field, .. } if subject == "element" => match field {
                     CallbackField::Elements => "element",
                     CallbackField::Length => "number",

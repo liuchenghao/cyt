@@ -21,7 +21,9 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 以宿主注入的 `runnerApi` 为准；独立使用时读 [api.json](references/api.json)。这是 Rust 运行器和生成草案的支持范围，不从 Cypress 文档、历史脚本或配置包推断更多支持。桌面的「官方 Cypress」入口执行磁盘上的原始规格、配置和插件，供已有原生 Cypress 项目使用；这个入口不会扩大生成草案的 API 范围，也不支持 ttt 扩展命令。
 
-仅审阅已有磁盘规格时，可标注「需 Rust + Node」：用户需在桌面显式选择可信项目，项目配置的 `e2e.setupNodeEvents` 只注册 `task`。支持 `cy.task('名称'[, 静态 JSON[, {timeout: 毫秒}]])`，结果为 JSON，可接 `its` 和断言；无返回内容须返回 `null`。回调内只接受单个任务，参数为静态前缀拼接 `window` 参数的 `location.pathname/href/search/hash/origin` 或 `getCookie` 参数的 `(c !== null)`。同一 location 字段的同步断言先检查，失败不调任务。该模式仅接受静态拦截，不能用于会话覆盖。不要在生成草案中使用 `task` 或 `window`。
+仅审阅已有磁盘规格时，可标注「需 Rust + Node」：用户需在桌面显式选择可信项目，不支持会话覆盖。首次调用任务才加载项目配置，`e2e.setupNodeEvents` 只注册 `task`。支持 `cy.task('名称'[, 静态 JSON[, {timeout: 毫秒}]])`，结果为 JSON，可接 `its` 和断言；无返回内容须返回 `null`。回调内只接受单个任务，参数可为静态前缀拼接 `window` 参数的 `location.pathname/href/search/hash/origin` 或 `getCookie` 参数的 `(c !== null)`。
+
+该模式还支持 `intercept` 第三参为单参数箭头函数，调用 `req.reply({body, statusCode?, delay?})`。支持按单个 `req.query.key` 或 `String(req.query.key)` 与静态字符串做 `===`、`!==` 比较，两条分支均须明确响应（带花括号的 `if/else` 或命中后 `return` 加默认响应）。仅支持局部 `let n=0` 配 `n++`/`n+=1` 或 `let seen=false` 配 `seen=true`，在响应及分支之前更新，每个变量只绑定一条路由。在 `cy.then(()=>{expect(n).to.eq(1)})` 中读取一次，也可在同一块用 `cy.task('log','次数='+n)`，或在 `window().then` 中继续拼接静态文本和一个 location 字段。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
 
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 

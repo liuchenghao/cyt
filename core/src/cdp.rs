@@ -162,6 +162,7 @@ struct RouteBranch {
 
 struct Route {
     id: u64,
+    counter: Option<usize>,
     mock: bool,
     method: String,
     pattern: String,
@@ -807,7 +808,7 @@ impl ChromeSession {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>) -> Result<(), String> {
+    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>, counter: Option<usize>) -> Result<(), String> {
         // Retain native interception for resources outside fetch/XHR. A listener
         // alone never enables interception or supplies a synthetic response.
         if raw.is_some() && self.script.is_none() && self.native_stubs.is_none() {
@@ -816,7 +817,7 @@ impl ChromeSession {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (status, body, delay, branches) = split_stub_branches(raw.unwrap_or_default());
         self.routes.push(Route {
-            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(),
+            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(), counter,
             method: method.to_ascii_uppercase(), pattern: pattern.to_string(),
             status, body, delay, branches, alias: String::new(), hits: 0,
             completed: VecDeque::new(), overflow: false,
@@ -914,6 +915,10 @@ impl ChromeSession {
 
     fn absorb_hits(&mut self) -> Result<(), String> {
         let events = self.eval_retry("window.__tttNetwork ? window.__tttNetwork.drain() : []")?;
+        self.record_hits(&events)
+    }
+
+    fn record_hits(&mut self, events: &Value) -> Result<(), String> {
         for item in events.as_array().ok_or("无法读取拦截记录")? {
             if item["overflow"] == true { return Err("网络记录超过缓存上限".into()); }
             let Some(route) = self.routes.iter_mut().find(|r| Some(r.id) == item["id"].as_u64()) else { continue };
@@ -935,6 +940,26 @@ impl ChromeSession {
             .find(|route| route.alias == alias)
             .map(|route| i64::from(route.hits))
             .ok_or_else(|| format!("没有名为 {alias} 的拦截"))
+    }
+
+    pub(crate) fn counter_snapshot(&mut self, slot: usize, field: Option<&str>) -> Result<(u32, String), String> {
+        // Read both values in one browser turn: page code may trigger another
+        // request or navigate between separate protocol calls.
+        let location = if let Some(key) = field {
+            let snapshot = self.eval(&format!("[window.__tttNetwork.drain(), location[{}]]", json!(key)))?;
+            self.record_hits(&snapshot[0])?;
+            snapshot[1].as_str().ok_or("无法读取 location 字段")?.to_owned()
+        } else {
+            self.absorb_hits()?;
+            String::new()
+        };
+        self.routes.iter().rev().find(|route| route.counter == Some(slot))
+            .map(|route| (route.hits, location)).ok_or_else(|| "计数变量没有对应的拦截".into())
+    }
+
+    pub(crate) fn flush_counters(&mut self) -> Result<(), String> {
+        if self.routes.iter().any(|r| r.counter.is_some()) { self.absorb_hits()?; }
+        Ok(())
     }
 
     pub(crate) fn latest_hits(&mut self) -> Result<i64, String> {

@@ -1,4 +1,5 @@
 mod callback;
+mod routes;
 pub(crate) mod config;
 use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
@@ -20,18 +21,21 @@ pub(crate) struct Call {
     pub expected_scalar: Option<Value>,
     pub checks: Vec<(CallbackRead, Call)>,
     pub task_input: Option<Box<TaskInput>>,
+    pub counter: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskInput {
     Static(Option<Value>),
     Location { prefix: String, field: String },
+    Route { slot: usize, name: String, flag: bool, prefix: String, suffix: String, field: Option<String> },
     CookiePresent { prefix: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallbackRead {
     Path(String),
+    Counter(String),
     Dom { queries: Vec<CallbackQuery>, field: CallbackField },
 }
 
@@ -47,7 +51,7 @@ impl Call {
         if self.method == "task" {
             let mut label = format!("task {:?}", self.args[0]);
             for (read, check) in &self.checks {
-                if let CallbackRead::Path(path) = read { label.push_str(&format!("; {path} {}", check.label())); }
+                if let CallbackRead::Path(path) | CallbackRead::Counter(path) = read { label.push_str(&format!("; {path} {}", check.label())); }
             }
             return label;
         }
@@ -55,7 +59,7 @@ impl Call {
             let labels = self.checks.iter().map(|(read, check)| {
                 let path = match read {
                     CallbackRead::Path(path) if path.is_empty() => "subject".into(),
-                    CallbackRead::Path(path) => path.clone(),
+                    CallbackRead::Path(path) | CallbackRead::Counter(path) => path.clone(),
                     CallbackRead::Dom { queries, field } => {
                         let mut path = String::from("subject");
                         for query in queries {
@@ -148,6 +152,7 @@ enum Mode { Design, Run, Tasks, Proposal }
 #[derive(Clone)]
 struct Env {
     mode: Mode,
+    route_vars: HashMap<String, routes::Variable>,
     bindings: HashMap<String, String>,
     static_values: HashMap<String, Value>,
     used_static_object: Rc<Cell<bool>>,
@@ -193,6 +198,7 @@ fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     };
     let mut env = Env {
         mode,
+        route_vars: HashMap::new(),
         bindings: HashMap::new(),
         static_values: HashMap::new(),
         used_static_object: Rc::new(Cell::new(false)),
@@ -723,7 +729,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_route_handler(&mut self, env: &Env) -> Result<String, String> {
         if env.mode == Mode::Tasks {
-            return Err(self.err("Rust + Node 仅支持静态 intercept，请使用官方 Cypress 执行请求回调"));
+            return Err(self.err("请求回调仅支持 intercept 的第三个参数"));
         }
         env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("使用命名静态对象的 intercept 只支持静态响应参数，不支持请求回调"));
         let _ = self.capture_balanced('(', ')')?;
@@ -1179,6 +1185,7 @@ impl<'a> Cursor<'a> {
                 return Ok(spawned);
             }
             self.skip_ws();
+            if env.route_vars.contains_key(&name) { return Err(self.err("不能重定义拦截计数变量")); }
             env.static_values.remove(&name);
             if matches!(self.peek(), Some('{' | '[')) {
                 let value = self.parse_js_value(env)?;
@@ -1566,6 +1573,7 @@ fn parse_commands_with_return(
     env: &mut Env,
 ) -> Result<(Vec<Vec<Call>>, bool), String> {
     let mut cursor = Cursor { src, i: start, end };
+    env.route_vars.clear();
     let mut chains = Vec::new();
     let mut returns_chain = false;
     loop {
@@ -1583,6 +1591,7 @@ fn parse_commands_with_return(
             "let" | "var" | "function" if env.mode == Mode::Proposal => {
                 return Err(cursor.err("自动化草案只允许静态 const 与直接命令链"));
             }
+            "let" if env.mode == Mode::Tasks && cursor.starts_counter() => cursor.route_variable(env)?,
             "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
@@ -1750,12 +1759,19 @@ impl<'a> Cursor<'a> {
                 }
                 if has_task && env.mode == Mode::Tasks {
                     let kind = if window && calls.is_empty() { "windowTask" }
+                        else if calls.is_empty() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
-                        else { return Err(self.err("回调内的 cy.task 仅支持 window 的 location 字段或 Cookie 存在性")); };
+                        else { return Err(self.err("回调内的 cy.task 仅支持拦截计数、window 的 location 字段或 Cookie 存在性")); };
                     calls.push(self.assertion_callback(kind, env)?);
                     window = false;
                     self.skip_ws();
                     if self.peek() == Some('.') { continue; }
+                    break;
+                }
+                if env.mode == Mode::Tasks && calls.is_empty() && !env.route_vars.is_empty() && self.empty_arrow() {
+                    calls.push(self.assertion_callback("routeCheck", env)?);
+                    self.skip_ws();
+                    if self.peek() == Some('.') { return Err(self.err("拦截计数断言后不支持链式命令")); }
                     break;
                 }
                 if window && env.mode == Mode::Tasks {
@@ -1848,6 +1864,7 @@ impl<'a> Cursor<'a> {
                     timeout_ms: parsed.timeout_ms,
                     force: parsed.force,
                     expected_scalar: parsed.expected_scalar,
+                    counter: parsed.counter,
                     checks: Vec::new(),
                     task_input: None,
                 });
@@ -1862,6 +1879,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_args(&mut self, env: &Env, method: Option<&str>) -> Result<ParsedArgs, String> {
         let mut parsed = ParsedArgs {
+            counter: None,
             args: Vec::new(),
             timeout_ms: None,
             force: false,
@@ -1883,6 +1901,13 @@ impl<'a> Cursor<'a> {
             }
             if env.mode == Mode::Proposal && matches!(self.peek(), Some('(' | '/')) {
                 return Err(self.err("自动化草案仅支持静态参数，正则请使用 match 字符串"));
+            }
+            if env.mode == Mode::Tasks && method == Some("intercept") && parsed.args.len() == 2
+                && self.starts_route_callback() {
+                let (response, counter) = self.task_route(env)?;
+                parsed.args.push(response);
+                parsed.counter = counter;
+                continue;
             }
             if method == Some("wrap") && parsed.args.is_empty() {
                 let value = self.parse_js_value(env)?.to_string();
@@ -1939,6 +1964,7 @@ impl<'a> Cursor<'a> {
 }
 
 struct ParsedArgs {
+    counter: Option<usize>,
     args: Vec<String>,
     timeout_ms: Option<u64>,
     force: bool,
@@ -2039,6 +2065,7 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         };
         let env = Env {
             mode: Mode::Design,
+            route_vars: HashMap::new(),
             bindings: HashMap::new(),
             static_values: HashMap::new(),
             used_static_object: Rc::new(Cell::new(false)),
@@ -2080,6 +2107,7 @@ fn chai_string(chunk: &str, name: &str) -> Option<String> {
 
 fn plain_call(method: &str, args: Vec<String>) -> Call {
     Call {
+        counter: None,
         method: method.into(),
         args,
         timeout_ms: None,
@@ -3747,6 +3775,7 @@ mod tests {
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
             mode: super::Mode::Design,
+            route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
             used_static_object: std::rc::Rc::new(std::cell::Cell::new(false)),
@@ -3791,6 +3820,7 @@ mod tests {
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
             mode: super::Mode::Design,
+            route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
             used_static_object: std::rc::Rc::new(std::cell::Cell::new(false)),

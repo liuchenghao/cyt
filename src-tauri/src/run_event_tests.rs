@@ -172,7 +172,7 @@ fn manual_runs_return_real_results_without_persisting_round_reports() {
 fn rust_node_login_history() {
     let root = std::env::var("TTT_TASK_PROJECT").unwrap();
     let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
-    let specs = [4, 9, 13, 14, 15].map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js"));
+    let specs = [2, 4, 6, 7, 9, 13, 14, 15, 16, 17].map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js"));
     let request = serde_json::from_value(json!({"project":root,"specs":specs,"engine":"rust-node",
         "browser":browser.path,"headless":true,"manual":true})).unwrap();
     let state = state();
@@ -184,7 +184,8 @@ fn rust_node_login_history() {
         let mut output = std::fs::File::create_new(file).unwrap();
         serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks})).unwrap();
     }
-    assert_eq!(result["passed"], 27, "{result}");
+    let failures: Vec<_> = result["tests"].as_array().unwrap().iter().filter(|t| t["status"] != "passed").collect();
+    assert_eq!(result["passed"], 48, "{failures:?}");
     assert_eq!(result["failed"], 0);
-    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 7);
+    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 22);
 }

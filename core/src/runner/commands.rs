@@ -105,7 +105,7 @@ pub(super) fn apply_call(
     context: &mut CommandContext,
 ) -> Result<(), StepError> {
     match call.method.as_str() {
-        "task" => {
+        "task" | "routeCheck" => {
             let tasks = context.tasks.ok_or_else(|| StepError::Failed("cy.task 需要 Rust + Node".into()))?;
             use crate::spec::TaskInput;
             let arg = match call.task_input.as_deref() {
@@ -127,6 +127,24 @@ pub(super) fn apply_call(
                     }
                     Some(json!(format!("{prefix}{actual}")))
                 }
+                Some(TaskInput::Route { slot, name, flag, prefix, suffix, field }) => {
+                    let (hits, location) = session.counter_snapshot(*slot, field.as_deref()).map_err(classify)?;
+                    let count = if *flag { json!(hits != 0) } else { json!(hits) };
+                    for (i, (read, check)) in call.checks.iter().enumerate() {
+                        let op = crate::runner_api::assertion_name(&check.args[0]);
+                        let expected = expand_base(&check.args[1], base_url);
+                        if matches!(read, crate::spec::CallbackRead::Counter(p) if p == name) {
+                            let wanted = check.expected_scalar.as_ref().ok_or_else(|| StepError::Failed("缺少计数期望值".into()))?;
+                            judge_data(name, Some(&count), op, &expected, false, wanted).map_err(|_| {
+                                StepError::Failed(format!("第 {} 条 expect：{name} 实际为 {count}，期望 {op} {expected}", i+1))
+                            })?;
+                        } else if !matches!(judge_text(op, &expected, &location), Attempt::Done) {
+                            return Err(StepError::Failed(format!("第 {} 条 expect：location 不满足 {op}", i+1)));
+                        }
+                    }
+                    if call.method == "routeCheck" { return Ok(()); }
+                    Some(json!(format!("{prefix}{count}{suffix}{location}")))
+                }
                 None => return Err(StepError::Failed("task 参数无效".into())),
             };
             let value = tasks.execute(&call.args[0], arg, call.timeout_ms, &mut || {
@@ -139,15 +157,18 @@ pub(super) fn apply_call(
         "visit" => {
             let target = expand_base(&call.args[0], base_url);
             let url = resolve_url(base_url, &target).map_err(StepError::Failed)?;
+            session.flush_counters().map_err(classify)?;
             session.navigate(&url).map_err(classify)?;
             *subject = None;
             Ok(())
         }
         "reload" => {
+            session.flush_counters().map_err(classify)?;
             session.reload().map_err(classify)?;
             Ok(())
         }
         "go" => {
+            session.flush_counters().map_err(classify)?;
             session.go(history_delta(&call.args[0])?).map_err(classify)?;
             Ok(())
         }
@@ -163,7 +184,7 @@ pub(super) fn apply_call(
         }
         "intercept" => {
             session
-                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str))
+                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str), call.counter)
                 .map_err(classify)?;
             *subject = None;
             Ok(())

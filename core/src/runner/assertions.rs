@@ -36,7 +36,7 @@ pub(super) fn assert_callback(
             let element = Subject::Element(locator);
             let queries: Vec<&[_]> = call.checks.iter().map(|(read, _)| match read {
                 CallbackRead::Dom { queries, .. } => queries.as_slice(),
-                CallbackRead::Path(_) => &[],
+                CallbackRead::Path(_) | CallbackRead::Counter(_) => &[],
             }).collect();
             poll(stop, budget, || session.query_group(&element, &queries).map_err(classify), |states| {
                 if states.len() != queries.len() {
@@ -377,7 +377,7 @@ pub(super) fn judge_exchange(chainer: &str, expected: &str, url: &str, body: &st
     if ok { Ok(()) } else { Err(format!("网络请求不满足 {chainer}")) }
 }
 
-fn judge_data(path: &str, actual: Option<&Value>, chainer: &str, expected: &str, has_third: bool, wanted: &Value) -> Result<(), String> {
+pub(super) fn judge_data(path: &str, actual: Option<&Value>, chainer: &str, expected: &str, has_third: bool, wanted: &Value) -> Result<(), String> {
     let Some(value) = actual else {
         return match chainer {
             "be.undefined" | "not.exist" => Ok(()),

@@ -326,8 +326,13 @@ omit it; return JSON (up to 1 MiB), including explicit `null` for no result. The
 the transport never resends a task. Plugin output goes to stderr, outside the result stream.
 The parser also recognizes a single queued task using a string prefix plus a location
 field or cookie presence. Synchronous location checks use the same snapshot before dispatch.
-This mode requires static intercepts and rejects overlays. It does not enable tasks in AI
-drafts, the HTTP bridge or the default Rust engine. Use official Cypress for general JS.
+This mode also accepts a restricted `intercept` arrow handler: `req.reply` with a static
+response or two responses selected by a single query field (`===` or `!==` a string).
+An unconditional `n++`, `n += 1` or `seen = true` before the reply binds a local zero
+counter or false flag to that route. A zero-parameter `then` can assert the observed value
+once, with or without a queued log task. Consuming an alias does not reset its count.
+These extensions are for disk specs only. They do not enable callbacks or tasks in AI
+drafts or the HTTP bridge. Use official Cypress for general JS.
 
 Only `link` requires page probing. Document/manual-only generation needs no opened project;
 tests require an opened project but grant no general code-reading access. Unselected stale inputs

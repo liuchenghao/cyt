@@ -5,12 +5,16 @@
 | 运行器 | 适用场景 | 首页和登录 50 份原始规格的执行预检 |
 | --- | --- | --- |
 | Rust（默认） | 项目 API、生成用例、会话覆盖，不加载项目插件 | 登录 R4、R9，2 份共 11 条 |
-| Rust + Node | 可信项目的磁盘规格，需要项目注册的 `cy.task` | 增加登录 R13、R14、R15，合计 5 份共 27 条 |
-| 官方 Cypress | 动态拦截、复杂 DOM 运算、任意 JavaScript 回调及其他插件 | 由官方运行器编译和执行，不使用 Rust 预检 |
+| Rust + Node | 可信项目的磁盘规格，支持项目注册的 `cy.task` 和受限的 `req.reply` 回调 | 登录 R2、R4、R6、R7、R9、R13–R17，10 份共 48 条 |
+| 官方 Cypress | 复杂拦截、动态 DOM 运算、其他 JavaScript 回调及插件 | 由官方运行器编译和执行，不使用 Rust 预检 |
 
-2026-12-28：在 macOS 用 Chrome 手动实跑 Rust + Node 的 5 份规格，27 条全部通过，原项目 `log` 任务成功 7 次。`cy.wait(ms)` 期间继续处理 Chrome/Firefox 的拦截请求，避免懒加载路由卡到下一条命令；`then` 仍只取一次。剩余 45 份中有 24 份的首个阻塞点是请求回调，需保留条件响应、计数及其后续断言。预检只统计整份可解析的规格，不表示业务通过。
+2026-12-28：在 macOS 用 Chrome 手动实跑 Rust + Node 的 10 份原始规格，48 条全部通过，原项目 `log` 任务成功 22 次。相对仅支持任务时增加 R2、R6、R7、R16、R17，共 21 条。另有 40 份尚未通过整份预检，包括请求参数收集、动态响应构造和 DOM 计算等，需用官方模式验证。
 
-预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目和本地应用就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 5 份规格。
+可运行不代表每个业务预期都经过断言。登录 R7 的 BB1 在模拟响应延迟 1500 ms 时点击两次（第二次为强制点击），两次实跑都记录 `phoneCode 次数=2`。原脚本只打印次数；要验收防重复提交，需明确观察窗口，并在完成后断言 `cy.get('@phoneCode.all').should('have.length', 1)`。此处是模拟请求次数，不能据此判断短信实际发送量。
+
+预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目和本地应用就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 10 份规格。
+
+支持单参数箭头回调的 `req.reply({body, statusCode?, delay?})`，可按单个查询字段的字符串相等或不等返回两种响应。支持局部计数 `n++` / `n += 1` 或标志 `seen = true`，按路由独立累计，不依赖别名，不因 `wait` 消费响应而清零。`cy.wait(ms)` 期间继续处理 Chrome/Firefox 的拦截请求；`then` 仅读一次，可在同步断言后执行任务。每次尝试重建路由。回调截取请求体、数组收集或分支内额外操作仍需官方 Cypress。
 
 Rust + Node 保留 Rust 浏览器控制、手动定位和轮次功能。切换项目后需重新选择该模式。首次执行任务才加载磁盘上的 `cypress.config.js/.cjs/.mjs`，项目需已安装配置所依赖的模块。仅支持 `e2e.setupNodeEvents` 中的 `on('task', …)`，不会运行 Cypress 的其他生命周期。任务共享本次运行的插件状态，超时或停止时关闭任务进程。使用其他插件、TypeScript 配置或动态回调时，请在运行页改选「官方 Cypress」。
 
