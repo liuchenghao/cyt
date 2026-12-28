@@ -58,7 +58,7 @@
 - 只支持 `describe` / `context`、`it` / `test` / `specify`，以及 `.skip`、`.only`。
 - 支持 `before`、`beforeEach`、`after`、`afterEach`。
 - 支持把一段命令收成函数，调用时按参数重放。支持 `(参数) => ({ ... })` 这种行工厂，供列表数据使用。
-- 支持 `const captchaStub = {statusCode:200,body:{...}}` 这类命名静态响应对象及其静态常量/对象引用；`cy.intercept('GET',路径,captchaStub).as(别名)` 与内联对象使用同一解析和运行链路。保留嵌套对象/数组及布尔、数字、null、字符串类型；suite、it 与钩子的局部声明不泄漏到兄弟作用域。该能力不是 JavaScript 执行环境：对象字段必须可静态解析，单个对象/数组展开限制 1 MiB；函数只能引用其声明时已存在的对象常量，拒绝对象前向闭包引用；展开、getter、计算字段、动态函数构造、使用命名对象时的事后修改和与 then/window/task/on/请求回调混用会拒绝。未使用命名对象的旧规格保持原有子集处理方式。AI 优先内联静态响应以兼容旧安装版；旧版需重建安装才能识别命名响应。
+- 支持 `const captchaStub = {statusCode:200,body:{...}}` 这类命名静态响应对象及其静态常量/对象引用；`cy.intercept('GET',路径,captchaStub).as(别名)` 与内联对象使用同一解析和运行链路。保留嵌套对象/数组及布尔、数字、null、字符串类型；suite、it 与钩子的局部声明不泄漏到兄弟作用域。该能力不是 JavaScript 执行环境：对象字段必须可静态解析，单个对象/数组展开限制 1 MiB；函数只能引用其声明时已存在的对象常量，拒绝对象前向闭包引用；展开、getter、计算字段、动态函数构造、使用命名对象时的事后修改和与非断言型 then/window/task/on/请求回调混用会拒绝。未使用命名对象的旧规格保持原有子集处理方式。AI 优先内联静态响应以兼容旧安装版；旧版需重建安装才能识别命名响应。
 - 解析失败时，整条规格记为失败，并带上行号和原因。
 
 ### 6.2 浏览器
@@ -80,10 +80,12 @@
 | 层级遍历 | `children`、`closest`、`parent`、`parents`、`parentsUntil` |
 | 同级遍历 | `siblings`、`next`、`nextAll`、`nextUntil`、`prev`、`prevAll`、`prevUntil` |
 | 动作 | `click`、`dblclick`、`rightclick`、`type`、`clear`、`check`、`uncheck`、`focus`、`blur`、`select`、`submit`、`scrollIntoView`、`trigger` |
-| 别名与等待 | `as`、`wait`（毫秒或 `@别名`）、`get('@别名')`、`get('@别名.all')` |
+| 别名与等待 | `wrap`、`as`、`wait`（毫秒或 `@拦截别名`）、`get('@别名')`、`get('@别名.all')` |
 | 网络 | `intercept(method, url)` 监听真实 fetch/XHR，第三参为静态模拟响应，支持延迟。后注册的匹配项优先 |
 | Cookie 与存储 | `getCookie`、`setCookie`、`clearCookies`、`clearLocalStorage` |
 | 集合与属性 | `its('length')`、`invoke('text')`、`invoke('attr', 属性名)`、`invoke('val')`、`invoke('val', 值)` |
+
+`cy.wrap` 接受静态对象、数组、整数、字符串、布尔值、null 和静态 const。普通别名按用例隔离，允许在 `beforeEach` 声明。`get('@name')` 对元素、DOM 读值和页面属性重新查询，不重放动作；静态数据和已完成的请求保留快照。`cy.wait('@save').as('saved')` 后可多次 `cy.get('@saved').its(...)` 核验同一请求。普通别名与拦截别名不能重名，`.all` 和 `wait` 仅用于拦截别名。
 
 网络别名按用例清空，在 `beforeEach` 或本例触发前注册。路径或绝对 URL 支持首尾 `*` 通配，未指定查询串则忽略查询参数。`get('@别名.all')` 计发起数，`wait('@别名', {timeout:20000})` 按完成顺序每次消费一条；网络错误和超时失败，HTTP 错误仍返回响应。用 `its` 读取 `request.url`、`request.method`、`response.statusCode`、`request.body` 和 `response.body`，支持 `response.body.rows.0.id` 等 JSON 路径，区分标量类型、缺失与 null。仅覆盖当前页面可读的 fetch/XHR，正文单侧上限 1 MiB，每路由最多缓存 64 条未消费记录。未采集的正文不能判为通过。
 
@@ -113,7 +115,18 @@
 
 DOM 断言在超时内按调用顺序重新查询与取值，不重复点击、输入或写值动作。
 
-### 6.5 从回调里提取的固定写法
+### 6.5 只读断言回调与历史兼容
+
+`then`、`should` 和 `and` 接受单参数箭头断言块，只允许对该参数或其字段进行 `expect` 断言。`then` 取一次，`should` / `and` 对 DOM 或页面属性按同一快照整体重试。静态数据和已完成请求不轮询。每次回调只检查一种元素属性名，失败时标出断言序号。不能执行嵌套命令、赋值、分支或返回值。
+
+```js
+cy.wait('@list').then(r => {
+  expect(r.response.statusCode).to.eq(200)
+  expect(r.response.body.rows[0].id).to.eq(42)
+})
+```
+
+历史脚本另兼容以下固定写法。
 
 这些不是通用 JavaScript 执行，只认规格里已经出现的形态：
 
@@ -157,7 +170,7 @@ DOM 断言在超时内按调用顺序重新查询与取值，不重复点击、�
 - `cy.window().then` 里随意访问 Vue 实例。
 - 拦截函数里的任意 JavaScript；已支持按查询参数选择固定 `req.reply` 分支。
 - `httpOnly` Cookie。
-- 普通变量和元素别名、网络别名按下标读取、请求或响应头断言，以及跨文档保留尚未取回的网络记录。
+- 动态变量计算、别名静态选项、网络别名按下标读取、请求或响应头断言，以及跨文档保留尚未取回的网络记录。
 - 组件测试、时间旅行、Cypress Cloud、截图时间轴。
 
 ## 10. Pi AI 工作区

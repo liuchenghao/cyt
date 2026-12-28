@@ -66,6 +66,7 @@ pub(super) fn run_case(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
 ) -> Result<TestResult, StepError> {
+    let mut aliases = HashMap::new();
     session.reset_routes().map_err(classify)?;
     let title = test.title();
     let id = bump(next_id);
@@ -86,7 +87,7 @@ pub(super) fn run_case(
             continue;
         }
         if let Err(err) = exec_chains(
-            session, base_url, chains, spec, &title, stop, report, next_id, &mut stop_at,
+            session, base_url, chains, spec, &title, stop, report, next_id, &mut stop_at, &mut aliases,
         ) {
             match err {
                 StepError::Stopped => return Err(StepError::Stopped),

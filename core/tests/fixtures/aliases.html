@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8">
+<button id="save">Save</button><button id="refresh">Refresh</button><p id="result">idle</p><output>0</output>
+<script>
+const output = document.querySelector('output')
+document.querySelector('#save').onclick = async () => {
+  output.textContent = Number(output.textContent) + 1
+  const response = await fetch('/items.json')
+  document.querySelector('#result').textContent = (await response.json()).rows[0].id
+}
+document.querySelector('#refresh').onclick = () => {
+  output.textContent = Number(output.textContent) + 1
+  document.querySelector('#result').outerHTML = '<p id="result" class="pending">loading</p>'
+  setTimeout(() => {
+    document.querySelector('#result').outerHTML = '<p id="result" class="done">ready</p>'
+  }, 350)
+}
+</script>

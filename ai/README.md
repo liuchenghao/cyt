@@ -171,7 +171,7 @@ and coverage remain review responsibilities.
 
 The existing production Rollup parser counts actual case call nodes without executing code,
 so strings/comments cannot masquerade as cases. Zero/multiple cases or skip/only modifiers
-are rejected, as are conditional/loop/helper registration, aliases, and imports. Add, manual edit and save all recheck this contract; failures do not write partial
+are rejected, as are conditional/loop/helper registration, aliases of registration functions, and imports. Add, manual edit and save all recheck this contract; failures do not write partial
 projects or consume the prior valid draft. The Rust command parser still independently
 validates runnable Cypress semantics before desktop approval/save. No dependencies were added.
 
@@ -262,7 +262,7 @@ The bundled [API manifest](../.agents/skills/runner-api/references/api.json) is 
 Update the manifest, implementation and behavior tests together, then rebuild both runtimes.
 `args` lists positional slots (`min` defaults to their count); `from` constrains the previous
 subject, `yields` sets the next one, and assertion arity excludes the assertion name.
-Manifest v4 uses `note` for argument-dependent results. DOM traversals are replayed in
+Manifest v5 uses `note` for argument-dependent results. DOM traversals are replayed in
 chain order when checking an assertion; earlier actions are not replayed. `its('length')`
 yields a number, including zero. `invoke('text')` reads concatenated text, `invoke('val')`
 and `invoke('attr', name)` read the first match, and `invoke('val', value)` sets the
@@ -276,6 +276,18 @@ to commit an edit. Ordinary clicks retry while the target is disabled, covered o
 moving. `force` is click-only. The runner retries only an explicit pre-dispatch block;
 a lost action response is a failure with an unknown outcome. Check evidence before
 submitting again. DOM events are synthetic, not trusted OS input.
+
+Use `cy.wrap` for explicit static JSON data. A regular alias preserves its subject and
+is local to one test, including its hooks. `get('@name')` repeats DOM and page queries
+without replaying actions. Wrapped data and completed exchanges are snapshots. Register
+`cy.wait('@save').as('saved')` once to check several fields via `cy.get('@saved').its(...)`.
+Only intercept aliases support `wait` and `.all`.
+
+`then`, `should` and `and` accept a restricted single-parameter arrow callback containing
+only `expect` statements, e.g. `.then(r => { expect(r.response.statusCode).to.eq(200);
+expect(r.response.body.rows[0].id).to.eq(42) })`. No assignments, control flow, nested
+commands, or return values. `then` reads once. For a DOM or page query, `should` and
+`and` retry the complete group against one snapshot at a time. See `runnerApi.callbacks`.
 
 Only portable commands are eligible for drafts. Missing capabilities belong in the summary
 as 待支持, with the test point, expectation and missing API. This is distinct from missing evidence.

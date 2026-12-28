@@ -1,3 +1,4 @@
+mod callback;
 use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,10 +17,17 @@ pub(crate) struct Call {
     pub force: bool,
     // Preserve scalar types for network assertions; legacy commands use string args.
     pub expected_scalar: Option<Value>,
+    pub checks: Vec<(String, Call)>,
 }
 
 impl Call {
     pub(crate) fn label(&self) -> String {
+        if !self.checks.is_empty() {
+            let labels = self.checks.iter().map(|(path, check)| {
+                format!("{} {}", if path.is_empty() { "subject" } else { path }, check.label())
+            }).collect::<Vec<_>>();
+            return format!("{} {{ {} }}", self.method, labels.join("; "));
+        }
         if self.args.is_empty() { return self.method.clone(); }
         let args = self.args.iter().map(|arg| serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".into())).collect::<Vec<_>>().join(", ");
         format!("{} {args}", self.method)
@@ -276,7 +284,7 @@ impl<'a> Cursor<'a> {
         } else {
             Err(self.err(&format!(
                 "期望 {expected} 附近 {:?}",
-                &self.rest()[..self.rest().len().min(48)]
+                self.rest().chars().take(48).collect::<String>()
             )))
         }
     }
@@ -649,7 +657,9 @@ impl<'a> Cursor<'a> {
         if self.eat_ident("false") {
             return Ok(Value::Bool(false));
         }
-        if self.eat_ident("null") || self.eat_ident("undefined") {
+        if self.eat_ident("null") { return Ok(Value::Null); }
+        if self.eat_ident("undefined") {
+            if env.mode != Mode::Design { return Err(self.err("静态 JSON 不支持 undefined，请明确使用 null 或省略字段")); }
             return Ok(Value::Null);
         }
         if self.eat_ident("JSON") {
@@ -1029,7 +1039,7 @@ impl<'a> Cursor<'a> {
             }
             self.skip_ws();
             env.static_values.remove(&name);
-            if self.peek() == Some('{') {
+            if matches!(self.peek(), Some('{' | '[')) {
                 let value = self.parse_js_value(env)?;
                 env.bindings.remove(&name);
                 env.static_values.insert(name, value);
@@ -1548,13 +1558,36 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_chain(&mut self, env: &Env) -> Result<Vec<Call>, String> {
-        let mut calls = Vec::new();
+        let mut calls: Vec<Call> = Vec::new();
         loop {
             self.skip_ws();
             self.expect('.')?;
             self.skip_ws();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             self.skip_ws();
+            let callback = matches!(method.as_str(), "should" | "and") && self.starts_callback();
+            let mut strict = self.clone();
+            let parsed = if callback || method == "then" {
+                Some(strict.assertion_callback(&method, env))
+            } else { None };
+            // Keep historical window/cookie/parseInt conversions separate. Never
+            // fall back to partial extraction for new value or exchange callbacks.
+            let legacy = env.mode != Mode::Proposal && method == "then" && match calls.last() {
+                None => true,
+                Some(prev) if prev.method == "getCookie" => true,
+                Some(prev) if prev.method == "invoke" && parsed.as_ref().is_some_and(Result::is_err) => {
+                    let (start, end) = self.clone().capture_balanced('(', ')')?;
+                    self.src[start..end].contains("parseInt(")
+                }
+                _ => false,
+            };
+            if let Some(parsed) = parsed.filter(|result| !legacy && (result.is_ok() || env.mode != Mode::Design)) {
+                calls.push(parsed?);
+                *self = strict;
+                self.skip_ws();
+                if self.peek() == Some('.') { continue; }
+                break;
+            }
             if matches!(method.as_str(), "then" | "window" | "task" | "on") {
                 if env.mode == Mode::Proposal || (env.mode == Mode::Run && matches!(method.as_str(), "task" | "on")) {
                     return Err(self.err(&format!("不支持的命令 {method}，请使用静态命令链")));
@@ -1592,6 +1625,7 @@ impl<'a> Cursor<'a> {
                     timeout_ms: parsed.timeout_ms,
                     force: parsed.force,
                     expected_scalar: parsed.expected_scalar,
+                    checks: Vec::new(),
                 });
             }
             self.skip_ws();
@@ -1625,6 +1659,14 @@ impl<'a> Cursor<'a> {
             }
             if env.mode == Mode::Proposal && matches!(self.peek(), Some('(' | '/')) {
                 return Err(self.err("自动化草案仅支持静态参数，正则请使用 match 字符串"));
+            }
+            if method == Some("wrap") && parsed.args.is_empty() {
+                let value = self.parse_js_value(env)?.to_string();
+                if value.len() > STATIC_VALUE_BYTES || value.contains("${") {
+                    return Err(self.err("wrap 仅支持不超过 1 MiB 的静态值"));
+                }
+                parsed.args.push(value);
+                continue;
             }
             let mut probe = self.clone();
             let named = probe.read_ident().and_then(|name| env.static_values.get(&name));
@@ -1819,6 +1861,7 @@ fn plain_call(method: &str, args: Vec<String>) -> Call {
         timeout_ms: None,
         force: false,
         expected_scalar: None,
+        checks: Vec::new(),
     }
 }
 
@@ -3296,15 +3339,14 @@ mod tests {
                 .map(|call| format!("{}:{}", call.method, call.args.join(",")))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(methods(0), vec!["wait:@phoneCode".to_string(), "should:include,phoneNumber=abc".to_string()]);
-        assert_eq!(
-            methods(1),
-            vec![
-                "wait:@loginCipher".to_string(),
-                "should:have.property,key".to_string(),
-                "should:have.property,reqBody".to_string()
-            ]
-        );
+        assert_eq!(methods(0), ["wait:@phoneCode", "then:"]);
+        assert_eq!(tests[0].commands[0][1].checks[0].0, "request.url");
+        assert_eq!(tests[0].commands[0][1].checks[0].1.args, ["include", "phoneNumber=abc"]);
+        let checks = &tests[0].commands[1][1].checks;
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|(path, _)| path == "request.body"));
+        assert_eq!(checks[0].1.args, ["have.property", "key"]);
+        assert_eq!(checks[1].1.args, ["have.property", "reqBody"]);
         assert_eq!(
             methods(2),
             vec![

@@ -5,6 +5,10 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 # 项目 API 规范
 
+普通别名 `.as('name')` 保留当前对象，`cy.get('@name')` 可在本例多次读取。DOM 和页面属性按查询重新求值，不重放动作；`cy.wrap` 的静态值与 `cy.wait` 已取得的响应是快照。拦截别名只用于等待和命中统计，不能与普通别名重名。`cy.wrap` 可用静态对象、数组、字符串、整数、布尔值、null 和已声明的静态 const，`its('rows.0.id')` 用点分路径。
+
+`then`、`should`、`and` 仅支持单参数箭头断言块，如 `.then(r => { expect(r.response.statusCode).to.eq(200); expect(r.response.body.rows[0].id).to.eq(42) })`。只读参数或静态字段；期望为静态标量，不能执行其他语句。`then` 只取一次，`should` 和 `and` 对 DOM 或页面查询按同一次观测整组重试。每块最多一种元素属性名。
+
 `from` 中 `|` 表示任选一种前置对象。网络监听用两参 `intercept(method, url)`，三参才模拟。`wait('@别名')` 一次只取一条已完成记录，超时可传 `{timeout: 毫秒}`；`get('@别名.all')` 统计本例发起数，含未完成请求。`its('response.statusCode')` 用整数，`its('request.body.rows.0.id')` 等路径保留 JSON 类型，`be.undefined` 判断字段缺失，`be.null` 判断显式 null。`networkBody` 的 `have.property` 只查当前对象的键，可再传标量期望；`have.length` 只查数组。只使用页面 fetch/XHR 的可读文本或 JSON；每个体最多 1 MiB。
 
 以宿主注入的 `runnerApi` 为准；独立使用时读 [api.json](references/api.json)。这是项目支持范围，不从 Cypress 文档、历史脚本或配置包推断更多支持。

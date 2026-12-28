@@ -168,6 +168,22 @@ fn check_response(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn property_type(subject: &str, path: &str) -> Result<&'static str, String> {
+    if path.split('.').any(|key| key.is_empty() || key.contains(['[', ']'])) {
+        return Err(format!("{subject} 不支持此属性路径"));
+    }
+    match (subject, path) {
+        ("element", "length") => Ok("number"),
+        ("element", _) => Err("元素仅支持 its('length')".into()),
+        ("exchange", "request.url" | "request.method") => Ok("networkText"),
+        ("exchange", "response.statusCode") => Ok("status"),
+        ("exchange", "request.body" | "response.body") => Ok("networkBody"),
+        ("exchange", p) if p.starts_with("request.body.") || p.starts_with("response.body.") => Ok("networkBody"),
+        ("json" | "networkBody", _) => Ok("json"),
+        _ => Err(format!("{subject} 不支持此属性路径")),
+    }
+}
+
 fn next_subject(
     subject: &'static str,
     call: &Call,
@@ -189,6 +205,29 @@ fn next_subject(
             return Err(format!("{method} 需要 {required}，当前为 {subject}"));
         }
     }
+    if !call.checks.is_empty() {
+        let callback = command("then")?;
+        if !callback.from.as_deref().is_some_and(|kinds| kinds.split('|').any(|s| s == subject)) {
+            return Err(format!("{subject} 不支持断言回调"));
+        }
+        let mut attribute = None;
+        for (path, check) in &call.checks {
+            let kind = if path.is_empty() { subject } else { property_type(subject, path)? };
+            if kind == "exchange" { return Err("请在 expect 中指定 request 或 response 字段".into()); }
+            if kind == "number" && !check.expected_scalar.as_ref().is_some_and(Value::is_i64) {
+                return Err("数量断言需要整数".into());
+            }
+            if matches!(kind, "text" | "page") && check.expected_scalar.is_some() {
+                return Err("文本断言请使用字符串期望值".into());
+            }
+            next_subject(kind, check, proposal)?;
+            if matches!(check.args[0].as_str(), "have.attr" | "not.have.attr") &&
+                attribute.replace(&check.args[1]).is_some_and(|prior| prior != &check.args[1]) {
+                return Err("一次回调只能检查一个属性名".into());
+            }
+        }
+        return Ok(subject);
+    }
     if let Some(values) = &rule.values {
         if args.first().is_some_and(|v| !values.contains(v)) {
             return Err(format!("{method} 仅支持 {}", values.join(", ")));
@@ -204,11 +243,11 @@ fn next_subject(
         "should" | "and" => {
             assertion(subject, args)?;
             let name = assertion_name(&args[0]);
-            if (subject == "status" || (subject == "networkBody" && matches!(name, "have.length" | "be.lessThan" | "be.greaterThan")))
+            if (subject == "status" || (matches!(subject, "networkBody" | "json") && matches!(name, "have.length" | "be.lessThan" | "be.greaterThan")))
                 && !call.expected_scalar.as_ref().is_some_and(Value::is_i64) {
                 return Err(format!("{subject} 的 {name} 需要整数，不能用字符串"));
             }
-            if (subject == "networkText" || (subject == "networkBody" && matches!(name, "include" | "contain" | "not.include" | "not.contain")))
+            if (subject == "networkText" || (matches!(subject, "networkBody" | "json") && matches!(name, "include" | "contain" | "not.include" | "not.contain")))
                 && call.expected_scalar.is_some() {
                 return Err(format!("{subject} 的 {name} 需要字符串"));
             }
@@ -248,17 +287,8 @@ fn next_subject(
         "type" => {
             type_keys(&args[0])?;
         }
-        "its" if subject == "element" && args[0] != "length" => return Err("元素仅支持 its('length')".into()),
-        "its" if subject == "exchange" => {
-            return match args[0].as_str() {
-                "request.url" | "request.method" => Ok("networkText"),
-                "response.statusCode" => Ok("status"),
-                path if ["request.body", "response.body"].iter().any(|root| path == *root ||
-                    path.strip_prefix(root).and_then(|p| p.strip_prefix('.')).is_some_and(|tail|
-                        tail.split('.').all(|key| !key.is_empty() && !key.contains(['[', ']'])))) => Ok("networkBody"),
-                _ => Err("exchange 不支持此属性路径".into()),
-            };
-        }
+        "its" => return property_type(subject, &args[0]),
+        "as" if subject == "route" => return Ok("none"),
         "intercept" => {
             if args[0].is_empty() || !args[0].bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
                 || args[1].trim().is_empty() || args[1].trim_matches('*').contains('*') {
@@ -276,7 +306,7 @@ fn next_subject(
 }
 
 pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> {
-    let mut aliases = std::collections::HashSet::new();
+    let mut aliases = HashMap::new();
     for phase in [
         &test.before,
         &test.before_each,
@@ -287,35 +317,31 @@ pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> 
         for chain in phase {
             let mut subject = "none";
             for call in chain {
-                if proposal {
-                    match call.method.as_str() {
-                        "as" => {
-                            let alias = &call.args[0];
-                            if alias.is_empty() || alias.starts_with('@') || alias.ends_with(".all")
-                            {
-                                return Err(format!(
-                                    "{}：as 需要不带 @ 和 .all 的拦截别名",
-                                    test.title()
-                                ));
-                            }
-                            aliases.insert(alias.as_str());
+                match call.method.as_str() {
+                    "as" => {
+                        let alias = call.args[0].as_str();
+                        if alias.trim().is_empty() || alias.starts_with('@') || alias.ends_with(".all") {
+                            return Err(format!("{}：as 需要不带 @ 和 .all 的别名", test.title()));
                         }
-                        "get" | "wait" if call.args[0].starts_with('@') => {
-                            let alias = &call.args[0][1..];
-                            let name = if call.method == "get" {
-                                alias.strip_suffix(".all").unwrap_or(alias)
-                            } else {
-                                alias
-                            };
-                            if !aliases.contains(name) {
-                                return Err(format!(
-                                    "{}：未注册拦截别名 @{name}，请在本例或 beforeEach 中先声明",
-                                    test.title()
-                                ));
-                            }
+                        if aliases.insert(alias, subject).is_some_and(|prev| (prev == "route") != (subject == "route")) {
+                            return Err(format!("{}：普通别名与拦截别名重名 @{alias}", test.title()));
                         }
-                        _ => (),
                     }
+                    "get" | "wait" if call.args[0].starts_with('@') => {
+                        let alias = &call.args[0][1..];
+                        let name = alias.strip_suffix(".all").unwrap_or(alias);
+                        let Some(&kind) = aliases.get(name) else {
+                            return Err(format!("{}：未注册别名 @{name}，请在本例或 beforeEach 中先声明", test.title()));
+                        };
+                        if (call.method == "wait" && alias != name) || (kind != "route" && (call.method == "wait" || alias != name)) {
+                            return Err(format!("{}：wait 只能等待拦截别名，.all 只能用于 get 拦截记录", test.title()));
+                        }
+                        if kind != "route" {
+                            subject = kind;
+                            continue;
+                        }
+                    }
+                    _ => (),
                 }
                 subject = next_subject(subject, call, proposal)
                     .map_err(|e| format!("{}：{}", test.title(), e))?;
@@ -326,7 +352,7 @@ pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> 
         .commands
         .iter()
         .flatten()
-        .any(|call| !proposal || matches!(call.method.as_str(), "should" | "and"))
+        .any(|call| !proposal || !call.checks.is_empty() || matches!(call.method.as_str(), "should" | "and"))
     {
         return Err(format!(
             "{}：{}",
@@ -428,6 +454,34 @@ mod tests {
             let error = validate_spec(&spec(body)).unwrap_err();
             assert!(error.contains(reason), "{body}: {error}");
         }
+    }
+
+    #[test]
+    fn aliases_and_callbacks_reject_partial_execution() {
+        for body in [
+            "cy.wrap(1).as('n');cy.wait('@n')",
+            "cy.wrap(1).as('n');cy.get('@n.all')",
+            "cy.wrap(1).as('n');cy.get('@n').click()",
+            "cy.wrap(1).as('n');cy.intercept('GET','/items').as('n')",
+            "cy.wrap(undefined)",
+            "cy.wrap({id:undefined})",
+            "cy.get('h1').invoke('text').then(t=>{expect(t).to.eq('a');cy.get('x')})",
+            "cy.wrap({id:1}).then(v=>{expect(v.id).to.eq(1);cy.get('button').click()})",
+            "cy.wrap(1).should(v=>{expect(v).to.eq(1);v++})",
+            "cy.wrap(1).should(v=>{expect(v).to.eq(1);expect(other).to.eq(2)})",
+            "cy.wrap(1).then(v=>{})",
+            "cy.wrap(1).then(v=>{return v})",
+            "cy.wrap(1).should(v=>{expect(v).to.eq(v)})",
+            "cy.get('a').should(el=>{expect(el).to.have.attr('id');expect(el).to.have.attr('href')})",
+            "cy.intercept('GET','/items').as('items');cy.wait('@items').then(r=>{expect(r.request.url).to.include('items');expect(r.response.headers).to.exist})",
+        ] {
+            let source = spec(&format!("{body};cy.title().should('eq','OK')"));
+            assert!(validate_spec(&source).is_err(), "{body}");
+            assert!(parse_run(&source).is_err(), "{body}");
+        }
+        let source = "it('first',()=>{cy.wrap(1).as('v').should('eq',1)});it('second',()=>{cy.get('@v').should('eq',1)})";
+        assert!(validate_spec(source).unwrap_err().contains("未注册"));
+        assert!(parse_run(source).unwrap_err().contains("未注册"));
     }
 
     #[test]

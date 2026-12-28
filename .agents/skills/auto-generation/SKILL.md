@@ -5,6 +5,8 @@ description: 将已评审测试点编写成 ttt 可运行的静态 Cypress 规�
 
 # 自动化脚本编写
 
+同一次请求核验多个字段，优先 `cy.wait('@save').as('saved')` 后用 `cy.get('@saved').its(...)` 分别断言，或用 `then(r => { expect(r.response.statusCode).to.eq(200); expect(r.response.body.ok).to.eq(true) })`。两种别名分开命名。页面异步变化用 `should` 断言块，禁止在块内操作页面。重复定位可保存元素别名，读取时重新查询。`cy.wrap` 只接收静态值，断言自造数据不能代替实际业务验证。
+
 验证真实接口时，在 `visit` 或触发动作前注册两参数 `cy.intercept(method, url).as(name)`，每例或 `beforeEach` 重新注册。按证据用 `cy.wait('@name').its('response.statusCode').should('eq', 200)` 或 JSON 路径核验响应，再断言页面或持久化终态。一次等待消费一条记录，不能为读取同一次响应的不同字段重复等待或重复提交。三参数仅用于明确要求的模拟场景。
 
 从选定证据获取入口、选择器、输入、前置状态和预期；逐点按 `runner-api` 选择可执行步骤。先准备数据或静态拦截，再触发动作，最后断言能区分成功与失败的实际终态。优先等待可观察状态；若需验证真实服务，不用拦截桩替代。

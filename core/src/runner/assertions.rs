@@ -1,6 +1,72 @@
 use super::*;
 use serde_json::Value;
 
+// A should callback retries the entire list against ONE observation per poll.
+// then takes just one observation. JSON values and completed exchanges are immutable.
+pub(super) fn assert_callback(
+    session: &mut ChromeSession,
+    subject: Subject,
+    call: &Call,
+    stop: &AtomicBool,
+    base_url: &str,
+    budget: Duration,
+) -> Result<(), StepError> {
+    let budget = if call.method == "then" { Duration::ZERO } else { budget };
+    let group = |judge: &mut dyn FnMut(&str, &str, &str, Option<&str>) -> Attempt| {
+        for (index, (path, check)) in call.checks.iter().enumerate() {
+            let name = crate::runner_api::assertion_name(&check.args[0]);
+            let expected = expand_base(check.args.get(1).map_or("", String::as_str), base_url);
+            let third = check.args.get(2).map(|s| expand_base(s, base_url));
+            match judge(path, name, &expected, third.as_deref()) {
+                Attempt::Done => (),
+                Attempt::Retry(e) => return Attempt::Retry(format!("第 {} 条 expect：{e}", index + 1)),
+                Attempt::Fail(e) => return Attempt::Fail(format!("第 {} 条 expect：{e}", index + 1)),
+            }
+        }
+        Attempt::Done
+    };
+    match subject {
+        Subject::Element(mut locator) => {
+            // Preflight ensures all attribute checks use the same name.
+            locator.attr = call.checks.iter().find_map(|(_, check)| {
+                matches!(check.args[0].as_str(), "have.attr" | "not.have.attr")
+                    .then(|| expand_base(&check.args[1], base_url))
+            });
+            let element = Subject::Element(locator);
+            poll(stop, budget, || session.query(&element).map_err(classify), |state| {
+                group(&mut |path, name, expected, third| {
+                    if path == "length" {
+                        judge_dom_value(DomField::Length, state, name, expected)
+                    } else { judge(name, expected, third, state) }
+                })
+            }).map(|_| ())
+        }
+        Subject::DomValue(locator, field) => {
+            let element = Subject::Element(locator);
+            poll(stop, budget, || session.query(&element).map_err(classify), |state| {
+                group(&mut |_, name, expected, _| judge_dom_value(field, state, name, expected))
+            }).map(|_| ())
+        }
+        Subject::Page(key) => {
+            poll(stop, budget, || session.read_page(&key).map_err(classify), |value| {
+                group(&mut |_, name, expected, _| judge_text(name, expected, value))
+            }).map(|_| ())
+        }
+        _ => {
+            for (index, (path, check)) in call.checks.iter().enumerate() {
+                let selected = if path.is_empty() { subject.clone() } else {
+                    subject.property(path).map_err(StepError::Failed)?
+                };
+                assert_should(session, selected, check, stop, base_url, budget).map_err(|err| match err {
+                    StepError::Failed(e) => StepError::Failed(format!("第 {} 条 expect：{e}", index + 1)),
+                    other => other,
+                })?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn assert_should(
     session: &mut ChromeSession,
     subject: Subject,
@@ -30,9 +96,9 @@ pub(super) fn assert_should(
         return judge_exchange(&chainer, &expected, &exchange.url, exchange.request_body.as_deref().unwrap_or_default())
             .map_err(StepError::Failed);
     }
-    if let Subject::ExchangeValue { path, value } = &subject {
+    if let Subject::Data { path, value } = &subject {
         let wanted = call.expected_scalar.clone().unwrap_or_else(|| json!(third.as_ref().unwrap_or(&expected)));
-        return judge_network(path, value.as_ref(), &chainer, &expected, third.is_some(), &wanted)
+        return judge_data(path, value.as_ref(), &chainer, &expected, third.is_some(), &wanted)
             .map_err(StepError::Failed);
     }
     if let Subject::Hits(alias) = &subject {
@@ -298,11 +364,11 @@ pub(super) fn judge_exchange(chainer: &str, expected: &str, url: &str, body: &st
     if ok { Ok(()) } else { Err(format!("网络请求不满足 {chainer}")) }
 }
 
-fn judge_network(path: &str, actual: Option<&Value>, chainer: &str, expected: &str, has_third: bool, wanted: &Value) -> Result<(), String> {
+fn judge_data(path: &str, actual: Option<&Value>, chainer: &str, expected: &str, has_third: bool, wanted: &Value) -> Result<(), String> {
     let Some(value) = actual else {
         return match chainer {
             "be.undefined" | "not.exist" => Ok(()),
-            _ => Err(format!("网络属性 {path} 不存在")),
+            _ => Err(format!("属性 {path} 不存在")),
         };
     };
     let ok = match chainer {
@@ -319,14 +385,14 @@ fn judge_network(path: &str, actual: Option<&Value>, chainer: &str, expected: &s
         "include" | "contain" | "not.include" | "not.contain" => value.as_str().is_some_and(|s| {
             s.contains(expected) != chainer.starts_with("not.")
         }),
-        _ => return Err(format!("网络属性不支持断言 {chainer}")),
+        _ => return Err(format!("数据不支持断言 {chainer}")),
     };
     if ok { return Ok(()); }
     // Do not expose response data, query strings or credentials in the report.
     if path == "response.statusCode" {
         return Err(format!("response.statusCode 实际为 {value}，期望 {chainer} {expected}"));
     }
-    Err(format!("网络属性 {path} 不满足 {chainer}"))
+    Err(format!("属性 {path} 不满足 {chainer}"))
 }
 
 pub(super) fn judge_text(chainer: &str, expected: &str, actual: &str) -> Attempt {

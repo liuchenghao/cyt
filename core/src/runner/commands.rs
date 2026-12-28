@@ -10,9 +10,10 @@ pub(super) fn exec_chains(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
     stop_at: &mut Option<StopAt>,
+    aliases: &mut HashMap<String, Subject>,
 ) -> Result<(), StepError> {
     for chain in chains {
-        exec_chain(session, base_url, chain, spec, title, stop, report, next_id, stop_at)?;
+        exec_chain(session, base_url, chain, spec, title, stop, report, next_id, stop_at, aliases)?;
     }
     Ok(())
 }
@@ -27,6 +28,7 @@ pub(super) fn exec_chain(
     report: &dyn Fn(RunEvent),
     next_id: &mut u64,
     stop_at: &mut Option<StopAt>,
+    aliases: &mut HashMap<String, Subject>,
 ) -> Result<(), StepError> {
     let mut subject: Option<Subject> = None;
     let mut query_timeout = None;
@@ -42,17 +44,19 @@ pub(super) fn exec_chain(
         }
         let id = bump(next_id);
         let label = format_call(call);
-        let defer_exist = chain.get(index + 1).is_some_and(expects_absence);
+        let defer_exist = chain[index + 1..].iter()
+            .find(|next| next.method != "as")
+            .is_some_and(expects_absence);
         emit(report, event(id, "command", "running", spec, title, &label, ""));
         if stop.load(Ordering::Relaxed) { return Err(StepError::Stopped); }
         // A query's timeout also bounds retrying the assertions on its result.
         match call.method.as_str() {
-            "should" | "and" => (),
+            "should" | "and" | "as" | "then" => (),
             "its" | "invoke" => query_timeout = call.timeout_ms.or(query_timeout),
             _ => query_timeout = call.timeout_ms,
         }
         let budget = call.timeout_ms.or(query_timeout).map(Duration::from_millis).unwrap_or(COMMAND_TIMEOUT);
-        match apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget) {
+        match apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, aliases) {
             Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, "")),
             Err(StepError::Stopped) => {
                 emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
@@ -69,6 +73,11 @@ pub(super) fn exec_chain(
 }
 
 pub(super) fn expects_absence(call: &Call) -> bool {
+    if !call.checks.is_empty() {
+        return call.checks.iter().any(|(path, check)| {
+            path == "length" || (path.is_empty() && expects_absence(check))
+        });
+    }
     match (call.method.as_str(), call.args.as_slice()) {
         ("should" | "and", [name]) => name == "not.exist",
         ("should" | "and", [name, count]) => name == "have.length" && count == "0",
@@ -85,6 +94,7 @@ pub(super) fn apply_call(
     stop: &AtomicBool,
     defer_exist: bool,
     budget: Duration,
+    aliases: &mut HashMap<String, Subject>,
 ) -> Result<(), StepError> {
     match call.method.as_str() {
         "visit" => {
@@ -119,7 +129,19 @@ pub(super) fn apply_call(
             *subject = None;
             Ok(())
         }
-        "as" => session.alias_last(&call.args[0]).map_err(classify),
+        "wrap" => {
+            let value = serde_json::from_str(&call.args[0]).map_err(|_| StepError::Failed("wrap 静态值无效".into()))?;
+            *subject = Some(Subject::Data { path: "wrap".into(), value: Some(value) });
+            Ok(())
+        }
+        "as" => {
+            if let Some(current) = subject.as_ref() {
+                aliases.insert(call.args[0].clone(), current.clone());
+                Ok(())
+            } else {
+                session.alias_last(&call.args[0]).map_err(classify)
+            }
+        }
         "clearCookies" => session.clear_cookies().map_err(classify),
         "clearLocalStorage" => session.clear_storage().map_err(classify),
         "clearSession" => session.page_eval("sessionStorage.clear()").map(|_| ()).map_err(classify),
@@ -160,10 +182,8 @@ pub(super) fn apply_call(
             act(session, require_element(subject)?, "set", &call.args[1], false, stop, budget)
         }
         "invoke" | "its" => {
-            if let ("its", Some(Subject::Exchange(exchange))) = (call.method.as_str(), subject.as_ref()) {
-                let path = call.args[0].clone();
-                let value = exchange.property(&path).map_err(StepError::Failed)?;
-                *subject = Some(Subject::ExchangeValue { path, value });
+            if let ("its", Some(data @ (Subject::Exchange(_) | Subject::Data { .. }))) = (call.method.as_str(), subject.as_ref()) {
+                *subject = Some(data.property(&call.args[0]).map_err(StepError::Failed)?);
                 return Ok(());
             }
             let Some(Subject::Element(locator)) = subject.take() else {
@@ -203,6 +223,13 @@ pub(super) fn apply_call(
         }
         "get" if call.args[0].starts_with('@') => {
             let alias = &call.args[0][1..];
+            if let Some(saved) = aliases.get(alias) {
+                *subject = Some(saved.clone());
+                if matches!(saved, Subject::Element(_)) && !defer_exist {
+                    wait_found(session, saved, stop, budget)?;
+                }
+                return Ok(());
+            }
             *subject = Some(Subject::Hits(alias.strip_suffix(".all").unwrap_or(alias).into()));
             Ok(())
         }
@@ -226,6 +253,9 @@ pub(super) fn apply_call(
         | "scrollIntoView" | "select" | "type" | "clear" | "trigger" => {
             let extra = call.args.first().map(String::as_str).unwrap_or_default();
             act(session, require_element(subject)?, &call.method, extra, call.force, stop, budget)
+        }
+        "then" | "should" | "and" if !call.checks.is_empty() => {
+            assert_callback(session, require_subject(subject)?, call, stop, base_url, budget)
         }
         "should" | "and" => {
             assert_should(session, require_subject(subject)?, call, stop, base_url, budget)?;

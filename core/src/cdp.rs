@@ -46,7 +46,7 @@ pub(crate) enum Subject {
     Text(String),
     Hits(String),
     Exchange(Exchange),
-    ExchangeValue { path: String, value: Option<Value> },
+    Data { path: String, value: Option<Value> },
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -73,15 +73,36 @@ impl Exchange {
         };
         let text = body.as_deref().ok_or("无法读取请求或响应体（格式不支持或超过 1 MiB）")?;
         let root: Value = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
-        let mut value = &root;
-        for name in parts {
-            let next = if value.is_array() {
-                name.parse::<usize>().ok().and_then(|i| value.get(i))
-            } else { value.get(name) };
-            let Some(next) = next else { return Ok(None) };
-            value = next;
+        Ok(json_path(&root, parts))
+    }
+}
+
+fn json_path<'a>(root: &Value, mut parts: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let mut value = root;
+    while let Some(name) = parts.next() {
+        if name == "length" {
+            let len = match value {
+                Value::String(s) => Some(s.encode_utf16().count()),
+                Value::Array(a) => Some(a.len()),
+                _ => None,
+            };
+            if let Some(n) = len { return parts.next().is_none().then(|| json!(n)); }
         }
-        Ok(Some(value.clone()))
+        value = if value.is_array() { value.get(name.parse::<usize>().ok()?)? } else { value.get(name)? };
+    }
+    Some(value.clone())
+}
+
+impl Subject {
+    pub(crate) fn property(&self, key: &str) -> Result<Self, String> {
+        match self {
+            Self::Exchange(exchange) => Ok(Self::Data { path: key.into(), value: exchange.property(key)? }),
+            Self::Data { path, value } => Ok(Self::Data {
+                path: format!("{path}.{key}"),
+                value: value.as_ref().and_then(|v| json_path(v, key.split('.'))),
+            }),
+            _ => Err("该对象不支持读取字段".into()),
+        }
     }
 }
 

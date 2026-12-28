@@ -12,12 +12,12 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None };
+    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new() };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
     };
-    let result = super::exec_chain(&mut session, "http://localhost", &[call], "spec", "case", &stop, &report, &mut 1, &mut None);
+    let result = super::exec_chain(&mut session, "http://localhost", &[call], "spec", "case", &stop, &report, &mut 1, &mut None, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Stopped)));
 }
 
@@ -248,8 +248,8 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None };
-    let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT);
+    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new() };
+    let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
 
@@ -261,6 +261,35 @@ fn interactions_in_browsers() {
         9,
         &["遮挡", "禁用", "只读", "pointer-events", "单个元素", "脱离 DOM", "选项被禁用"],
     );
+}
+
+#[test]
+fn aliases_and_callbacks_in_browsers() {
+    run_dom_fixture(
+        include_str!("../../tests/fixtures/aliases.html"),
+        include_str!("../../tests/fixtures/aliases.cy.js"),
+        3,
+        &["第 2 条 expect", "条 expect", "不满足 eq"],
+    );
+}
+
+#[test]
+fn then_reads_once_while_should_retries_the_whole_group() {
+    for (method, expected, reads) in [("then", "failed", 1), ("should", "passed", 2)] {
+        let count = Arc::new(Mutex::new(0));
+        let seen = count.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut session = super::ChromeSession::from_script(Box::new(move |_| {
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            Ok(serde_json::json!(if *n == 1 { "loading" } else { "ready" }))
+        }), stop.clone(), Arc::new(Mutex::new(None)));
+        let source = format!("it('reads',()=>{{cy.title().{method}(t=>{{expect(t).to.include('a');expect(t).to.eq('ready')}})}})");
+        let test = super::parse_spec(&source).unwrap().remove(0);
+        let result = super::run_case(&mut session, "spec", &test, "", &stop, None, &|_| {}, &mut 1).ok().unwrap();
+        assert_eq!(result.status, expected, "{result:?}");
+        assert_eq!(*count.lock().unwrap(), reads);
+    }
 }
 
 #[test]
