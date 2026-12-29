@@ -3,7 +3,7 @@ use super::*;
 
 const LIMIT: usize = 1024 * 1024;
 
-fn query(url: Option<&str>) -> Result<Value, &'static str> {
+pub(super) fn query(url: Option<&str>) -> Result<Value, &'static str> {
     let url = url
         .filter(|s| s.len() <= LIMIT)
         .ok_or("无法采集请求地址或地址超过 1 MiB")?;
@@ -21,45 +21,93 @@ fn query(url: Option<&str>) -> Result<Value, &'static str> {
     Ok(Value::Object(fields))
 }
 
+impl QueryFilter {
+    pub(super) fn matches(&self, fields: &Value) -> bool {
+        let equal = match fields.get(&self.key) {
+            Some(Value::String(s)) => *s == self.value,
+            Some(Value::Array(items)) if self.cast => {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    == self.value
+            }
+            None if self.cast => self.value == "undefined",
+            _ => false,
+        };
+        equal != self.negative
+    }
+}
+
+pub(super) struct Capture {
+    binding: RouteBinding,
+    captured: Result<Value, &'static str>,
+    capture_bytes: usize,
+}
+
 impl Route {
     pub(super) fn started(&mut self, url: Option<&str>, body: Option<&str>) {
         self.hits += 1;
-        // Preserve the first error: a subsequent hit must not hide missing evidence.
-        if self.captured.is_ok() {
-            if let Err(error) = self.capture(url, body) {
-                self.captured = Err(error);
+        let fields = if self.bindings.iter().any(Capture::needs_url) {
+            query(url)
+        } else {
+            Ok(Value::Null)
+        };
+        for capture in &mut self.bindings {
+            if capture.captured.is_ok() {
+                if let Err(error) = capture.capture(fields.as_ref().map_err(|e| *e), body) {
+                    capture.captured = Err(error);
+                }
             }
         }
     }
+}
 
-    fn capture(&mut self, url: Option<&str>, body: Option<&str>) -> Result<(), &'static str> {
-        let Some(RouteBinding::Capture { source, filter, .. }) = &self.binding else {
-            return Ok(());
-        };
-        let fields = if *source == CaptureSource::Query || filter.is_some() {
-            query(url)?
+impl Capture {
+    pub(super) fn new(binding: &RouteBinding) -> Self {
+        let value = if binding.history {
+            json!([])
+        } else if binding.source == CaptureSource::Counter {
+            json!(0)
         } else {
             Value::Null
         };
-        if let Some(filter) = filter {
-            let equal = match fields.get(&filter.key) {
-                Some(Value::String(s)) => *s == filter.value,
-                Some(Value::Array(items)) if filter.cast => {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                        == filter.value
-                }
-                _ => false,
-            };
-            if equal == filter.negative {
+        Self {
+            binding: binding.clone(),
+            captured: Ok(value),
+            capture_bytes: 2,
+        }
+    }
+    pub(super) fn needs_url(&self) -> bool {
+        self.binding.source == CaptureSource::Query || self.binding.filter.is_some()
+    }
+    pub(super) fn needs_body(&self) -> bool {
+        self.binding.source == CaptureSource::Body
+    }
+
+    fn capture(
+        &mut self,
+        fields: Result<&Value, &'static str>,
+        body: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if let Some(filter) = &self.binding.filter {
+            if !filter.matches(fields?) {
                 return Ok(());
             }
         }
-        let value = match source {
-            CaptureSource::Query => fields,
+        let value = match self.binding.source {
+            CaptureSource::Counter => {
+                let count = self
+                    .captured
+                    .as_ref()
+                    .ok()
+                    .and_then(Value::as_u64)
+                    .ok_or("拦截计数读取失败")?;
+                self.captured = Ok(json!(count + 1));
+                return Ok(());
+            }
+            CaptureSource::Query => fields?.clone(),
             CaptureSource::Body => {
                 let raw = body
                     .filter(|s| s.len() <= LIMIT)
@@ -68,10 +116,7 @@ impl Route {
             }
         };
         let size = value.to_string().len();
-        if matches!(
-            self.binding,
-            Some(RouteBinding::Capture { history: true, .. })
-        ) {
+        if self.binding.history {
             let Ok(Value::Array(items)) = &mut self.captured else {
                 return Err("请求历史初始化失败");
             };
@@ -96,9 +141,20 @@ impl Route {
 impl ChromeSession {
     pub(crate) fn capture_snapshot(&mut self, slot: usize) -> Result<Value, String> {
         self.absorb_hits()?;
-        let route = self.routes.iter().rev().find(|route| {
-            matches!(route.binding, Some(RouteBinding::Capture {slot: id, ..}) if id == slot)
-        }).ok_or("采集变量没有对应的拦截")?;
-        route.captured.clone().map_err(str::to_owned)
+        self.bound_value(slot).cloned()
+    }
+
+    pub(super) fn bound_value(&self, slot: usize) -> Result<&Value, String> {
+        let capture = self
+            .routes
+            .iter()
+            .rev()
+            .flat_map(|route| &route.bindings)
+            .find(|c| c.binding.slot == slot)
+            .ok_or("变量没有对应的拦截")?;
+        capture
+            .captured
+            .as_ref()
+            .map_err(|reason| reason.to_string())
     }
 }

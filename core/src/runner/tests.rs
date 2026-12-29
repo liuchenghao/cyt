@@ -52,7 +52,7 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: None };
+    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
@@ -289,7 +289,7 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: None };
+    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
     let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
@@ -353,6 +353,71 @@ impl super::TaskRunner for Echo {
         assert_eq!(name, "echo", "a failed synchronous assertion must not dispatch a task");
         Ok(arg.unwrap())
     }
+}
+
+#[test]
+fn dynamic_replies_and_queued_tasks_in_browsers() {
+    run_fixture(include_str!("../../tests/fixtures/network.html"), r#"
+        const Row=(id,key,label='01')=>({id,key,label,kind:'4'})
+        it('selects typed rows and independently counts starts',()=>{
+            let total=0, second=0, seen=false
+            const history=[]
+            cy.intercept('GET','/items.json',r=>{
+                const page=String(r.query.page)
+                total++
+                if(page==='2') second++
+                if(page!=='1') { seen=true }
+                history.push(r.query)
+                const data=Array.from({length:2},(_,i)=>Row(i+1,'k'+i))
+                const rows=page==='1'?data:[]
+                r.reply({body:{rows:rows,total:rows.length}})
+            }).as('items')
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.wait('@items').then(r=>{
+                expect(r.response.body.total).to.eq(2)
+                expect(r.response.body.rows[1].id).to.eq(2)
+                expect(r.response.body.rows[1].key).to.eq('k1')
+                expect(r.response.body.rows[1].label).to.eq('01')
+                expect(r.response.body.rows[1].kind).to.eq('4')
+            })
+            cy.wait('@items').its('response.body.total').should('eq',0)
+            cy.get('@items.all').should('have.length',2)
+            cy.then(()=>{expect(total).to.eq(2)})
+            cy.then(()=>{expect(second).to.eq(1)})
+            cy.then(()=>{expect(seen).to.eq(true)})
+            cy.then(()=>{expect(history[1].page).to.eq('2')})
+            cy.task('echo','queued='+total+','+second).should('eq','queued=0,0')
+        })
+        it('listener leaves the real XHR response intact',()=>{
+            let n=0
+            cy.intercept('GET','/items.json',()=>{n++}).as('items')
+            cy.visit('/?x=1#end')
+            cy.get('#xhr').click()
+            cy.wait('@items').its('response.body.rows.0.id').should('eq',42)
+            cy.then(()=>{expect(n).to.eq(1)})
+            cy.window().then(w=>{
+                cy.task('echo','query='+w.location.search+' hash='+w.location.hash)
+                expect(w.location.hash).to.eq('#end')
+            }).should('eq','query=?x=1 hash=#end')
+        })
+        it('checks all text even when logging only the beginning',()=>{
+            cy.visit('/')
+            cy.get('body').then(b=>{
+                const t=b.find('button').first().text().replace(/\s+/g,' ').trim()
+                cy.task('echo','text='+JSON.stringify(t.slice(0,2)))
+                expect(t).to.eq('Post')
+            }).should('eq','text="Po"')
+        })
+        it('a failed text assertion prevents the queued log',()=>{
+            cy.visit('/')
+            cy.get('#post').then(b=>{
+                const t=b.text()
+                cy.task('never','text='+JSON.stringify(t))
+                expect(t).to.include('missing')
+            })
+        })
+    "#, 3, &["第 1 条 expect：元素文本"], Some(&Echo));
 }
 
 #[test]

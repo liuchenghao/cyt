@@ -5,18 +5,20 @@
 | 运行器 | 适用场景 | 首页和登录 50 份原始规格的执行预检 |
 | --- | --- | --- |
 | Rust（默认） | 项目 API、生成用例、会话覆盖，不加载项目插件 | 登录 R4、R9，2 份共 11 条 |
-| Rust + Node | 可信项目的磁盘规格，支持项目注册的 `cy.task`、受限的 `req.reply` 回调和只读快照 | 登录 R2、R4、R6、R7、R9、R13–R20，13 份共 57 条 |
+| Rust + Node | 可信项目的磁盘规格，支持项目注册的 `cy.task`、受限的 `req.reply` 回调和只读快照 | 登录 R2、R4、R6、R7、R9、R13–R20、R14b，首页 R17，15 份共 66 条 |
 | 官方 Cypress | 复杂拦截、动态 DOM 运算、其他 JavaScript 回调及插件 | 由官方运行器编译和执行，不使用 Rust 预检 |
 
-2026-12-28：Rust + Node 在原有 10 份 48 条的基础上新增登录 R18、R19、R20 共 9 条。macOS Chrome 两次手动实跑均为 57 条中 56 条通过、1 条断言失败，原项目 `log` 任务成功 30 次。另有 37 份尚未通过整份预检，包括动态响应构造、DOM 计算、Vue 实例遍历和同一回调的多任务，需用官方模式验证。
+2026-12-29：Rust + Node 从 13 份 57 条增至 15 份 66 条，新增首页 R17 的 8 条和登录 R14b 的 1 条。登录 14/22 份、首页 1/28 份通过整份预检。剩余 35 份主要涉及回调中的表达式、DOM 集合、多个任务、Vue 实例和动态数据，仍需官方模式验证。这里的 30% 是这批历史规格的兼容率。
+
+在 macOS Chrome 上手动运行原始规格，新增 9 条两次均通过。第一次禁用外部代理，两个启动接口均返回 404，产生两条全局提示，正文多出 20 个字符，64 条通过、NN2 和 PP1 失败。第二次在本地服务为 `/xhhp-api/public/systemInfoConfig` 和 `/xhhp-api/public/systemDateTime` 提供 HTTP 200、业务码 200 的固定响应（`data` 分别是字符串 `"{}"` 和 `"2026-12-04 10:00:00"`），其余沿用原脚本。复跑 65 条通过、仅 NN2 失败，`log` 任务成功 40 次。首页 QQ6 只打印日期文本；登录 R14b 直接拼接的计数是排队时初值，均不能充当对应业务断言。
 
 登录 R18 NN2 的模拟响应为 HTTP 200、业务码 500。全局响应拦截器先显示“key 无效”，随后页面的空 `catch` 接收异常。独立观察：提示出现 1.2 秒后 `#app` 正文长度为 0，`document.body.innerText.trim()` 长度为 6；4.2 秒后两者才都为空。原脚本要求 1.2 秒时整个正文为空，故保留失败并取消该回调排队的日志。这里的 `document` 是被测页面；在官方 Cypress 中全局 `document` 可能指运行器页面，应使用回调参数的 `win.document` 指明观测对象。
 
 可运行不代表每个业务预期都经过断言。登录 R7 的 BB1 在模拟响应延迟 1500 ms 时点击两次（第二次为强制点击），两次实跑都记录 `phoneCode 次数=2`。原脚本只打印次数；要验收防重复提交，需明确观察窗口，并在完成后断言 `cy.get('@phoneCode.all').should('have.length', 1)`。此处是模拟请求次数，不能据此判断短信实际发送量。
 
-预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目和本地应用就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 13 份规格。此回归检查要求精确复现上述唯一失败；可设置 `TTT_TASK_RESULT` 指向不存在的 JSON 文件以单独留证。
+预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目、本地应用和上述启动接口就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 15 份规格。此回归检查要求精确复现上述唯一失败；可设置 `TTT_TASK_RESULT` 指向不存在的 JSON 文件以单独留证。
 
-支持单参数箭头回调的 `req.reply({body, statusCode?, delay?})`，可按单个查询字段的字符串相等或不等返回两种响应。每条路由可绑定一个局部变量：计数 `n++` / `n += 1`、标志 `seen = true`、最新的 `req.body` / `req.query` 或按发起顺序追加的历史数组。采集可单独按查询字段过滤，最多 64 条历史、合计 1 MiB，不因 `wait` 消费响应而清零。每次尝试重建路由。`cy.wait(ms)` 期间继续处理 Chrome/Firefox 的拦截请求；`then` 仅读一次，可在同步断言后执行任务。支持被测页面正文和 `localStorage.getItem` 的只读快照。流式请求体、任意对象投影和分支内其他操作仍需官方 Cypress。
+支持 `req.reply({body, statusCode?, delay?})`，按查询字段匹配有序分支或局部三元表达式，可引用静态数据工厂和固定长度 `Array.from`。每条路由可绑定多个独立变量：计数、标志、最新的 `req.body` / `req.query` 或按发起顺序追加的历史数组。仅更新变量时保留真实请求。计数与采集可按查询字段过滤，每份历史最多 64 条、合计 1 MiB，不因 `wait` 消费响应而清零。每次尝试重建路由。`then` 读取一次快照，同步断言通过才调用任务；支持页面正文、存储、两个 location 字段和元素文本。日志可截取文本，断言仍检查全文。具体限制见 [runner-api](.agents/skills/runner-api/SKILL.md)。
 
 Rust + Node 保留 Rust 浏览器控制、手动定位和轮次功能。切换项目后需重新选择该模式。首次执行任务才加载磁盘上的 `cypress.config.js/.cjs/.mjs`，项目需已安装配置所依赖的模块。仅支持 `e2e.setupNodeEvents` 中的 `on('task', …)`，不会运行 Cypress 的其他生命周期。任务共享本次运行的插件状态，超时或停止时关闭任务进程。使用其他插件、TypeScript 配置或动态回调时，请在运行页改选「官方 Cypress」。
 

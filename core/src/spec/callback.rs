@@ -118,7 +118,27 @@ impl Cursor<'_> {
         let mut task = plain_call("task", vec![self.task_name()?]);
         let mut input = None;
         if self.eat(',') {
-            let arg = self.parse_js_value(env)?;
+            let mut arg = self.parse_js_value(env)?;
+            self.skip_ws();
+            // Top-level cy.task arguments are evaluated while Cypress builds
+            // the queue. A counter read here sees its initializer, not later hits.
+            while self.eat('+') {
+                self.skip_ws();
+                let Value::String(value) = &mut arg else {
+                    return Err(self.err("task 拼接需要字符串前缀"));
+                };
+                if self.at_string() {
+                    value.push_str(&self.parse_quoted_static()?);
+                } else {
+                    let var = self
+                        .read_ident()
+                        .and_then(|name| env.route_vars.get(&name))
+                        .filter(|var| var.bound.get() && !var.capture)
+                        .ok_or_else(|| self.err("task 只可拼接拦截计数或标志初值"))?;
+                    value.push_str(if var.flag { "false" } else { "0" });
+                }
+                self.skip_ws();
+            }
             if arg.to_string().len() > STATIC_VALUE_BYTES {
                 return Err(self.err("task 参数超过 1 MiB"));
             }
@@ -210,6 +230,41 @@ impl Cursor<'_> {
                 return Err(self.err("JSON 不能被遮蔽"));
             }
             self.route_tokens(&[".", "stringify", "("])?;
+            if kind == "domTask" {
+                let local = self.read_ident().ok_or_else(|| self.err("需要文本变量"))?;
+                let Some((CallbackRead::Dom { queries, field }, used)) = reads.get_mut(&local)
+                else {
+                    return Err(self.err("元素日志仅支持只读 text() 变量"));
+                };
+                if !matches!(field, CallbackField::Text | CallbackField::NormalizedText) {
+                    return Err(self.err("需要元素文本"));
+                }
+                *used = true;
+                self.skip_ws();
+                let limit = if self.eat('.') {
+                    self.route_tokens(&["slice", "(", "0", ","])?;
+                    let limit = self
+                        .parse_number()?
+                        .parse::<u32>()
+                        .map_err(|_| self.err("slice 需要非负整数"))?;
+                    self.skip_ws();
+                    self.expect(')')?;
+                    Some(limit)
+                } else {
+                    None
+                };
+                self.route_tokens(&[")"])?;
+                self.expect(')')?;
+                return Ok((
+                    name,
+                    TaskInput::DomText {
+                        queries: queries.clone(),
+                        normalize: *field == CallbackField::NormalizedText,
+                        limit,
+                        prefix,
+                    },
+                ));
+            }
             let CallbackRead::Snapshot(read @ SnapshotRead::Request { .. }) =
                 self.callback_expr(reads, remaining)?
             else {
@@ -223,6 +278,10 @@ impl Cursor<'_> {
                 suffix: String::new(),
                 field: None,
             }
+        } else if kind == "domTask" {
+            return Err(
+                self.err("元素任务仅支持静态前缀拼接 JSON.stringify(文本变量)，可选 slice(0, N)")
+            );
         } else if kind == "windowTask" && self.eat('(') {
             self.skip_ws();
             let CallbackRead::Snapshot(read @ SnapshotRead::Storage(_)) =
@@ -266,16 +325,27 @@ impl Cursor<'_> {
                     self.skip_ws();
                     let suffix = self.parse_quoted_static()?;
                     self.route_tokens(&["+"])?;
-                    let CallbackRead::Snapshot(read @ SnapshotRead::BodyText { length: true }) =
-                        self.callback_read(reads, remaining)?
-                    else {
-                        return Err(self.err("location 后仅支持拼接正文长度"));
-                    };
-                    TaskInput::Snapshot {
-                        read,
-                        prefix,
-                        suffix,
-                        field: Some(field),
+                    match self.callback_read(reads, remaining)? {
+                        CallbackRead::Snapshot(read @ SnapshotRead::BodyText { length: true }) => {
+                            TaskInput::Snapshot {
+                                read,
+                                prefix,
+                                suffix,
+                                field: Some(field),
+                            }
+                        }
+                        CallbackRead::Path(path) => TaskInput::Locations {
+                            first: field,
+                            second: location(&path)
+                                .ok_or_else(|| self.err("需要 location 字段"))?,
+                            prefix,
+                            separator: suffix,
+                        },
+                        _ => {
+                            return Err(
+                                self.err("location 后仅支持拼接正文长度或另一个 location 字段")
+                            )
+                        }
                     }
                 } else {
                     TaskInput::Location { prefix, field }
@@ -340,6 +410,18 @@ impl Cursor<'_> {
                 let mark = self.i;
                 self.skip_ws();
                 if self.eat('(') {
+                    if name == "replace"
+                        && matches!(
+                            read,
+                            CallbackRead::Dom {
+                                field: CallbackField::Text,
+                                ..
+                            }
+                        )
+                    {
+                        self.i = end;
+                        break;
+                    }
                     if matches!(&read, CallbackRead::Path(path) if path.is_empty()) {
                         read = CallbackRead::Dom {
                             queries: vec![],
@@ -592,7 +674,10 @@ impl Cursor<'_> {
         if !block && matches!(method, "then" | "routeCheck" | "windowCheck") {
             return Err(self.err("then 仅支持无返回值的断言块"));
         }
-        let queued = matches!(method, "windowTask" | "cookieTask" | "countTask");
+        let queued = matches!(
+            method,
+            "windowTask" | "cookieTask" | "countTask" | "domTask"
+        );
         let mut call = plain_call(if queued { "task" } else { method }, Vec::new());
         let mut remaining = STATIC_VALUE_BYTES;
         loop {
@@ -635,10 +720,31 @@ impl Cursor<'_> {
                 } else {
                     None
                 };
-                let read = match window_read {
+                let mut read = match window_read {
                     Some(read) => read,
                     None => self.callback_read(&mut reads, &mut remaining)?,
                 };
+                if method == "domTask" {
+                    let mut probe = self.clone();
+                    probe.skip_ws();
+                    if probe.eat('.') {
+                        let CallbackRead::Dom {
+                            field: field @ CallbackField::Text,
+                            ..
+                        } = &mut read
+                        else {
+                            return Err(self.err("需要元素文本"));
+                        };
+                        probe.route_tokens(&["replace", "(", r"/\s+/g", ","])?;
+                        if probe.parse_quoted_static()? != " " {
+                            return Err(self.err("只支持将连续空白替换为一个空格"));
+                        }
+                        probe.route_tokens(&[")", ".", "trim", "("])?;
+                        probe.expect(')')?;
+                        *field = CallbackField::NormalizedText;
+                        *self = probe;
+                    }
+                }
                 reads.insert(name, (read, false));
                 self.callback_separator()?;
                 continue;
@@ -784,6 +890,8 @@ impl Cursor<'_> {
                 .as_deref()
                 .ok_or_else(|| self.err("缺少 cy.task"))?;
             if call.checks.iter().any(|(read, _)| match input {
+                TaskInput::DomText {queries,normalize,..} => !matches!(read, CallbackRead::Dom{queries:q,field} if q==queries && *field==if *normalize {CallbackField::NormalizedText} else {CallbackField::Text}),
+                TaskInput::Locations {first,second,..} => !matches!(read, CallbackRead::Path(p) if location(p).is_some_and(|v|v==*first || v==*second)),
                 TaskInput::Location { field, .. } => {
                     *read != CallbackRead::Path(format!("location.{field}"))
                 }

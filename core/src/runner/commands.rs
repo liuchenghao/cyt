@@ -94,6 +94,15 @@ pub(super) fn expects_absence(call: &Call) -> bool {
     }
 }
 
+fn check_task_text(i: usize, check: &Call, base_url: &str, field: &str, actual: &str) -> Result<(), StepError> {
+    let name = crate::runner_api::assertion_name(&check.args[0]);
+    let expected = expand_base(check.args.get(1).map_or("", String::as_str), base_url);
+    if !matches!(judge_text(name, &expected, actual), Attempt::Done) {
+        return Err(StepError::Failed(format!("第 {} 条 expect：{field} 不满足 {name}", i + 1)));
+    }
+    Ok(())
+}
+
 pub(super) fn apply_call(
     session: &mut ChromeSession,
     base_url: &str,
@@ -110,6 +119,24 @@ pub(super) fn apply_call(
             use crate::spec::TaskInput;
             let arg = match call.task_input.as_deref() {
                 Some(TaskInput::Static(arg)) => arg.clone(),
+                Some(TaskInput::DomText {queries,normalize,limit,prefix}) => {
+                    let (text, excerpt) = session.task_text(&require_subject(subject)?, queries, *normalize, *limit).map_err(classify)?;
+                    for (i, (_, check)) in call.checks.iter().enumerate() {
+                        check_task_text(i, check, base_url, "元素文本", &text)?;
+                    }
+                    if prefix.len() + excerpt.len() > 1024 * 1024 { return Err(StepError::Failed("task 参数超过 1 MiB".into())); }
+                    Some(json!(format!("{prefix}{excerpt}")))
+                }
+                Some(TaskInput::Locations {first,second,prefix,separator}) => {
+                    let values = session.page_eval(&format!("[location[{}],location[{}]]", json!(first), json!(second))).map_err(classify)?;
+                    let (Some(a), Some(b)) = (values[0].as_str(), values[1].as_str()) else { return Err(StepError::Failed("无法读取 location".into())); };
+                    let first_path = format!("location.{first}");
+                    for (i, (read, check)) in call.checks.iter().enumerate() {
+                        let actual = if matches!(read, crate::spec::CallbackRead::Path(p) if *p == first_path) { a } else { b };
+                        check_task_text(i, check, base_url, "location", actual)?;
+                    }
+                    Some(json!(format!("{prefix}{a}{separator}{b}")))
+                }
                 Some(TaskInput::Snapshot {read, prefix, suffix, field}) => {
                     let snapshot = snapshots::Snapshot::load(session, read, field.as_deref())?;
                     snapshot.check(call, base_url)?;
@@ -125,11 +152,7 @@ pub(super) fn apply_call(
                     // Synchronous assertions run before the enqueued task. Both use the same snapshot.
                     let actual = session.read_page(field).map_err(classify)?;
                     for (i, (_, check)) in call.checks.iter().enumerate() {
-                        let name = crate::runner_api::assertion_name(&check.args[0]);
-                        let expected = expand_base(&check.args[1], base_url);
-                        if !matches!(judge_text(name, &expected, &actual), Attempt::Done) {
-                            return Err(StepError::Failed(format!("第 {} 条 expect：location.{field} 不满足 {name}", i + 1)));
-                        }
+                        check_task_text(i, check, base_url, &format!("location.{field}"), &actual)?;
                     }
                     Some(json!(format!("{prefix}{actual}")))
                 }
@@ -190,7 +213,7 @@ pub(super) fn apply_call(
         }
         "intercept" => {
             session
-                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str), call.route.as_deref())
+                .intercept(&call.args[0], &call.args[1], call.args.get(2).map(String::as_str), &call.route)
                 .map_err(classify)?;
             *subject = None;
             Ok(())

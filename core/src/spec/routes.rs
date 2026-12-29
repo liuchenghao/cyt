@@ -2,29 +2,31 @@
 //! reply from a callback whose other statements cannot be represented.
 use super::*;
 
+mod response;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureSource {
+    Counter,
     Query,
     Body,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QueryFilter {
     pub key: String,
     pub value: String,
+    #[serde(default)]
     pub negative: bool,
+    #[serde(default)]
     pub cast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RouteBinding {
-    Counter(usize),
-    Capture {
-        slot: usize,
-        source: CaptureSource,
-        history: bool,
-        filter: Option<QueryFilter>,
-    },
+pub(crate) struct RouteBinding {
+    pub slot: usize,
+    pub source: CaptureSource,
+    pub history: bool,
+    pub filter: Option<QueryFilter>,
 }
 
 #[derive(Clone)]
@@ -45,7 +47,13 @@ fn taken(env: &Env, name: &str) -> bool {
         || callback::invalid_name(name)
         || matches!(
             name,
-            "String" | "JSON" | "Cypress" | "encodeURIComponent" | "location" | "document"
+            "String"
+                | "JSON"
+                | "Cypress"
+                | "encodeURIComponent"
+                | "location"
+                | "document"
+                | "Array"
         )
 }
 
@@ -104,40 +112,53 @@ impl Cursor<'_> {
         false
     }
 
-    pub(super) fn route_variable(&mut self, env: &mut Env) -> Result<(), String> {
-        self.skip_ws();
-        let slot = self.i;
-        let name = self
-            .read_ident()
-            .ok_or_else(|| self.err("需要拦截变量名"))?;
-        if taken(env, &name) {
-            return Err(self.err("拦截变量不能重名或遮蔽外层声明"));
-        }
-        self.skip_ws();
-        self.expect('=')?;
-        self.skip_ws();
-        let history = self.eat('[');
-        if history {
+    pub(super) fn route_variable(
+        &mut self,
+        env: &mut Env,
+        declaration: &str,
+    ) -> Result<(), String> {
+        loop {
             self.skip_ws();
-            self.expect(']')?;
+            let slot = self.i;
+            let name = self
+                .read_ident()
+                .ok_or_else(|| self.err("需要拦截变量名"))?;
+            if taken(env, &name) {
+                return Err(self.err("拦截变量不能重名或遮蔽外层声明"));
+            }
+            self.skip_ws();
+            self.expect('=')?;
+            self.skip_ws();
+            let history = self.eat('[');
+            if history {
+                self.skip_ws();
+                self.expect(']')?;
+            }
+            let capture = history || self.eat_ident("null");
+            let flag = !capture && self.eat_ident("false");
+            if !capture && !flag {
+                self.expect('0')?;
+            }
+            env.route_vars.insert(
+                name,
+                Variable {
+                    slot,
+                    flag,
+                    capture,
+                    history,
+                    bound: Cell::new(false),
+                },
+            );
+            let mut next = self.clone();
+            next.skip_ws();
+            if !next.eat(',') {
+                return self.callback_separator();
+            }
+            if !next.starts_route_variable(declaration) {
+                return Err(next.err("同组声明只支持独立拦截变量"));
+            }
+            *self = next;
         }
-        let capture = history || self.eat_ident("null");
-        let flag = !capture && self.eat_ident("false");
-        if !capture && !flag {
-            self.expect('0')?;
-        }
-        self.callback_separator()?;
-        env.route_vars.insert(
-            name,
-            Variable {
-                slot,
-                flag,
-                capture,
-                history,
-                bound: Cell::new(false),
-            },
-        );
-        Ok(())
     }
 
     pub(super) fn starts_route_callback(&self) -> bool {
@@ -159,197 +180,96 @@ impl Cursor<'_> {
         Ok(())
     }
 
-    fn response(
+    fn binding(
         &mut self,
-        env: &Env,
         parameter: &str,
-        block: bool,
-    ) -> Result<(Value, bool), String> {
+        var: &Variable,
+        filter: Option<QueryFilter>,
+    ) -> Result<RouteBinding, String> {
         self.skip_ws();
-        let returned = block && self.eat_ident("return");
-        let mark = self.i;
-        self.skip_ws();
-        if returned && self.src[mark..self.i].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
-            return Err(self.err("return 与 reply 必须在同一行"));
-        }
-        if !self.eat_ident(parameter) {
-            return Err(self.err("此请求回调需要官方 Cypress，期望参数自身的 reply"));
-        }
-        self.route_tokens(&[".", "reply", "("])?;
-        let reply = self.parse_js_value(env)?;
-        crate::runner_api::check_response(&reply.to_string()).map_err(|msg| self.err(&msg))?;
-        self.skip_ws();
-        self.expect(')')?;
-        if block {
-            self.callback_separator()?;
-        }
-        self.skip_ws();
-        Ok((reply, returned))
-    }
-
-    fn query_filter(&mut self, env: &Env, parameter: &str) -> Result<QueryFilter, String> {
-        self.route_tokens(&["("])?;
-        let cast = self.eat_ident("String");
-        if cast {
-            if env.bindings.contains_key("String")
-                || env.static_values.contains_key("String")
-                || env.functions.contains_key("String")
-            {
-                return Err(self.err("String 不能被遮蔽"));
+        let source = if var.capture {
+            if var.history {
+                self.route_tokens(&[".", "push", "("])?;
+            } else {
+                self.route_tokens(&["="])?;
             }
-            self.route_tokens(&["("])?;
-        }
-        self.route_tokens(&[parameter, ".", "query", "."])?;
-        let key = self.read_ident().ok_or_else(|| self.err("需要查询字段"))?;
-        if cast {
-            self.route_tokens(&[")"])?;
-        }
-        self.skip_ws();
-        let negative = self.rest().starts_with("!==");
-        self.route_tokens(&[if negative { "!==" } else { "===" }])?;
-        let value = self.parse_quoted_static()?;
-        if cast && value == "undefined" {
-            return Err(self.err("不支持对缺失查询参数的字符串转换"));
-        }
-        self.route_tokens(&[")"])?;
-        Ok(QueryFilter {
-            key,
-            value,
-            negative,
-            cast,
-        })
-    }
-
-    fn conditional_response(
-        &mut self,
-        env: &Env,
-        parameter: &str,
-        filter: QueryFilter,
-    ) -> Result<String, String> {
-        let QueryFilter {
-            key,
-            value,
-            negative,
-            ..
-        } = filter;
-        self.route_tokens(&["{"])?;
-        let (mut yes, mut returned) = self.response(env, parameter, true)?;
-        if !returned && self.eat_ident("return") {
-            self.skip_ws();
-            self.eat(';');
-            returned = true;
-        }
-        self.route_tokens(&["}"])?;
-        let other = self.eat_ident("else");
-        if other {
-            self.route_tokens(&["{"])?;
-        } else if !returned {
-            return Err(self.err("条件 reply 后必须 return 或使用 else"));
-        }
-        let (mut no, _) = self.response(env, parameter, true)?;
-        if other {
-            self.route_tokens(&["}"])?;
-        }
-        if negative {
-            std::mem::swap(&mut yes, &mut no);
-        }
-        let branches = serde_json::json!({"branches":[{"key":key,"value":value,"reply":yes},{"default":true,"reply":no}]});
-        Ok(format!("\u{7}{branches}"))
-    }
-
-    pub(super) fn task_route(
-        &mut self,
-        env: &Env,
-    ) -> Result<(String, Option<RouteBinding>), String> {
-        let parameter = self.arrow_parameter()?;
-        if taken(env, &parameter) {
-            return Err(self.err("请求参数不能遮蔽外层声明"));
-        }
-        let block = self.eat('{');
-        self.skip_ws();
-        let mut binding = None;
-        let mut condition = None;
-        if block {
-            if self.eat_ident("if") {
-                condition = Some(self.query_filter(env, &parameter)?);
-            }
-            let mut probe = self.clone();
-            let guarded_block = condition.is_some() && probe.eat('{');
-            probe.skip_ws();
-            if let Some(var) = probe
-                .read_ident()
-                .and_then(|name| env.route_vars.get(&name))
-            {
-                *self = probe;
+            self.route_tokens(&[parameter, "."])?;
+            let source = if self.eat_ident("query") {
+                CaptureSource::Query
+            } else if self.eat_ident("body") {
+                CaptureSource::Body
+            } else {
+                return Err(self.err("请求采集只支持 req.query 或 req.body"));
+            };
+            if var.history {
                 self.skip_ws();
-                if var.capture {
-                    if var.history {
-                        self.route_tokens(&[".", "push", "("])?;
-                    } else {
-                        self.route_tokens(&["="])?;
-                    }
-                    self.route_tokens(&[&parameter, "."])?;
-                    let source = if self.eat_ident("query") {
-                        CaptureSource::Query
-                    } else if self.eat_ident("body") {
-                        CaptureSource::Body
-                    } else {
-                        return Err(self.err("请求采集只支持 req.query 或 req.body"));
-                    };
-                    if var.history {
-                        self.skip_ws();
-                        self.expect(')')?;
-                    }
-                    binding = Some(RouteBinding::Capture {
-                        slot: var.slot,
-                        source,
-                        history: var.history,
-                        filter: condition.take(),
-                    });
-                } else if condition.is_some() {
-                    return Err(self.err("暂不支持条件计数"));
-                } else if var.flag {
-                    self.expect('=')?;
-                    self.skip_ws();
-                    self.expect_str("true")?;
-                } else if self.rest().starts_with("+=") {
-                    self.expect_str("+=")?;
-                    self.skip_ws();
-                    self.expect('1')?;
-                } else {
-                    self.expect_str("++")?;
-                }
-                self.callback_separator()?;
-                self.skip_ws();
-                if guarded_block {
-                    self.route_tokens(&["}"])?;
-                }
-                if var.bound.replace(true) {
-                    return Err(self.err("每个局部变量只能绑定一条拦截"));
-                }
-                if !var.capture {
-                    binding = Some(RouteBinding::Counter(var.slot));
-                }
-                if self.eat_ident("if") {
-                    condition = Some(self.query_filter(env, &parameter)?);
-                }
+                self.expect(')')?;
             }
-        }
-        let raw = if let Some(filter) = condition {
-            self.conditional_response(env, &parameter, filter)?
+            source
         } else {
-            self.response(env, &parameter, block)?.0.to_string()
+            if var.flag {
+                self.expect('=')?;
+                self.skip_ws();
+                self.expect_str("true")?;
+            } else if self.rest().starts_with("+=") {
+                self.expect_str("+=")?;
+                self.skip_ws();
+                self.expect('1')?;
+            } else {
+                self.expect_str("++")?;
+            }
+            CaptureSource::Counter
         };
-        if block {
-            self.expect('}')?;
+        self.callback_separator()?;
+        self.skip_ws();
+        if var.bound.replace(true) {
+            return Err(self.err("每个局部变量只能绑定一次"));
         }
-        Ok((raw, binding))
+        Ok(RouteBinding {
+            slot: var.slot,
+            source,
+            history: var.history,
+            filter,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_routes_require_bounded_data_and_complete_branches() {
+        let src = r#"const R = (id, label='01') => ({id, label, type:'4'})
+            it('x',()=>{ cy.intercept('GET','/rows', r=>{
+                const page = String(r.query.page)
+                const prefix = 'row'
+                const rows = Array.from({length:2}, (_,i)=>R(i+1,prefix+i))
+                if (page === '1') {return r.reply({body:rows})}
+                else if (page === '2') {return r.reply({body:R(3)})}
+                r.reply({body:[]})
+            }) })"#;
+        parse_with_tasks(src).unwrap();
+        assert!(parse_run(src).is_err());
+        assert!(parse_proposal(src).is_err());
+        for (from, to) in [
+            ("length:2", "length:1001"),
+            ("length:2", "length:page"),
+            ("(_,i)=>R(i+1,prefix+i)", "(_,page)=>R(page)"),
+            ("(_,i)=>R(i+1,prefix+i)", "(_,r)=>R(r)"),
+            ("R(i+1,prefix+i)", "R(i+1,run())"),
+            ("label='01'", "label=`${run()}`"),
+            ("return r.reply({body:rows})", "r.reply({body:rows})"),
+            ("r.reply({body:[]})", "r.reply({body:[]});doMore()"),
+            ("r.reply({body:[]})", ""),
+        ] {
+            assert!(parse_with_tasks(&src.replace(from, to)).is_err(), "{from} -> {to}");
+        }
+        for expr in ["v.location.pathname", "JSON.stringify(v)", "v.text()"] {
+            let src = format!("it('x',()=>{{cy.get('p').then(v=>{{cy.task('log','text='+{expr})}})}})");
+            assert!(parse_with_tasks(&src).is_err(), "{expr}");
+        }
+    }
 
     #[test]
     fn request_captures_are_local_and_require_complete_callbacks() {

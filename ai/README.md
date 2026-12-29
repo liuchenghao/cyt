@@ -324,16 +324,23 @@ Handlers share state for one run and can return promises. Pass one static JSON v
 omit it; return JSON (up to 1 MiB), including explicit `null` for no result. The command
 `timeout` overrides `taskTimeout` (default 60 s). A timeout or stop closes the process;
 the transport never resends a task. Plugin output goes to stderr, outside the result stream.
-The parser also recognizes a single queued task using a string prefix plus a location
-field or cookie presence. Synchronous location checks use the same snapshot before dispatch.
-This mode also accepts a restricted `intercept` arrow handler: `req.reply` with a static
-response or two responses selected by a single query field (`===` or `!==` a string).
-An unconditional `n++`, `n += 1` or `seen = true` before the reply binds a local zero
-counter or false flag to that route. A zero-parameter `then` can assert the observed value
-once, with or without a queued log task. Consuming an alias does not reset its count.
-Alternatively a route can assign `req.query` or `req.body` to a local initialized to
+The parser also recognizes a single queued task using a string prefix plus one or two
+location fields or cookie presence. A DOM `then` can read a `.text()` local, optionally
+normalize whitespace with `.replace(/\s+/g,' ').trim()`, and log `JSON.stringify(t)` or
+`JSON.stringify(t.slice(0,N))`. Synchronous checks use the full text from the same read.
+Restricted `intercept` handlers can reply by ordered `if` / `else if` branches with a
+default response, or set a local with a query ternary immediately before `req.reply`.
+Each condition compares a query field or its `String` conversion with a string using
+`===` or `!==`. Static rows may use a simple object factory and a fixed-length
+`Array.from` (up to 1,000 rows and 1 MiB). General JavaScript is not evaluated.
+Multiple local counters (`n++`, `n += 1`), flags (`seen = true`) and captures can bind
+to one route. Without a reply, the handler only observes the original request.
+Read counts inside a zero-parameter `then`; direct top-level task concatenation uses
+the initial value at queue construction. Consuming an alias does not reset its count.
+A route can assign `req.query` or `req.body` to a local initialized to
 `null`, or push it into a local empty array. An optional query condition filters the
-capture only. Requests are recorded at start, independently of response order or `wait`.
+individual capture or counter, not the `.all` total. Requests are recorded at start,
+independently of response order or `wait`.
 A history holds up to 64 entries and 1 MiB; overflow and unreadable request bodies fail
 the read. A single callback can check fields and constant indices of one capture and
 pass a prefixed `JSON.stringify` result to a task. `window().then` also supports a

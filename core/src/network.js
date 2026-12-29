@@ -36,7 +36,11 @@ function installNetwork(routes) {
       if (route.captureUrl) event.url = text(url.href)
       if (route.captureBody) event.requestBody = text(body)
       emit(event)
-      const stub = route.mock && (route.branches.find(b => url.searchParams.get(b.key) === b.value) || route)
+      const stub = route.mock && (route.branches.find(({ filter }) => {
+        const values = url.searchParams.getAll(filter.key)
+        const actual = !values.length ? undefined : values.length === 1 ? values[0] : values
+        return ((filter.cast ? String(actual) : actual) === filter.value) !== filter.negative
+      }) || route)
       return {
         stub,
         finish(status, requestBody, responseBody) {

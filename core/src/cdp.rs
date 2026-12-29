@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use crate::spec::{CaptureSource, RouteBinding};
+use crate::spec::{CaptureSource, QueryFilter, RouteBinding};
 
 mod capture;
 
@@ -158,17 +158,14 @@ impl Subject {
 #[derive(Debug, Clone)]
 struct RouteBranch {
     delay: u64,
-    key: String,
-    value: String,
+    filter: QueryFilter,
     status: u16,
     body: String,
 }
 
 struct Route {
     id: u64,
-    binding: Option<RouteBinding>,
-    captured: Result<Value, &'static str>,
-    capture_bytes: usize,
+    bindings: Vec<capture::Capture>,
     mock: bool,
     method: String,
     pattern: String,
@@ -184,64 +181,14 @@ struct Route {
     branches: Vec<RouteBranch>,
 }
 
-/// 从 URL 里取 query 参数值（不依赖完整 URL 解析，容忍相对/绝对地址）。
-fn query_param(url: &str, key: &str) -> Option<String> {
-    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == key {
-            return Some(percent_decode(v));
+fn resolve_route_body(route: &Route, url: &str) -> Result<(u16, String), String> {
+    if !route.branches.is_empty() {
+        let fields = capture::query(Some(url))?;
+        if let Some(branch) = route.branches.iter().find(|b| b.filter.matches(&fields)) {
+            return Ok((branch.status, branch.body.clone()));
         }
     }
-    None
-}
-
-/// 最小 percent-decode（+ 转空格、%XX 十六进制），足够还原 `String(req.query.k)` 比较值。
-fn percent_decode(v: &str) -> String {
-    let bytes = v.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                match u8::from_str_radix(hex, 16) {
-                    Ok(byte) => {
-                        out.push(byte);
-                        i += 3;
-                    }
-                    Err(_) => {
-                        out.push(bytes[i]);
-                        i += 1;
-                    }
-                }
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-/// 按请求 URL 的 query 选定分支；无匹配分支时用 Route 自身的 status/body（默认）。
-fn resolve_route_body(route: &Route, url: &str) -> (u16, String) {
-    if route.branches.is_empty() {
-        return (route.status, route.body.clone());
-    }
-    for branch in &route.branches {
-        if let Some(actual) = query_param(url, &branch.key) {
-            if actual == branch.value {
-                return (branch.status, branch.body.clone());
-            }
-        }
-    }
-    (route.status, route.body.clone())
+    Ok((route.status, route.body.clone()))
 }
 
 impl Route {
@@ -594,6 +541,20 @@ impl ChromeSession {
         serde_json::from_value(value).map_err(|err| format!("无法确认整组查询结果：{err}"))
     }
 
+    pub(crate) fn task_text(&mut self, subject:&Subject, queries:&[crate::spec::CallbackQuery], normalize:bool, limit:Option<u32>) -> Result<(String,String),String> {
+        let queries = serde_json::to_string(queries).map_err(|err|err.to_string())?;
+        let limit = limit.map_or_else(|| "undefined".into(), |n| n.to_string());
+        let body = format!(r#"
+            const selected = {queries}.reduce((nodes, op) => op.op === 'first'
+              ? nodes.slice(0,1) : traverse(nodes, {{op:'find',sel:op.selector}}), nodes)
+            const raw = readState(selected, spec.attr).collectionText
+            const text = {normalize} ? raw.replace(/\s+/g, ' ').trim() : raw
+            return [text, JSON.stringify(text.slice(0,{limit}))]
+        "#);
+        let value=self.eval(&dom_script(subject,&body)?)?;
+        serde_json::from_value(value).map_err(|_|"无法读取元素文本".into())
+    }
+
     pub(crate) fn act(
         &mut self, subject: &Subject, action: &Value, previous: Option<[f64; 2]>,
     ) -> Result<ActionResult, String> {
@@ -814,18 +775,17 @@ impl ChromeSession {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>, binding: Option<&RouteBinding>) -> Result<(), String> {
+    pub(crate) fn intercept(&mut self, method: &str, pattern: &str, raw: Option<&str>, bindings: &[RouteBinding]) -> Result<(), String> {
         // Retain native interception for resources outside fetch/XHR. A listener
         // alone never enables interception or supplies a synthetic response.
         if raw.is_some() && self.script.is_none() && self.native_stubs.is_none() {
             self.enable_native_stubs()?;
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let (status, body, delay, branches) = split_stub_branches(raw.unwrap_or_default());
+        let (status, body, delay, branches) = split_stub_branches(raw.unwrap_or_default())?;
         self.routes.push(Route {
-            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(), binding: binding.cloned(),
-            captured: Ok(if matches!(binding, Some(RouteBinding::Capture { history: true, .. })) { json!([]) } else { Value::Null }),
-            capture_bytes: 2,
+            id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(),
+            bindings: bindings.iter().map(capture::Capture::new).collect(),
             method: method.to_ascii_uppercase(), pattern: pattern.to_string(),
             status, body, delay, branches, alias: String::new(), hits: 0,
             completed: VecDeque::new(), overflow: false,
@@ -877,16 +837,15 @@ impl ChromeSession {
                         "body": route.body,
                         "id": route.id,
                         "mock": route.mock,
-                        "captureUrl": matches!(route.binding, Some(RouteBinding::Capture { source: CaptureSource::Query, .. } | RouteBinding::Capture { filter: Some(_), .. })),
-                        "captureBody": matches!(route.binding, Some(RouteBinding::Capture { source: CaptureSource::Body, .. })),
+                        "captureUrl": route.bindings.iter().any(capture::Capture::needs_url),
+                        "captureBody": route.bindings.iter().any(capture::Capture::needs_body),
                         "delay": route.delay,
                         // query 条件分支也下发给 WebView 的 JS 拦截，
                         // 否则 WebView 模式仍返回静态默认 body（survey 数据丢失）。
                         "branches": route.branches.iter().map(|b| {
                             json!({
                                 "delay": b.delay,
-                                "key": b.key,
-                                "value": b.value,
+                                "filter": b.filter,
                                 "status": b.status,
                                 "body": b.body,
                             })
@@ -963,12 +922,12 @@ impl ChromeSession {
             self.absorb_hits()?;
             String::new()
         };
-        self.routes.iter().rev().find(|route| route.binding == Some(RouteBinding::Counter(slot)))
-            .map(|route| (route.hits, location)).ok_or_else(|| "计数变量没有对应的拦截".into())
+        let count = self.bound_value(slot)?.as_u64().ok_or("拦截计数类型无效")?;
+        Ok((count as u32, location))
     }
 
     pub(crate) fn flush_bindings(&mut self) -> Result<(), String> {
-        if self.routes.iter().any(|r| r.binding.is_some()) { self.absorb_hits()?; }
+        if self.routes.iter().any(|r| !r.bindings.is_empty()) { self.absorb_hits()?; }
         Ok(())
     }
 
@@ -1097,11 +1056,11 @@ impl ChromeSession {
             .and_then(|item| item["value"].as_str()).map(str::to_owned))
     }
 
-    fn native_response(&mut self, method: String, url: String, request_body: Option<String>) -> Option<(u16, String)> {
-        let route = self.routes.iter_mut().rev()
-            .find(|r| method.eq_ignore_ascii_case(&r.method) && url_matches(&r.pattern, &url))?;
-        if !route.mock { return None; }
-        let (status, body) = resolve_route_body(route, &url);
+    fn native_response(&mut self, method: String, url: String, request_body: Option<String>) -> Result<Option<(u16, String)>, String> {
+        let Some(route) = self.routes.iter_mut().rev()
+            .find(|r| method.eq_ignore_ascii_case(&r.method) && url_matches(&r.pattern, &url)) else { return Ok(None); };
+        if !route.mock { return Ok(None); }
+        let (status, body) = resolve_route_body(route, &url)?;
         let encoded = b64(body.as_bytes());
         route.started(Some(&url), request_body.as_deref());
         route.complete(Exchange {
@@ -1109,7 +1068,7 @@ impl ChromeSession {
             request_body: request_body.filter(|s| s.len() <= 1024 * 1024),
             response_body: (body.len() <= 1024 * 1024).then_some(body),
         });
-        Some((status, encoded))
+        Ok(Some((status, encoded)))
     }
 
     fn answer_paused(&mut self, event: &Value) -> Result<(), String> {
@@ -1130,7 +1089,7 @@ impl ChromeSession {
             .to_string();
         let posted = event.pointer("/params/request/postData").and_then(Value::as_str)
             .or_else(|| (event.pointer("/params/request/hasPostData") != Some(&Value::Bool(true))).then_some(""));
-        let prepared = self.native_response(method, url, posted.map(str::to_owned));
+        let prepared = self.native_response(method, url, posted.map(str::to_owned))?;
         if let Some((status, body)) = prepared {
             let id = self.send_only(
                 "Fetch.fulfillRequest",
@@ -1274,7 +1233,7 @@ impl ChromeSession {
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
-        let prepared = self.native_response(method, url, None);
+        let prepared = self.native_response(method, url, None)?;
         if let Some((status, body)) = prepared {
             let id = self.send_only(
                 "network.provideResponse",
@@ -1459,41 +1418,29 @@ fn split_stub(raw: &str) -> (u16, String, u64) {
 
 /// 解析拦截响应体。若带条件哨兵 `\u{7}`（来自 `if (String(req.query.k)==='V') reply(A) … reply(B)`），
 /// 展开为默认 status/body + query 条件分支；否则等同 `split_stub`（branches 为空，行为不变）。
-fn split_stub_branches(raw: &str) -> (u16, String, u64, Vec<RouteBranch>) {
+fn split_stub_branches(raw: &str) -> Result<(u16, String, u64, Vec<RouteBranch>), String> {
     let Some(rest) = raw.strip_prefix('\u{7}') else {
         let (status, body, delay) = split_stub(raw);
-        return (status, body, delay, Vec::new());
+        return Ok((status, body, delay, Vec::new()));
     };
-    let Ok(value) = serde_json::from_str::<Value>(rest) else {
-        let (status, body, delay) = split_stub(raw);
-        return (status, body, delay, Vec::new());
-    };
-    let Some(branches) = value.get("branches").and_then(|item| item.as_array()) else {
-        let (status, body, delay) = split_stub(raw);
-        return (status, body, delay, Vec::new());
-    };
+    let value: Value = serde_json::from_str(rest).map_err(|_| "拦截分支数据无效")?;
+    let branches = value["branches"].as_array().ok_or("缺少拦截分支")?;
     let mut route_branches: Vec<RouteBranch> = Vec::new();
     let mut default: Option<(u16, String, u64)> = None;
     for item in branches {
-        let Some(reply) = item.get("reply") else {
-            continue;
-        };
+        let reply = item.get("reply").ok_or("拦截分支缺少响应")?;
         let reply_raw = reply.to_string();
         let (status, body, delay) = split_stub(&reply_raw);
-        let key = item.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let bvalue = item.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let is_default = item.get("default").and_then(|v| v.as_bool()).unwrap_or(false) || key.is_empty();
-        if is_default {
-            // 默认分支：填 Route 自身的 status/body（无匹配分支时用）
-            if default.is_none() {
-                default = Some((status, body, delay));
-            }
+        if item["default"] == true {
+            if default.is_some() { return Err("拦截分支包含多个默认响应".into()); }
+            default = Some((status, body, delay));
         } else {
-            route_branches.push(RouteBranch { key, value: bvalue, status, body, delay });
+            let filter = serde_json::from_value(item.clone()).map_err(|_| "查询分支条件无效")?;
+            route_branches.push(RouteBranch { filter, status, body, delay });
         }
     }
-    let (status, body, delay) = default.unwrap_or_else(|| split_stub(raw));
-    (status, body, delay, route_branches)
+    let (status, body, delay) = default.ok_or("拦截分支缺少默认响应")?;
+    Ok((status, body, delay, route_branches))
 }
 
 fn split_text_pattern(raw: String) -> (String, bool) {

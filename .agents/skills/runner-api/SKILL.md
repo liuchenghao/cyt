@@ -23,10 +23,14 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 仅审阅已有磁盘规格时，可标注「需 Rust + Node」：用户需在桌面显式选择可信项目，不支持会话覆盖。首次调用任务才加载项目配置，`e2e.setupNodeEvents` 只注册 `task`。支持 `cy.task('名称'[, 静态 JSON[, {timeout: 毫秒}]])`，结果为 JSON，可接 `its` 和断言；无返回内容须返回 `null`。回调内只接受单个任务，参数可为静态前缀拼接 `window` 参数的 `location.pathname/href/search/hash/origin` 或 `getCookie` 参数的 `(c !== null)`。
 
-该模式还支持 `intercept` 第三参为单参数箭头函数，调用 `req.reply({body, statusCode?, delay?})`。支持按单个 `req.query.key` 或 `String(req.query.key)` 与静态字符串做 `===`、`!==` 比较，两条分支均须明确响应（带花括号的 `if/else` 或命中后 `return` 加默认响应）。每条路由可在响应前更新一个局部变量，每个变量只绑定一条路由：
+该模式还支持 `intercept` 第三参为单参数箭头函数，调用 `req.reply({body, statusCode?, delay?})`。每个条件可按单个 `req.query.key` 或 `String(req.query.key)`（可取局部别名）与静态字符串做 `===`、`!==` 比较。按顺序匹配带花括号的 `if/else if/else` 或提前 `return` 加默认响应。局部三元选择如 `const rows=page==='1'?data:[]` 后须紧跟响应，可引用 `rows` 和 `rows.length`。支持静态对象工厂及 `Array.from({length:3},(_,i)=>Row(i+1,'k'+i))`，长度上限 1000，展开结果上限 1 MiB。不能按请求参数动态计算长度。
+
+每条路由在响应前可更新多个独立局部变量，每个变量只绑定一次，允许按上述条件筛选更新；`.all` 仍统计全部命中。仅更新计数或采集、没有 `reply` 的回调只监听，不提供模拟响应。例如 `()=>{n++}` 保留真实请求。直接 `cy.task('log','次数='+n)` 在排队时读到初值，不能作为实际命中证据。
 
 - 计数或标志：`let n=0` 配 `n++`/`n+=1` 或 `let seen=false` 配 `seen=true`。用 `cy.then(()=>{expect(n).to.eq(1)})` 读取一次，也可在同一块用 `cy.task('log','次数='+n)`，或在 `window().then` 中继续拼接静态文本和一个 location 字段。
-- 请求采集：`let q=null` 配 `q=req.query` 或 `q=req.body`；`const seen=[]` 配 `seen.push(req.query)` 或 `seen.push(req.body)`。可用上述单字段条件过滤采集，所有请求仍须响应。按发起顺序保留，`wait` 不消费采集结果；历史最多 64 条、合计 1 MiB。请求体限可同步读取的文本或 JSON。`cy.then` 可检查同一变量的字段与固定下标，例如 `expect(seen[0].page).to.eq('1')`；允许同根短路 `q && q.name`，任务可拼接 `JSON.stringify(q)` 或该变量的字段。未命中时直接取 `q.name` 会失败，不能据此断言字段缺失。
+- 请求采集：`let q=null` 配 `q=req.query` 或 `q=req.body`；`const seen=[]` 配 `seen.push(req.query)` 或 `seen.push(req.body)`。按发起顺序保留，`wait` 不消费采集结果；历史最多 64 条、合计 1 MiB。请求体限可同步读取的文本或 JSON。`cy.then` 可检查同一变量的字段与固定下标，例如 `expect(seen[0].page).to.eq('1')`；允许同根短路 `q && q.name`，任务可拼接 `JSON.stringify(q)` 或该变量的字段。未命中时直接取 `q.name` 会失败，不能据此断言字段缺失。
+
+磁盘规格的元素 `then` 可取 `const t=el.find('tbody').first().text()`，可追加 `.replace(/\s+/g,' ').trim()`，再用 `cy.task('log','摘要='+JSON.stringify(t.slice(0,80)))`。截取只用于任务，`expect(t)` 检查同次读取的完整文本。窗口任务可用静态文本拼接两个 location 字段（如 pathname 与 hash）。
 
 磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')`。每次只读一种来源和可选的一个 location 字段。任务仅可拼接正文长度（location 后追加静态前缀与 `t.length`）或存在性 `(v !== null)`。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
 

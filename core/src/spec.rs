@@ -1,6 +1,6 @@
 mod callback;
 mod routes;
-pub(crate) use routes::{RouteBinding, CaptureSource};
+pub(crate) use routes::{RouteBinding, CaptureSource, QueryFilter};
 pub(crate) mod config;
 use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
@@ -22,12 +22,14 @@ pub(crate) struct Call {
     pub expected_scalar: Option<Value>,
     pub checks: Vec<(CallbackRead, Call)>,
     pub task_input: Option<Box<TaskInput>>,
-    pub route: Option<Box<RouteBinding>>,
+    pub route: Vec<RouteBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskInput {
     Static(Option<Value>),
+    DomText { queries: Vec<CallbackQuery>, normalize: bool, limit: Option<u32>, prefix: String },
+    Locations { first: String, second: String, prefix: String, separator: String },
     Location { prefix: String, field: String },
     Route { slot: usize, name: String, flag: bool, prefix: String, suffix: String, field: Option<String> },
     Snapshot { read: SnapshotRead, prefix: String, suffix: String, field: Option<String> },
@@ -65,7 +67,7 @@ impl SnapshotRead {
 pub(crate) enum CallbackQuery { Find(String), First }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallbackField { Elements, Length, Text }
+pub(crate) enum CallbackField { Elements, Length, Text, NormalizedText }
 
 impl Call {
     pub(crate) fn label(&self) -> String {
@@ -74,6 +76,7 @@ impl Call {
             for (read, check) in &self.checks {
                 if let CallbackRead::Path(path) | CallbackRead::Counter(path) = read { label.push_str(&format!("; {path} {}", check.label())); }
                 if let CallbackRead::Snapshot(value) = read { label.push_str(&format!("; {} {}", value.label(), check.label())); }
+                if let CallbackRead::Dom { .. } = read { label.push_str(&format!("; text() {}", check.label())); }
             }
             return label;
         }
@@ -95,6 +98,7 @@ impl Call {
                             CallbackField::Elements => "",
                             CallbackField::Length => ".length",
                             CallbackField::Text => ".text()",
+                            CallbackField::NormalizedText => ".text().replace(/\\s+/g, ' ').trim()",
                         });
                         path
                     }
@@ -146,6 +150,7 @@ struct Ctx {
 #[derive(Clone)]
 struct Param {
     name: String,
+    quoted: bool,
     default: Option<String>,
 }
 
@@ -161,10 +166,13 @@ struct Function {
 enum FactoryValue {
     Param(String),
     Literal(String),
+    Quoted(String),
 }
 
 #[derive(Clone)]
 struct Factory {
+    array: bool,
+    defaults: HashMap<String, Value>,
     params: Vec<String>,
     fields: Vec<(String, FactoryValue)>,
 }
@@ -565,6 +573,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn call_factory(&mut self, env: &Env, factory: &Factory) -> Result<String, String> {
+        if env.mode == Mode::Tasks { return self.task_factory(env, factory); }
         self.skip_ws();
         self.expect('(')?;
         let mut args = Vec::new();
@@ -594,7 +603,7 @@ impl<'a> Cursor<'a> {
         for (field, source) in &factory.fields {
             let resolved = match source {
                 FactoryValue::Param(param_name) => bound.get(param_name).cloned(),
-                FactoryValue::Literal(literal) => Some(literal.clone()),
+                FactoryValue::Literal(literal) | FactoryValue::Quoted(literal) => Some(literal.clone()),
             };
             if let Some(resolved) = resolved {
                 map.insert(field.clone(), json_literal(&resolved));
@@ -685,8 +694,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn apply_repeat(&mut self, value: String) -> Result<String, String> {
+        let mark = self.i;
         self.skip_ws();
         if !self.rest().starts_with(".repeat") {
+            self.i = mark;
             return Ok(value);
         }
         self.i += ".repeat".len();
@@ -883,7 +894,7 @@ impl<'a> Cursor<'a> {
                 self.i += ".length".len();
                 value = match value {
                     Value::Array(items) => Value::from(items.len() as i64),
-                    Value::String(text) => Value::from(text.chars().count() as i64),
+                    Value::String(text) => Value::from(text.encode_utf16().count() as i64),
                     _ => return Err(self.err("值没有长度")),
                 };
                 continue;
@@ -1229,7 +1240,7 @@ impl<'a> Cursor<'a> {
                 env.static_values.insert(name, value);
             } else if self.peek() == Some('(') && self.looks_like_arrow() {
                 if env.mode == Mode::Proposal { return Err(self.err("自动化草案不支持函数初始化器")); }
-                if let Some(factory) = self.parse_factory()? {
+                if let Some(factory) = self.parse_factory(env.mode == Mode::Tasks)? {
                     env.factories.insert(name, factory);
                 } else {
                     self.skip_expression()?;
@@ -1315,9 +1326,10 @@ impl<'a> Cursor<'a> {
         body.contains("reply")
     }
 
-    fn parse_factory(&mut self) -> Result<Option<Factory>, String> {
+    fn parse_factory(&mut self, strict: bool) -> Result<Option<Factory>, String> {
         let mark = self.i;
-        let params = self.parse_params()?;
+        let params = self.parse_params(strict)?;
+        let mut defaults = HashMap::new();
         self.skip_ws();
         if !self.rest().starts_with("=>") {
             self.i = mark;
@@ -1325,24 +1337,39 @@ impl<'a> Cursor<'a> {
         }
         self.i += 2;
         self.skip_ws();
-        if self.peek() != Some('(') {
+        let array = strict && self.peek() == Some('[');
+        if !array && self.peek() != Some('(') {
             self.i = mark;
             return Ok(None);
         }
         self.bump();
         self.skip_ws();
+        if array && self.peek() != Some('{') { self.i = mark; return Ok(None); }
         let (start, end) = self.capture_balanced('{', '}')?;
         self.skip_ws();
-        if self.peek() == Some(')') {
+        if self.peek() == Some(if array { ']' } else { ')' }) {
             self.bump();
         } else {
             self.i = mark;
             return Ok(None);
         }
         let body = &self.src[start..end];
-        let fields = parse_object_fields(body)?;
+        let fields = parse_object_fields(body, strict)?;
         let names: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
-        Ok(Some(Factory { params: names, fields }))
+        if strict {
+            if names.iter().enumerate().any(|(i,name)| callback::invalid_name(name) || names[..i].contains(name)) {
+                return Err(self.err("工厂参数不能重复或使用保留字"));
+            }
+            for param in &params {
+                if let Some(text) = &param.default {
+                    let value = if param.quoted { Value::String(text.clone()) } else {
+                        serde_json::from_str(text).map_err(|_|self.err("工厂默认值需要静态标量"))?
+                    };
+                    defaults.insert(param.name.clone(), value);
+                }
+            }
+        }
+        Ok(Some(Factory { params: names, fields, array, defaults }))
     }
 
     fn finish_binding(&mut self) {
@@ -1436,14 +1463,14 @@ impl<'a> Cursor<'a> {
         self.skip_ws();
         let name = self.read_ident().ok_or_else(|| self.err("期望函数名"))?;
         self.skip_ws();
-        let params = self.parse_params()?;
+        let params = self.parse_params(false)?;
         self.skip_ws();
         let (start, end) = self.capture_balanced('{', '}')?;
         env.functions.insert(name, Function { params, start, end, static_values: env.static_values.clone() });
         Ok(())
     }
 
-    fn parse_params(&mut self) -> Result<Vec<Param>, String> {
+    fn parse_params(&mut self, strict: bool) -> Result<Vec<Param>, String> {
         self.expect('(')?;
         let mut params = Vec::new();
         loop {
@@ -1460,13 +1487,15 @@ impl<'a> Cursor<'a> {
             }
             let name = self.read_ident().ok_or_else(|| self.err("期望参数名"))?;
             self.skip_ws();
+            let mut quoted = false;
             let default = if self.eat('=') {
                 self.skip_ws();
-                Some(self.parse_literal()?)
+                quoted = self.at_string();
+                Some(if strict && quoted { self.parse_quoted_static()? } else { self.parse_literal()? })
             } else {
                 None
             };
-            params.push(Param { name, default });
+            params.push(Param { name, default, quoted });
         }
         Ok(params)
     }
@@ -1614,7 +1643,7 @@ fn parse_commands_with_return(
             "let" | "var" | "function" if env.mode == Mode::Proposal => {
                 return Err(cursor.err("自动化草案只允许静态 const 与直接命令链"));
             }
-            "let" | "const" if env.mode == Mode::Tasks && cursor.starts_route_variable(&ident) => cursor.route_variable(env)?,
+            "let" | "const" if env.mode == Mode::Tasks && cursor.starts_route_variable(&ident) => cursor.route_variable(env, &ident)?,
             "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
@@ -1784,7 +1813,7 @@ impl<'a> Cursor<'a> {
                     let kind = if window && calls.is_empty() { "windowTask" }
                         else if calls.is_empty() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
-                        else { return Err(self.err("回调内的 cy.task 仅支持拦截变量、window 只读快照或 Cookie 存在性")); };
+                        else { "domTask" };
                     calls.push(self.assertion_callback(kind, env)?);
                     window = false;
                     self.skip_ws();
@@ -1909,7 +1938,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_args(&mut self, env: &Env, method: Option<&str>) -> Result<ParsedArgs, String> {
         let mut parsed = ParsedArgs {
-            route: None,
+            route: Vec::new(),
             args: Vec::new(),
             timeout_ms: None,
             force: false,
@@ -1935,8 +1964,11 @@ impl<'a> Cursor<'a> {
             if env.mode == Mode::Tasks && method == Some("intercept") && parsed.args.len() == 2
                 && self.starts_route_callback() {
                 let (response, binding) = self.task_route(env)?;
-                parsed.args.push(response);
-                parsed.route = binding.map(Box::new);
+                if let Some(response) = response { parsed.args.push(response); }
+                parsed.route = binding;
+                self.skip_ws();
+                if self.eat(',') { self.skip_ws(); }
+                if self.peek() != Some(')') { return Err(self.err("拦截回调必须是最后一个参数")); }
                 continue;
             }
             if method == Some("wrap") && parsed.args.is_empty() {
@@ -1994,7 +2026,7 @@ impl<'a> Cursor<'a> {
 }
 
 struct ParsedArgs {
-    route: Option<Box<RouteBinding>>,
+    route: Vec<RouteBinding>,
     args: Vec<String>,
     timeout_ms: Option<u64>,
     force: bool,
@@ -2137,7 +2169,7 @@ fn chai_string(chunk: &str, name: &str) -> Option<String> {
 
 fn plain_call(method: &str, args: Vec<String>) -> Call {
     Call {
-        route: None,
+        route: Vec::new(),
         method: method.into(),
         args,
         timeout_ms: None,
@@ -2789,6 +2821,7 @@ impl<'a> Loose<'a> {
         for (field, source) in &factory.fields {
             let value = match source {
                 FactoryValue::Literal(text) => json_literal(text),
+                FactoryValue::Quoted(text) => Value::String(text.clone()),
                 FactoryValue::Param(param) => factory
                     .params
                     .iter()
@@ -3141,7 +3174,7 @@ fn richer_value(yes: Value, no: Value) -> Value {
     }
 }
 
-fn parse_object_fields(body: &str) -> Result<Vec<(String, FactoryValue)>, String> {
+fn parse_object_fields(body: &str, strict: bool) -> Result<Vec<(String, FactoryValue)>, String> {
     let mut cursor = Cursor {
         src: body,
         i: 0,
@@ -3159,6 +3192,8 @@ fn parse_object_fields(body: &str) -> Result<Vec<(String, FactoryValue)>, String
             cursor.skip_ws();
             let value = if cursor.peek().is_some_and(|ch| ch == '-' || ch.is_ascii_digit()) {
                 FactoryValue::Literal(cursor.parse_number()?)
+            } else if strict && cursor.at_string() {
+                FactoryValue::Quoted(cursor.parse_quoted_static()?)
             } else if cursor.at_string() {
                 FactoryValue::Literal(cursor.parse_string()?)
             } else if cursor.eat_ident("true") {
@@ -3182,6 +3217,7 @@ fn parse_object_fields(body: &str) -> Result<Vec<(String, FactoryValue)>, String
         }
         break;
     }
+    if strict && cursor.i != cursor.end {return Err(cursor.err("工厂字段只支持静态标量或参数"));}
     Ok(fields)
 }
 

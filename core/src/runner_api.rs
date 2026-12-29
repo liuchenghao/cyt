@@ -195,7 +195,11 @@ fn next_subject(
     if !proposal {
         match method {
             "task" | "routeCheck" => {
-                let required = if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::CookiePresent { .. })) { "cookie" } else { "none" };
+                let required = match call.task_input.as_deref() {
+                    Some(crate::spec::TaskInput::CookiePresent { .. }) => "cookie",
+                    Some(crate::spec::TaskInput::DomText { .. }) => "element",
+                    _ => "none",
+                };
                 if subject != required { return Err(format!("task 需要 {required}，当前为 {subject}")); }
                 for (read, check) in &call.checks {
                     if matches!(read, CallbackRead::Snapshot(_)) {
@@ -246,6 +250,7 @@ fn next_subject(
                 CallbackRead::Dom { field, .. } if subject == "element" => match field {
                     CallbackField::Elements => "element",
                     CallbackField::Length => "number",
+                    CallbackField::NormalizedText => return Err("规范化文本只用于元素日志回调".into()),
                     CallbackField::Text => {
                         if !matches!(assertion_name(&check.args[0]), "eq" | "not.eq" | "contain" | "include"
                             | "not.contain" | "not.include" | "be.empty" | "not.be.empty" | "match") {
