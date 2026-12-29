@@ -188,19 +188,98 @@ fn dom_kind(field: CallbackField, check: &Call) -> Result<&'static str, String> 
     let op = assertion_name(&check.args[0]);
     match field {
         CallbackField::Elements => Ok("element"),
-        CallbackField::Length => {
-            if !check.expected_scalar.as_ref().is_some_and(Value::is_i64) { return Err("数量断言需要整数".into()); }
+        CallbackField::Length | CallbackField::TextLength => {
+            if !check.expected_scalar.as_ref().is_some_and(Value::is_i64) {
+                return Err("数量断言需要整数".into());
+            }
             Ok("number")
         }
-        CallbackField::Displayed => {
-            if !matches!(op, "eq" | "not.eq") || !check.expected_scalar.as_ref().is_some_and(Value::is_boolean) {
+        CallbackField::Displayed | CallbackField::Present | CallbackField::Boolean => {
+            if !matches!(op, "eq" | "not.eq")
+                || !check
+                    .expected_scalar
+                    .as_ref()
+                    .is_some_and(Value::is_boolean)
+            {
                 return Err("display 判断需要布尔值等式断言".into());
             }
             Ok("json")
         }
+        CallbackField::Node | CallbackField::NullableNode => {
+            if check.args.len() != 1
+                || !matches!(
+                    (field, op),
+                    (CallbackField::Node, "be.undefined" | "not.be.undefined")
+                        | (CallbackField::NullableNode, "be.null" | "not.be.null")
+                )
+            {
+                return Err("节点只支持对应的 null 或 undefined 判断".into());
+            }
+            Ok("checked")
+        }
+        CallbackField::Rows | CallbackField::Strings => {
+            if check.args.len() != 2 {
+                return Err("集合断言需要一个参数".into());
+            }
+            match op {
+                "have.length" if check.expected_scalar.as_ref().is_some_and(Value::is_u64) => {
+                    Ok("checked")
+                }
+                "deep.equal" | "have.members"
+                    if field == CallbackField::Strings
+                        && check.expected_scalar.as_ref().is_some_and(Value::is_array) =>
+                {
+                    Ok("checked")
+                }
+                "include" | "not.include"
+                    if field == CallbackField::Strings && check.expected_scalar.is_none() =>
+                {
+                    Ok("checked")
+                }
+                _ => Err("集合需要长度、成员或数组相等断言".into()),
+            }
+        }
+        CallbackField::Attribute
+        | CallbackField::Html
+        | CallbackField::Value
+        | CallbackField::Display => {
+            if check.expected_scalar.is_some()
+                || !matches!(
+                    op,
+                    "eq" | "not.eq"
+                        | "be.undefined"
+                        | "exist"
+                        | "not.exist"
+                        | "include"
+                        | "not.include"
+                        | "contain"
+                        | "not.contain"
+                        | "be.empty"
+                        | "not.be.empty"
+                )
+            {
+                return Err("属性需要字符串或存在性断言".into());
+            }
+            Ok("text")
+        }
+        CallbackField::NodeList | CallbackField::ValueOrNull | CallbackField::ValueOrEmpty => {
+            Err("不能直接断言此类型".into())
+        }
         CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText => {
-            if check.expected_scalar.is_some() { return Err("文本断言请使用字符串期望值".into()); }
-            if !matches!(op, "eq" | "not.eq" | "contain" | "include" | "not.contain" | "not.include" | "be.empty" | "not.be.empty" | "match") {
+            if check.expected_scalar.is_some() {
+                return Err("文本断言请使用字符串期望值".into());
+            }
+            if !matches!(
+                op,
+                "eq" | "not.eq"
+                    | "contain"
+                    | "include"
+                    | "not.contain"
+                    | "not.include"
+                    | "be.empty"
+                    | "not.be.empty"
+                    | "match"
+            ) {
                 return Err("元素 text() 不支持此断言".into());
             }
             Ok("text")
@@ -218,14 +297,27 @@ fn next_subject(
     // Internal steps lowered from legacy callbacks are never public cy commands.
     if !proposal {
         match method {
-            "task" | "routeCheck" => {
-                let required = match call.task_input.as_deref() {
-                    Some(crate::spec::TaskInput::CookiePresent { .. }) => "cookie",
-                    Some(crate::spec::TaskInput::Dom(_)) => "element",
+            "task" if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::Static(_) | crate::spec::TaskInput::Prepared)) => {
+                if subject != "none" {return Err("task 需要从 cy 开始".into());}
+                return Ok("json");
+            }
+            "routeCheck" | "then" if call.task_input.is_some() => {
+                use crate::spec::TaskInput;
+                let inputs = match call.task_input.as_deref().unwrap() {
+                    TaskInput::Batch { inputs, .. } => inputs.as_slice(),
+                    input => std::slice::from_ref(input),
+                };
+                let required = match inputs.first() {
+                    Some(TaskInput::CookiePresent { .. }) => "cookie",
+                    Some(TaskInput::Page { .. }) => "page",
+                    Some(TaskInput::Data { .. }) => "json",
+                    Some(TaskInput::Dom(_)) => "element",
+                    None => "element",
                     _ => "none",
                 };
-                if subject != required { return Err(format!("task 需要 {required}，当前为 {subject}")); }
+                if subject != required && required != "none" { return Err(format!("then 需要 {required}，当前为 {subject}")); }
                 for (read, check) in &call.checks {
+                    if required == "json" { next_subject("json", check, false)?; continue; }
                     if let CallbackRead::Dom { field, .. } = read {
                         if required != "element" || *field == CallbackField::Elements {return Err("元素任务断言需要文本、数量或 display 判断".into());}
                         if matches!((field, check.args[0].as_str()),
@@ -236,18 +328,24 @@ fn next_subject(
                             }
                             continue;
                         }
-                        next_subject(dom_kind(*field, check)?, check, false)?;
+                        let kind=dom_kind(*field,check)?;
+                        if kind!="checked" {next_subject(kind, check, false)?;}
                         continue;
                     }
                     if matches!(read, CallbackRead::Snapshot(crate::spec::SnapshotRead::DocumentCount(_))) {
                         next_subject(dom_kind(CallbackField::Length, check)?, check, false)?;
                         continue;
                     }
+                    if matches!(read, CallbackRead::Snapshot(crate::spec::SnapshotRead::Request { map:true,.. })) {
+                        dom_kind(CallbackField::Strings,check)?;
+                        if !matches!(check.args[0].as_str(),"deep.equal"|"have.members"|"have.length") { return Err("请求映射只支持数组比较或长度".into()); }
+                        continue;
+                    }
                     if matches!(read, CallbackRead::Snapshot(_)) {
                         next_subject("json", check, false)?;
                         continue;
                     }
-                    if let (Some(crate::spec::TaskInput::Route { name, flag, .. }), CallbackRead::Counter(path)) = (call.task_input.as_deref(), read) {
+                    if let (Some(crate::spec::TaskInput::Route { name, flag, .. }), CallbackRead::Counter(path)) = (inputs.iter().find(|input| input.covers(read)), read) {
                         if name == path {
                             if *flag {
                                 if !check.expected_scalar.as_ref().is_some_and(Value::is_boolean) || !matches!(assertion_name(&check.args[0]), "eq" | "not.eq") {
@@ -264,7 +362,7 @@ fn next_subject(
                     if check.expected_scalar.is_some() { return Err("location 断言需要字符串".into()); }
                     next_subject("page", check, false)?;
                 }
-                return Ok(if method == "routeCheck" { "none" } else { "json" });
+                return Ok(subject);
             }
             "readStorage" | "latestHits" => return Ok("text"),
             "clearSession" | "writeStorage" => return Ok("none"),
@@ -291,6 +389,7 @@ fn next_subject(
                 CallbackRead::Dom { field, .. } if subject == "element" => dom_kind(*field, check)?,
                 CallbackRead::Dom { .. } => return Err("find/first/text 回调方法只支持元素集合".into()),
             };
+            if kind == "checked" { continue; }
             if kind == "exchange" { return Err("请在 expect 中指定 request 或 response 字段".into()); }
             if kind == "number" && !check.expected_scalar.as_ref().is_some_and(Value::is_i64) {
                 return Err("数量断言需要整数".into());
@@ -399,6 +498,7 @@ pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> 
         for chain in phase {
             let mut subject = "none";
             for call in chain {
+                if call.chain_start { subject = "none"; }
                 match call.method.as_str() {
                     "as" => {
                         let alias = call.args[0].as_str();
@@ -601,7 +701,7 @@ mod tests {
             "cy.task('log',foo())", "cy.get('a').task('log')", "cy.task('log').click()", "cy.on('x',()=>false)",
             "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);return 1})",
             "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);expect(w.location.hash).to.eq('x')})",
-            "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);cy.task('log','again='+w.location.pathname)})",
+            "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);cy.task('log','again='+w.unknown)})",
             "cy.window().then(w=>{expect(w.location.pathname).to.eq('/');unknown()})",
             "cy.window().then(w=>{other.sessionStorage.clear()})",
             "cy.window().then(w=>{w.sessionStorage.clear();unknown()})",

@@ -139,12 +139,7 @@ impl Capture {
 }
 
 impl ChromeSession {
-    pub(crate) fn capture_snapshot(&mut self, slot: usize) -> Result<Value, String> {
-        self.absorb_hits()?;
-        self.bound_value(slot).cloned()
-    }
-
-    pub(super) fn bound_value(&self, slot: usize) -> Result<&Value, String> {
+    pub(crate) fn bound_value(&self, slot: usize) -> Result<&Value, String> {
         let capture = self
             .routes
             .iter()

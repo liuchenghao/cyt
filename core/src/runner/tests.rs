@@ -52,7 +52,7 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
+    let call = super::Call { chain_start: false, method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
@@ -289,7 +289,7 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
+    let call = super::Call { chain_start: false, method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
     let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
@@ -620,7 +620,8 @@ fn counted_query_responses_in_browsers() {
     "#, 2, &["hits 实际为 0"], Some(&Echo));
 }
 
-fn run_fixture(html: &str, source: &str, passes: usize, errors: &[&str], tasks: Option<&dyn super::TaskRunner>) {
+fn run_fixture(html: &str, source: &str, passes: usize, errors: &[&str], tasks: Option<&dyn super::TaskRunner>) -> Vec<String> {
+    let details = Mutex::new(Vec::new());
     struct Fixture(PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
@@ -644,7 +645,11 @@ fn run_fixture(html: &str, source: &str, passes: usize, errors: &[&str], tasks: 
             project: root.0.clone(), specs: Vec::new(), overrides: Default::default(), browser: PathBuf::from(browser.path),
             headless: true, ignore_certificate_errors: false, viewport: None, base_url: None,
             stop: Arc::new(AtomicBool::new(false)), pid: Arc::new(Mutex::new(None)), page: None, until: None, hold: None,
-        }, &|_| {}, tasks).unwrap();
+        }, &|event| {
+            if event.status == "passed" && !event.detail.is_empty() {
+                details.lock().unwrap().push(event.detail);
+            }
+        }, tasks).unwrap();
         assert_eq!(summary.tests.len(), passes + errors.len(), "{}: {summary:?}", browser.name);
         for result in &summary.tests[..passes] {
             assert_eq!(result.status, "passed", "{}: {result:?}", browser.name);
@@ -657,6 +662,7 @@ fn run_fixture(html: &str, source: &str, passes: usize, errors: &[&str], tasks: 
         ran = true;
     }
     assert!(ran, "需要 Chrome 或 Firefox");
+    details.into_inner().unwrap()
 }
 
 #[test]
@@ -841,4 +847,185 @@ fn stops_at_the_chosen_command_and_keeps_the_browser() {
     assert_eq!(summary.tests.len(), 1);
     assert_eq!(summary.tests[0].status, "pinned");
     hold.clear();
+}
+
+#[test]
+fn nested_queue_uses_one_snapshot_and_stops_at_each_command_boundary() {
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
+    struct Tasks(Mutex<Vec<Value>>);
+    impl super::TaskRunner for Tasks {
+        fn execute(
+            &self,
+            name: &str,
+            arg: Option<Value>,
+            ms: Option<u64>,
+            _: &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<Value, String> {
+            self.0.lock().unwrap().push(json!([name, arg, ms]));
+            if name == "bad" {
+                return Err("task failed".into());
+            }
+            Ok(json!({"result":name}))
+        }
+    }
+    let source = r#"it('nested',()=>{
+        cy.window().then(w=>{
+            cy.task('outer','first='+w.location.pathname,{timeout:35})
+            cy.then(()=>{cy.task('middle',true)})
+            return cy.task('last','second='+w.location.pathname)
+        }).its('result').should('eq','last')
+    })"#;
+    for mode in ["run", "fail", "pin", "stop", "assert"] {
+        let script = match mode {
+            "fail" => source.replace("'middle'", "'bad'"),
+            "assert" => source.replace(
+                "return cy.task",
+                "expect(w.location.pathname).to.eq('/missing');cy.task",
+            ),
+            _ => source.to_string(),
+        };
+        let case = crate::spec::parse_with_tasks(&script).unwrap().remove(0);
+        let calls = Tasks(Mutex::new(vec![]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut read = false;
+        let mut session = super::ChromeSession::from_script(
+            Box::new(move |expression| {
+                assert_eq!(expression, "location.pathname");
+                assert!(!read, "queued tasks may not re-read a changed location");
+                read = true;
+                Ok(json!("/ready"))
+            }),
+            stop.clone(),
+            Arc::new(Mutex::new(None)),
+        );
+        let events = Mutex::new(vec![]);
+        let report = |e: super::RunEvent| {
+            if e.command.starts_with("task ") {
+                if mode == "stop" && e.status == "passed" {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                events.lock().unwrap().push((e.id, e.command, e.status));
+            }
+        };
+        let mut limit = (mode == "pin").then_some(super::StopAt { left: 2 });
+        let mut ctx = super::CommandContext {
+            tasks: Some(&calls),
+            ..Default::default()
+        };
+        let result = super::exec_chain(
+            &mut session,
+            "",
+            &case.commands[0],
+            "spec",
+            "case",
+            &stop,
+            &report,
+            &mut 1,
+            &mut limit,
+            &mut ctx,
+        );
+        let mut expected = vec![json!(["outer", "first=/ready", 35])];
+        match mode {
+            "run" => {
+                assert!(result.is_ok());
+                expected.extend([
+                    json!(["middle", true, null]),
+                    json!(["last", "second=/ready", null]),
+                ]);
+            }
+            "fail" => {
+                assert!(
+                    matches!(result,Err(super::StepError::Failed(reason)) if reason=="task failed")
+                );
+                expected.push(json!(["bad", true, null]));
+            }
+            "pin" => assert!(matches!(result, Err(super::StepError::Pinned))),
+            "stop" => assert!(matches!(result, Err(super::StepError::Stopped))),
+            _ => {
+                assert!(matches!(result, Err(super::StepError::Failed(_))));
+                expected.clear();
+            }
+        }
+        assert_eq!(*calls.0.lock().unwrap(), expected, "{mode}");
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 2 * expected.len());
+        for (pair, item) in events.chunks_exact(2).zip(expected) {
+            assert_eq!(pair[0].0, pair[1].0);
+            assert_eq!(pair[0].1, format!("task {}", item[0]));
+            assert_eq!(pair[0].2, "running");
+            assert_eq!(
+                pair[1].2,
+                if item[0] == "bad" { "failed" } else { "passed" }
+            );
+        }
+    }
+}
+
+#[test]
+fn scoped_dom_and_nested_tasks_in_browsers() {
+    let details = run_fixture(
+        r#"<!doctype html><meta charset=utf-8>
+        <section><button onclick="document.title='wrong'">Go</button></section>
+        <section id=card><input value="original"><i>pending</i>
+        <button disabled>Stop</button><button class="main" data-id="7" onclick="document.querySelector('i').textContent+='!'"> Go </button>
+        <button onclick="document.title='other'">Go</button></section>"#,
+        r#"
+        it('scoped selectors, attributes and native clicks',()=>{
+            cy.visit('/')
+            cy.get('#card').then(c=>{
+                expect(c[0].querySelector('input').value).to.eq('original')
+                expect(c.find('button').length).to.be.gte(3)
+                expect(c.find('button').eq(1).attr('data-id')).to.eq('7')
+                expect(c.find('button').last().attr('data-id')).to.be.undefined
+                expect(c.find('button').filter('.main').hasClass('main')).to.eq(true)
+                expect(c.find('input').val()).to.eq('original')
+                expect(c.find('input').css('display')).to.eq('inline-block')
+                expect(c.html()).to.include('pending')
+            })
+            cy.get('#card').then(c=>{
+                const b=Array.from(c[0].querySelectorAll('button')).find(el=>(el.textContent||'').trim()==='Go')
+                cy.task('echo','present='+!!b)
+                expect(b).to.not.be.undefined
+                if(b){ b.click(); b.click() }
+            }).should('eq','present=true')
+            cy.get('#card').then(c=>{const buttons=c.find('button'); if(buttons.length>=2) buttons[1].click()})
+            cy.get('#card').then(c=>{const b=c[0].querySelector('button');if(b)b.click()})
+            cy.get('#card').then(c=>{const b=c[0].querySelector('missing');if(b)b.click()})
+            cy.get('i').should('have.text','pending!!!')
+            cy.title().should('eq','')
+        })
+        it('nested DOM edits leave prepared task arguments unchanged',()=>{
+            cy.visit('/')
+            cy.get('#card').then(c=>{
+                const input=c[0].querySelector('input')
+                cy.task('echo','first='+JSON.stringify(input ? input.value : null)).should('eq','first="original"')
+                cy.get('input').clear().type('new')
+                cy.get('input').then(other=>{cy.task('echo','inner='+other.val())}).should('eq','inner=new')
+                cy.task('echo','second='+input.value)
+            }).should('eq','second=original')
+            cy.location('pathname').then(p=>cy.task('echo','path='+p)).should('eq','path=/')
+            cy.task('echo',{items:[{active:false}]}).then(result=>{
+                cy.task('echo', result.items).its('0.active').should('eq',false)
+                expect(result.items[0].active).to.eq(false)
+                return cy.task('echo', result.items[0].active)
+            }).should('eq',false)
+        })
+        it('missing required target cancels the queue',()=>{
+            cy.visit('/')
+            cy.get('#card').then(c=>{
+                const b=c[0].querySelector('.missing')
+                cy.task('never','found='+!!b)
+                expect(b).to.not.be.null
+                if(b)b.click()
+            })
+        })
+    "#,
+        2,
+        &["第 1 条 expect"],
+        Some(&Echo),
+    );
+    for expected in ["已调用原生 click() 2 次", "目标已禁用", "条件未满足"] {
+        assert!(details.iter().any(|d| d.starts_with(expected)), "{details:?}");
+    }
 }

@@ -15,6 +15,9 @@ pub(crate) const BASE_URL_MARK: char = '\u{3}';
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Call {
     pub method: String,
+    // A nested cy.* starts a fresh chain even though it runs inline, before
+    // the commands following its enclosing then.
+    pub chain_start: bool,
     pub args: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub force: bool,
@@ -28,12 +31,24 @@ pub(crate) struct Call {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskInput {
     Static(Option<Value>),
+    Batch { inputs: Vec<TaskInput>, click: Option<DomClick> },
+    Prepared,
+    Page { prefix: String },
+    Data { path: String, prefix: Option<String> },
     Dom(Vec<DomPart>),
     Locations { first: String, second: String, prefix: String, separator: String },
     Location { prefix: String, field: String },
     Route { slot: usize, name: String, flag: bool, prefix: String, suffix: String, field: Option<String> },
     Snapshot { read: SnapshotRead, prefix: String, suffix: String, field: Option<String> },
     CookiePresent { prefix: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct DomClick {
+    pub queries: Vec<CallbackQuery>,
+    pub minimum: u32,
+    pub index: u32,
+    pub times: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +61,7 @@ pub(crate) enum CallbackRead {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SnapshotRead {
-    Request { slot: usize, name: String, path: String, guarded: bool },
+    Request { slot: usize, name: String, path: String, guarded: bool, cast: bool, map: bool },
     BodyText { length: bool },
     Storage(String),
     DocumentCount(String),
@@ -66,11 +81,26 @@ impl SnapshotRead {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "op", content = "selector", rename_all = "camelCase")]
-pub(crate) enum CallbackQuery { Find(String), First }
+pub(crate) enum CallbackQuery {
+    Find(String), First, Index(i32), Filter(String), Native(String), Required, ExactText(String),
+    Attribute(String), Class(String), Includes(String), HtmlIncludes(String), Or(String),
+    Rows(Vec<Column>), Column(u32, String), TextList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Column {
+    pub key: String,
+    pub css: String,
+    pub suffix: Option<(String, String, String)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum CallbackField { Elements, Length, Text, TrimmedText, NormalizedText, Displayed }
+pub(crate) enum CallbackField {
+    Elements, Length, Text, TrimmedText, NormalizedText, Displayed,
+    Node, NullableNode, NodeList, Present, Attribute, Html, Value, Display, Boolean,
+    Rows, Strings, TextLength, ValueOrNull, ValueOrEmpty,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
@@ -88,6 +118,16 @@ impl CallbackField {
             Self::TrimmedText => ".text().trim()",
             Self::NormalizedText => ".text().replace(/\\s+/g, ' ').trim()",
             Self::Displayed => ".length > 0 && first.css('display') !== 'none'",
+            Self::Node | Self::NullableNode => " (node)",
+            Self::NodeList => " (nodes)",
+            Self::Present => " (present)",
+            Self::Attribute => ".attr()",
+            Self::Html => ".html()",
+            Self::Value | Self::ValueOrNull | Self::ValueOrEmpty => ".value",
+            Self::Display => ".css('display')",
+            Self::Boolean => " (boolean)",
+            Self::Rows | Self::Strings => " (collection)",
+            Self::TextLength => ".text().length",
         }
     }
 }
@@ -115,6 +155,7 @@ impl Call {
                             match query {
                                 CallbackQuery::Find(selector) => path.push_str(&format!(".find({selector:?})")),
                                 CallbackQuery::First => path.push_str(".first()"),
+                                _ => path.push_str("[…]") ,
                             }
                         }
                         path.push_str(field.label());
@@ -201,6 +242,7 @@ enum Mode { Design, Run, Tasks, Proposal }
 #[derive(Clone)]
 struct Env {
     mode: Mode,
+    nested: u8,
     route_vars: HashMap<String, routes::Variable>,
     bindings: HashMap<String, String>,
     static_values: HashMap<String, Value>,
@@ -247,6 +289,7 @@ fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     };
     let mut env = Env {
         mode,
+        nested: 0,
         route_vars: HashMap::new(),
         bindings: HashMap::new(),
         static_values: HashMap::new(),
@@ -1812,6 +1855,13 @@ impl<'a> Cursor<'a> {
         self.parse_chain_from(env, Vec::new())
     }
 
+    // The enclosing callback needs the line break to separate statements.
+    fn continues_chain(&self) -> bool {
+        let mut next = self.clone();
+        next.skip_ws();
+        next.peek() == Some('.')
+    }
+
     fn parse_chain_from(&mut self, env: &Env, mut calls: Vec<Call>) -> Result<Vec<Call>, String> {
         let mut window = false;
         loop {
@@ -1823,31 +1873,35 @@ impl<'a> Cursor<'a> {
             if method == "task" && env.mode == Mode::Tasks {
                 if !calls.is_empty() { return Err(self.err("task 需要从 cy 开始")); }
                 calls.push(self.static_task(env)?);
-                self.skip_ws();
-                if self.peek() == Some('.') { continue; }
+                if self.continues_chain() { continue; }
                 break;
             }
             if method == "then" && matches!(env.mode, Mode::Tasks | Mode::Run) {
                 let (start, end) = self.clone().capture_balanced('(', ')')?;
-                let has_task = self.has_task(start, end)?;
-                if has_task && env.mode == Mode::Run && (window || calls.last().is_some_and(|prev| prev.method == "getCookie")) {
+                let needs_queue = self.needs_queue(start, end, env.mode == Mode::Tasks)?;
+                if needs_queue && env.mode == Mode::Run && (window || calls.last().is_some_and(|prev| prev.method == "getCookie")) {
                     return Err(self.err("回调含 cy.task，请选择「Rust + Node」或「官方 Cypress」"));
                 }
-                if has_task && env.mode == Mode::Tasks {
+                let element = calls.last().is_some_and(|prev| match prev.method.as_str() {
+                    "get" => !prev.args[0].starts_with('@'),
+                    "contains" | "find" | "first" | "last" | "eq" | "filter" | "children" | "closest" => true,
+                    _ => false,
+                });
+                if env.mode == Mode::Tasks && (needs_queue || (element && !self.empty_arrow())) {
                     let kind = if window && calls.is_empty() { "windowTask" }
-                        else if calls.is_empty() { "countTask" }
+                        else if calls.is_empty() || self.empty_arrow() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
+                        else if calls.last().is_some_and(|prev| matches!(prev.method.as_str(), "location" | "url" | "title")) { "pageTask" }
+                        else if calls.last().is_some_and(|prev| matches!(prev.method.as_str(), "task" | "wrap" | "fixture" | "its")) { "dataTask" }
                         else { "domTask" };
-                    calls.push(self.assertion_callback(kind, env)?);
+                    calls.extend(self.then_queue(kind, env)?);
                     window = false;
-                    self.skip_ws();
-                    if self.peek() == Some('.') { continue; }
+                    if self.continues_chain() { continue; }
                     break;
                 }
                 if env.mode == Mode::Tasks && calls.is_empty() && !env.route_vars.is_empty() && self.empty_arrow() {
                     calls.push(self.assertion_callback("routeCheck", env)?);
-                    self.skip_ws();
-                    if self.peek() == Some('.') { return Err(self.err("拦截变量断言后不支持链式命令")); }
+                    if self.continues_chain() { return Err(self.err("拦截变量断言后不支持链式命令")); }
                     break;
                 }
                 if window && env.mode == Mode::Tasks {
@@ -1855,15 +1909,13 @@ impl<'a> Cursor<'a> {
                     if let Ok(call) = clear.window_clear() {
                         *self = clear;
                         calls.push(call);
-                        self.skip_ws();
-                        if self.peek() == Some('.') { return Err(self.err("window 清理后不支持链式命令")); }
+                        if self.continues_chain() { return Err(self.err("window 清理后不支持链式命令")); }
                         break;
                     }
                     let mut check = self.assertion_callback("windowCheck", env)?;
                     if check.method == "routeCheck" {
                         calls.push(check);
-                        self.skip_ws();
-                        if self.peek() == Some('.') { return Err(self.err("window 断言块不支持后续链式命令")); }
+                        if self.continues_chain() { return Err(self.err("window 断言块不支持后续链式命令")); }
                         break;
                     }
                     check.method = "then".into();
@@ -1877,8 +1929,7 @@ impl<'a> Cursor<'a> {
                     for (path, _) in &mut check.checks { *path = CallbackRead::Path(String::new()); }
                     calls.push(plain_call("location", vec![field]));
                     calls.push(check);
-                    self.skip_ws();
-                    if self.peek() == Some('.') { return Err(self.err("window 断言块不支持后续链式命令")); }
+                    if self.continues_chain() { return Err(self.err("window 断言块不支持后续链式命令")); }
                     break;
                 }
             }
@@ -1901,8 +1952,7 @@ impl<'a> Cursor<'a> {
             if let Some(parsed) = parsed.filter(|result| !legacy && (result.is_ok() || env.mode != Mode::Design)) {
                 calls.push(parsed?);
                 *self = strict;
-                self.skip_ws();
-                if self.peek() == Some('.') { continue; }
+                if self.continues_chain() { continue; }
                 break;
             }
             if matches!(method.as_str(), "then" | "window" | "task" | "on") {
@@ -1943,6 +1993,7 @@ impl<'a> Cursor<'a> {
                     .map_err(|message| self.err(&message))?;
                 calls.push(Call {
                     method,
+                    chain_start: false,
                     args: parsed.args,
                     timeout_ms: parsed.timeout_ms,
                     force: parsed.force,
@@ -1952,10 +2003,7 @@ impl<'a> Cursor<'a> {
                     task_input: None,
                 });
             }
-            self.skip_ws();
-            if self.peek() != Some('.') {
-                break;
-            }
+            if !self.continues_chain() { break; }
         }
         Ok(calls)
     }
@@ -2151,6 +2199,7 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         };
         let env = Env {
             mode: Mode::Design,
+            nested: 0,
             route_vars: HashMap::new(),
             bindings: HashMap::new(),
             static_values: HashMap::new(),
@@ -2195,6 +2244,7 @@ fn plain_call(method: &str, args: Vec<String>) -> Call {
     Call {
         route: Vec::new(),
         method: method.into(),
+        chain_start: false,
         args,
         timeout_ms: None,
         force: false,
@@ -3865,6 +3915,7 @@ mod tests {
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
             mode: super::Mode::Design,
+            nested: 0,
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
@@ -3910,6 +3961,7 @@ mod tests {
                 return req.reply({ statusCode: 200, body: { code: 200, msg: 'ok', data: { records: [], total: 0 } } })"#;
         let env = super::Env {
             mode: super::Mode::Design,
+            nested: 0,
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),

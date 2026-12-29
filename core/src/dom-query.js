@@ -32,6 +32,11 @@ function readState(nodes, attr) {
 }
 
 function cssOf(selector) {
+  // A list of simple visible classes has the same post-filter on each
+  // branch. Leave native CSS lists (including commas in values) intact.
+  if (/^\s*\.[\w-]+:visible(?:\s*,\s*\.[\w-]+:visible)+$/.test(selector)) {
+    return selector.replace(/:visible/g, '')
+  }
   return selector.endsWith(':visible') ? selector.slice(0, -8) || '*' : selector
 }
 

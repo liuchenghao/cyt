@@ -9,6 +9,19 @@ impl Cursor<'_> {
         reads: &mut Reads,
         remaining: &mut usize,
     ) -> Result<CallbackRead, String> {
+        if self.rest().starts_with("Array")
+            && !reads.contains_key("Array")
+            && !env.bindings.contains_key("Array")
+            && !env.static_values.contains_key("Array")
+            && !env.functions.contains_key("Array")
+            && !env.factories.contains_key("Array")
+            && !env.route_vars.contains_key("Array")
+        {
+            let mut probe = self.clone();
+            if probe.eat_ident("Array") {
+                return self.array_find(reads, remaining);
+            }
+        }
         let mut call = self.clone();
         if let Some(name) = call.read_ident() {
             if !reads.contains_key(&name)
@@ -18,7 +31,13 @@ impl Cursor<'_> {
             {
                 if let Some(helper) = env.functions.get(&name) {
                     call.route_tokens(&["("])?;
-                    let arg = call.callback_read(reads, remaining)?;
+                    let mut arg = call.read_path(reads, remaining, true)?;
+                    if matches!(&arg, CallbackRead::Path(p) if p.is_empty()) {
+                        arg = CallbackRead::Dom {
+                            queries: vec![],
+                            field: CallbackField::Elements,
+                        };
+                    }
                     call.skip_ws();
                     call.expect(')')?;
                     let mut body = Cursor {
@@ -58,6 +77,19 @@ impl Cursor<'_> {
                 )
         {
             return Err(self.err("辅助函数只能读取传入的元素集合"));
+        }
+        let mut probe = self.clone();
+        probe.skip_ws();
+        if probe.eat_ident("const") {
+            probe.skip_ws();
+            probe.read_ident();
+            probe.skip_ws();
+            if probe.eat('=') {
+                probe.skip_ws();
+                if probe.peek() == Some('[') {
+                    return self.row_collection(&param.name, arg, remaining);
+                }
+            }
         }
         let mut locals = Reads::from([(param.name.clone(), (arg, false))]);
         self.skip_ws();
@@ -99,15 +131,41 @@ impl Cursor<'_> {
         reads: &mut Reads,
         remaining: &mut usize,
     ) -> Result<CallbackRead, String> {
-        let mut read = self.callback_read(reads, remaining)?;
+        let present = self.rest().starts_with("!!");
+        if present {
+            self.route_tokens(&["!!"])?;
+        }
+        let mut read = self.read_path(reads, remaining, true)?;
+        if present {
+            let CallbackRead::Dom {
+                field: field @ (CallbackField::Node | CallbackField::NullableNode),
+                ..
+            } = &mut read
+            else {
+                return Err(self.err("!! 只能判断原生节点是否存在"));
+            };
+            *field = CallbackField::Present;
+        }
         let CallbackRead::Dom { queries, field } = &mut read else {
             return Ok(read);
         };
         let mut tail = self.clone();
         tail.skip_ws();
-        if *field == CallbackField::Text && tail.eat('.') {
+        if matches!(field, CallbackField::Text | CallbackField::Html) && tail.eat('.') {
             tail.skip_ws();
-            if tail.eat_ident("replace") {
+            if tail.eat_ident("includes") {
+                tail.route_tokens(&["("])?;
+                let token = tail.parse_quoted_static()?;
+                queries.push(if *field == CallbackField::Html {
+                    CallbackQuery::HtmlIncludes(token)
+                } else {
+                    CallbackQuery::Includes(token)
+                });
+                tail.skip_ws();
+                *field = CallbackField::Boolean;
+            } else if *field == CallbackField::Html {
+                return Ok(read);
+            } else if tail.eat_ident("replace") {
                 tail.route_tokens(&["(", r"/\s+/g", ","])?;
                 if tail.parse_quoted_static()? != " " {
                     return Err(self.err("只支持将连续空白替换为一个空格"));
@@ -121,6 +179,10 @@ impl Cursor<'_> {
                 return Ok(read);
             }
             tail.expect(')')?;
+            *self = tail;
+        } else if *field == CallbackField::Html && tail.rest().starts_with("||") {
+            tail.route_tokens(&["||"])?;
+            queries.push(CallbackQuery::Or(tail.parse_quoted_static()?));
             *self = tail;
         } else if *field == CallbackField::Length && tail.eat('>') {
             tail.route_tokens(&["0", "&&"])?;
@@ -182,18 +244,69 @@ impl Cursor<'_> {
                     }
                     self.route_tokens(&[".", "stringify", "("])?;
                 }
-                let CallbackRead::Dom { queries, field } = self.dom_expr(env, reads, remaining)?
+                let grouped = self.eat('(');
+                self.skip_ws();
+                let start = self.i;
+                let CallbackRead::Dom {
+                    mut queries,
+                    mut field,
+                } = self.dom_expr(env, reads, remaining)?
                 else {
                     return Err(self.err("元素任务只支持读取文本、数量或 display 判断"));
                 };
-                if field == CallbackField::Elements {
+                self.skip_ws();
+                if !json && !grouped && self.src[start..self.i].contains("&&") {
+                    return Err(self.err("拼接逻辑表达式需要括号"));
+                }
+                if (json || grouped)
+                    && matches!(field, CallbackField::Node | CallbackField::NullableNode)
+                    && self.eat('?')
+                {
+                    self.skip_ws();
+                    let same = self.read_path(reads, remaining, true);
+                    let mut required = queries.clone();
+                    required.push(CallbackQuery::Required);
+                    if same
+                        != Ok(CallbackRead::Dom {
+                            queries: required,
+                            field: CallbackField::Value,
+                        })
+                    {
+                        return Err(self.err("条件值需要读取同一节点 value"));
+                    }
+                    self.route_tokens(&[":"])?;
+                    field = if self.eat_ident("null") {
+                        CallbackField::ValueOrNull
+                    } else if self.parse_quoted_static()?.is_empty() {
+                        CallbackField::ValueOrEmpty
+                    } else {
+                        return Err(self.err("空节点回退仅支持 null 或空字符串"));
+                    };
+                }
+                if grouped && field == CallbackField::Text && self.rest().starts_with("||") {
+                    self.route_tokens(&["||"])?;
+                    queries.push(CallbackQuery::Or(self.parse_quoted_static()?));
+                }
+                if grouped {
+                    self.skip_ws();
+                    self.expect(')')?;
+                    self.skip_ws();
+                }
+                if matches!(
+                    field,
+                    CallbackField::Elements
+                        | CallbackField::Node
+                        | CallbackField::NullableNode
+                        | CallbackField::NodeList
+                ) || (!json && matches!(field, CallbackField::Rows | CallbackField::Strings))
+                {
                     return Err(self.err("元素集合不能直接传给任务"));
                 }
-                self.skip_ws();
-                let limit = if json && self.eat('.') {
+                let limit = if self.eat('.') {
                     if !matches!(
                         field,
                         CallbackField::Text
+                            | CallbackField::Html
                             | CallbackField::TrimmedText
                             | CallbackField::NormalizedText
                     ) {

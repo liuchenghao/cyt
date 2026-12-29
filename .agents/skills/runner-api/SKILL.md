@@ -21,7 +21,9 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 以宿主注入的 `runnerApi` 为准；独立使用时读 [api.json](references/api.json)。这是 Rust 运行器和生成草案的支持范围，不从 Cypress 文档、历史脚本或配置包推断更多支持。桌面的「官方 Cypress」入口执行磁盘上的原始规格、配置和插件，供已有原生 Cypress 项目使用；这个入口不会扩大生成草案的 API 范围，也不支持 ttt 扩展命令。
 
-仅审阅已有磁盘规格时，可标注「需 Rust + Node」：用户需在桌面显式选择可信项目，不支持会话覆盖。首次调用任务才加载项目配置，`e2e.setupNodeEvents` 只注册 `task`。支持 `cy.task('名称'[, 静态 JSON[, {timeout: 毫秒}]])`，结果为 JSON，可接 `its` 和断言；无返回内容须返回 `null`。回调内只接受单个任务，参数可为静态前缀拼接 `window` 参数的 `location.pathname/href/search/hash/origin` 或 `getCookie` 参数的 `(c !== null)`。
+仅审阅已有磁盘规格时，可标注「需 Rust + Node」：用户需在桌面显式选择可信项目，不支持会话覆盖。首次调用任务才加载项目配置，`e2e.setupNodeEvents` 只注册 `task`。支持 `cy.task('名称'[, 静态 JSON[, {timeout: 毫秒}]])`，结果为 JSON，可接 `its` 和断言；无返回内容须返回 `null`。`then` 可按顺序排入多条任务，参数可为静态前缀拼接 `window` 参数的 `location.pathname/href/search/hash/origin` 或 `getCookie` 参数的 `(c !== null)`。
+
+已有脚本的 `then` 会先准备动态参数并核验所有同步 `expect`，通过后按源码顺序执行嵌套的 `cy` 命令，再继续外层链。末条 `cy` 命令可显式 `return`，不能同时返回同步值。支持 `cy.location('pathname').then(p=>cy.task('log','路径='+p))` 和 `cy.task('read').then(v=>{cy.task('save',v.items);return cy.task('check',v.active)})` 等 JSON 路径传值。每块最多 64 条展开命令、嵌套最多 6 层。每个任务独立应用 timeout，失败或停止后取消余下命令。`should` / `and` 不可排队或点击。
 
 该模式还支持 `intercept` 第三参为单参数箭头函数，调用 `req.reply({body, statusCode?, delay?})`。每个条件可按单个 `req.query.key` 或 `String(req.query.key)`（可取局部别名）与静态字符串做 `===`、`!==` 比较。按顺序匹配带花括号的 `if/else if/else` 或提前 `return` 加默认响应。局部三元选择如 `const rows=page==='1'?data:[]` 后须紧跟响应，可引用 `rows` 和 `rows.length`。支持静态对象工厂及 `Array.from({length:3},(_,i)=>Row(i+1,'k'+i))`，长度上限 1000，展开结果上限 1 MiB。不能按请求参数动态计算长度。
 
@@ -32,7 +34,11 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 磁盘规格的元素 `then` 支持只读局部集合、`.length`、`.text()`，文本可追加 `.trim()` 或 `.replace(/\s+/g,' ').trim()`。支持 `m.length > 0 && m.css('display') !== 'none'`，仅检查首个匹配项的 display，不等于 `:visible`。可用单参数函数封装只读集合查询、局部 `const` 和一次 `return`，不可嵌套调用或写入。一次任务可拼接静态文字、数量、布尔结果和文本，例如 `cy.task('log','行数='+rows.length+' 摘要='+JSON.stringify(t.slice(0,80)))`，最多 64 段。截取只用于任务，`expect(t)` 检查同次读取的完整文本。在带任务的元素回调里还可用 `be.lte` / `be.gte` 比较集合数量、`have.length.above` 比较文本的 UTF-16 长度，均需一个整数。
 
-磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')` 或 `const n=w.document.querySelectorAll('静态 CSS').length`。一次快照只读一种来源。任务参数可拼接正文长度（location 后追加静态前缀与 `t.length`）、存在性 `(v !== null)` 或元素数量 `n`。窗口任务也可拼接两个 location 字段（如 pathname 与 hash）。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
+元素 `then` 可读 `.eq(i)`、`.last()`、`.filter('CSS')`、`.attr('属性')`、`.html()`、`.val()`、`.hasClass('类名')`、`.css('display')`。支持受限的 `each` 收集非空文本、按行遍历原生 `querySelectorAll` 并按类名追加后缀，字符串数组用 `deep.equal` 检查顺序或 `have.members` 忽略顺序并保留重复次数。任务可同时记录多路采集，`history.map(q=>String(q && q.type))` 可用于成员断言。
+
+支持 `const b=Array.from(c[0].querySelectorAll('button')).find(x=>(x.textContent||'').trim()==='搜索'); if(b)b.click()` 和 `if(pages.length>=2)pages[1].click()`。原生点击必须在回调末尾，同一目标最多 8 次显式调用。点击前仅允许核验同一节点存在（`find` 对应 `not.be.undefined`，`querySelector` 对应 `not.be.null`）。缺少目标且没有存在性断言时仅跳过分支。报告区分未命中、禁用和调用次数，业务结果仍需后续断言。这些能力只用于审阅磁盘脚本，不用于生成草案。
+
+磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')` 或 `const n=w.document.querySelectorAll('静态 CSS').length`。多个任务可共享同次页面读取，断言只能引用已读取的来源。任务参数可拼接正文长度（location 后追加静态前缀与 `t.length`）、存在性 `(v !== null)` 或元素数量 `n`。窗口任务也可拼接两个 location 字段（如 pathname 与 hash）。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
 
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 

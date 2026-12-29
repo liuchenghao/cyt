@@ -39,6 +39,7 @@ pub(super) fn exec_chain(
 ) -> Result<(), StepError> {
     let mut subject: Option<Subject> = None;
     let mut query_timeout = None;
+    let mut prepared = Vec::new();
     for (index, call) in chain.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(StepError::Stopped);
@@ -49,9 +50,11 @@ pub(super) fn exec_chain(
             }
             limit.left -= 1;
         }
+        if call.chain_start { subject = None; query_timeout = None; }
         let id = bump(next_id);
         let label = format_call(call);
         let defer_exist = chain[index + 1..].iter()
+            .take_while(|next| !next.chain_start)
             .find(|next| next.method != "as")
             .is_some_and(expects_absence);
         emit(report, event(id, "command", "running", spec, title, &label, ""));
@@ -63,8 +66,25 @@ pub(super) fn exec_chain(
             _ => query_timeout = call.timeout_ms,
         }
         let budget = call.timeout_ms.or(query_timeout).map(Duration::from_millis).unwrap_or(COMMAND_TIMEOUT);
-        match apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, context) {
-            Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, "")),
+        // Keep pending arguments local to this attempt and chain. Nested batches
+        // run before the tail of the enclosing batch, including on failure/stop.
+        let mut detail = String::new();
+        let result = match call.task_input.as_deref() {
+            Some(crate::spec::TaskInput::Batch { inputs, click }) => {
+                snapshots::prepare(session, subject.as_ref(), call, inputs, click.as_ref(), base_url)
+                    .map(|(values, outcome)| {
+                        detail = outcome;
+                        prepared.extend(values.into_iter().rev());
+                    })
+            }
+            Some(crate::spec::TaskInput::Prepared) => {
+                let arg = prepared.pop().ok_or_else(|| StepError::Failed("缺少排队的 task 参数".into()))?;
+                dispatch_task(session, call, &mut subject, stop, context, Some(arg))
+            }
+            _ => apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, context),
+        };
+        match result {
+            Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, &detail)),
             Err(StepError::Stopped) => {
                 emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
                 return Err(StepError::Stopped);
@@ -83,7 +103,9 @@ pub(super) fn expects_absence(call: &Call) -> bool {
     if !call.checks.is_empty() {
         return call.checks.iter().any(|(read, check)| {
             matches!(read, crate::spec::CallbackRead::Path(path)
-                if path == "length" || (path.is_empty() && expects_absence(check)))
+                if path == "length" || (path.is_empty() && expects_absence(check))) ||
+            matches!(read, crate::spec::CallbackRead::Dom { queries, field } if queries.is_empty() &&
+                (*field == crate::spec::CallbackField::Length || (*field == crate::spec::CallbackField::Elements && expects_absence(check))))
         });
     }
     match (call.method.as_str(), call.args.as_slice()) {
@@ -94,12 +116,32 @@ pub(super) fn expects_absence(call: &Call) -> bool {
     }
 }
 
-fn check_task_text(i: usize, check: &Call, base_url: &str, field: &str, actual: &str) -> Result<(), StepError> {
-    let name = crate::runner_api::assertion_name(&check.args[0]);
-    let expected = expand_base(check.args.get(1).map_or("", String::as_str), base_url);
-    if !matches!(judge_text(name, &expected, actual), Attempt::Done) {
-        return Err(StepError::Failed(format!("第 {} 条 expect：{field} 不满足 {name}", i + 1)));
+fn dispatch_task(
+    session: &mut ChromeSession,
+    call: &Call,
+    subject: &mut Option<Subject>,
+    stop: &AtomicBool,
+    context: &CommandContext,
+    arg: Option<serde_json::Value>,
+) -> Result<(), StepError> {
+    let tasks = context
+        .tasks
+        .ok_or_else(|| StepError::Failed("cy.task 需要 Rust + Node".into()))?;
+    if stop.load(Ordering::Relaxed) {
+        return Err(StepError::Stopped);
     }
+    let value = tasks
+        .execute(&call.args[0], arg, call.timeout_ms, &mut || {
+            if stop.load(Ordering::Relaxed) {
+                return Err("已停止".into());
+            }
+            session.pump_intercepts()
+        })
+        .map_err(classify)?;
+    *subject = Some(Subject::Data {
+        path: "task".into(),
+        value: Some(value),
+    });
     Ok(())
 }
 
@@ -114,86 +156,15 @@ pub(super) fn apply_call(
     context: &mut CommandContext,
 ) -> Result<(), StepError> {
     match call.method.as_str() {
-        "task" | "routeCheck" => {
-            let tasks = context.tasks.ok_or_else(|| StepError::Failed("cy.task 需要 Rust + Node".into()))?;
-            use crate::spec::TaskInput;
-            let arg = match call.task_input.as_deref() {
-                Some(TaskInput::Static(arg)) => arg.clone(),
-                Some(TaskInput::Dom(parts)) => {
-                    use crate::spec::{CallbackField, CallbackRead};
-                    let (states, argument) = session.query_group(&require_subject(subject)?, &call.checks, parts).map_err(classify)?;
-                    if states.len() != call.checks.len() { return Err(StepError::Failed("整组查询结果数量不符".into())); }
-                    for (i, ((read, check), state)) in call.checks.iter().zip(&states).enumerate() {
-                        let CallbackRead::Dom { field, .. } = read else { return Err(StepError::Failed("缺少元素读取".into())); };
-                        let name = crate::runner_api::assertion_name(&check.args[0]);
-                        let expected = expand_base(check.args.get(1).map_or("", String::as_str), base_url);
-                        if !matches!(judge_element_field(*field, state, name, &expected, None), Attempt::Done) {
-                            let reason = match field {
-                                CallbackField::Length => format!("元素数量为 {}，期望 {name} {expected}", state.length),
-                                CallbackField::Displayed => format!("display 状态不满足 {name} {expected}"),
-                                _ => format!("元素文本不满足 {name}"),
-                            };
-                            return Err(StepError::Failed(format!("第 {} 条 expect：{reason}", i+1)));
-                        }
-                    }
-                    if argument.len() > 1024 * 1024 { return Err(StepError::Failed("task 参数超过 1 MiB".into())); }
-                    Some(json!(argument))
-                }
-                Some(TaskInput::Locations {first,second,prefix,separator}) => {
-                    let values = session.page_eval(&format!("[location[{}],location[{}]]", json!(first), json!(second))).map_err(classify)?;
-                    let (Some(a), Some(b)) = (values[0].as_str(), values[1].as_str()) else { return Err(StepError::Failed("无法读取 location".into())); };
-                    let first_path = format!("location.{first}");
-                    for (i, (read, check)) in call.checks.iter().enumerate() {
-                        let actual = if matches!(read, crate::spec::CallbackRead::Path(p) if *p == first_path) { a } else { b };
-                        check_task_text(i, check, base_url, "location", actual)?;
-                    }
-                    Some(json!(format!("{prefix}{a}{separator}{b}")))
-                }
-                Some(TaskInput::Snapshot {read, prefix, suffix, field}) => {
-                    let snapshot = snapshots::Snapshot::load(session, read, field.as_deref())?;
-                    snapshot.check(call, base_url)?;
-                    if call.method == "routeCheck" { return Ok(()); }
-                    Some(snapshot.argument(read, prefix, suffix)?)
-                }
-                Some(TaskInput::CookiePresent { prefix }) => {
-                    let Some(Subject::Cookie(key)) = subject else { return Err(StepError::Failed("task 缺少 Cookie 对象".into())); };
-                    let present = session.cookie(key).map_err(classify)?.is_some();
-                    Some(json!(format!("{prefix}{present}")))
-                }
-                Some(TaskInput::Location { prefix, field }) => {
-                    // Synchronous assertions run before the enqueued task. Both use the same snapshot.
-                    let actual = session.read_page(field).map_err(classify)?;
-                    for (i, (_, check)) in call.checks.iter().enumerate() {
-                        check_task_text(i, check, base_url, &format!("location.{field}"), &actual)?;
-                    }
-                    Some(json!(format!("{prefix}{actual}")))
-                }
-                Some(TaskInput::Route { slot, name, flag, prefix, suffix, field }) => {
-                    let (hits, location) = session.counter_snapshot(*slot, field.as_deref()).map_err(classify)?;
-                    let count = if *flag { json!(hits != 0) } else { json!(hits) };
-                    for (i, (read, check)) in call.checks.iter().enumerate() {
-                        let op = crate::runner_api::assertion_name(&check.args[0]);
-                        let expected = expand_base(&check.args[1], base_url);
-                        if matches!(read, crate::spec::CallbackRead::Counter(p) if p == name) {
-                            let wanted = check.expected_scalar.as_ref().ok_or_else(|| StepError::Failed("缺少计数期望值".into()))?;
-                            judge_data(name, Some(&count), op, &expected, false, wanted).map_err(|_| {
-                                StepError::Failed(format!("第 {} 条 expect：{name} 实际为 {count}，期望 {op} {expected}", i+1))
-                            })?;
-                        } else if !matches!(judge_text(op, &expected, &location), Attempt::Done) {
-                            return Err(StepError::Failed(format!("第 {} 条 expect：location 不满足 {op}", i+1)));
-                        }
-                    }
-                    if call.method == "routeCheck" { return Ok(()); }
-                    Some(json!(format!("{prefix}{count}{suffix}{location}")))
-                }
-                None => return Err(StepError::Failed("task 参数无效".into())),
+        "task" => {
+            let Some(crate::spec::TaskInput::Static(arg)) = call.task_input.as_deref() else {
+                return Err(StepError::Failed("task 参数无效".into()));
             };
-            let value = tasks.execute(&call.args[0], arg, call.timeout_ms, &mut || {
-                if stop.load(Ordering::Relaxed) { return Err("已停止".into()); }
-                session.pump_intercepts()
-            }).map_err(classify)?;
-            *subject = Some(Subject::Data { path: "task".into(), value: Some(value) });
-            Ok(())
+            dispatch_task(session, call, subject, stop, context, arg.clone())
+        }
+        "routeCheck" => {
+            let input = call.task_input.as_deref().ok_or_else(|| StepError::Failed("缺少快照".into()))?;
+            snapshots::prepare(session, None, call, std::slice::from_ref(input), None, base_url).map(|_| ())
         }
         "visit" => {
             let target = expand_base(&call.args[0], base_url);

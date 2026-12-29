@@ -1,6 +1,8 @@
 use super::*;
 
+mod collection;
 mod dom;
+mod queue;
 
 pub(super) fn invalid_name(name: &str) -> bool {
     matches!(
@@ -68,7 +70,7 @@ fn location(path: &str) -> Option<String> {
 }
 
 impl SnapshotRead {
-    fn same_source(&self, other: &Self) -> bool {
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Request { slot, .. }, Self::Request { slot: other, .. }) => slot == other,
             (Self::BodyText { .. }, Self::BodyText { .. }) => true,
@@ -78,7 +80,12 @@ impl SnapshotRead {
 }
 
 impl Cursor<'_> {
-    pub(super) fn has_task(&self, start: usize, end: usize) -> Result<bool, String> {
+    pub(super) fn needs_queue(
+        &self,
+        start: usize,
+        end: usize,
+        nested: bool,
+    ) -> Result<bool, String> {
         let mut probe = Cursor {
             src: self.src,
             i: start,
@@ -89,11 +96,14 @@ impl Cursor<'_> {
             if probe.at_string() {
                 probe.skip_string()?;
             } else if let Some(name) = probe.read_ident() {
+                if nested && name == "if" {
+                    return Ok(true);
+                }
                 if name == "cy" {
                     probe.skip_ws();
                     if probe.eat('.') {
                         probe.skip_ws();
-                        if probe.eat_ident("task") {
+                        if nested || probe.eat_ident("task") {
                             return Ok(true);
                         }
                     }
@@ -146,22 +156,27 @@ impl Cursor<'_> {
             }
             input = Some(arg);
             self.skip_ws();
-            if self.eat(',') {
-                let options = self.parse_js_value(env)?;
-                let timeout = options
-                    .get("timeout")
-                    .and_then(Value::as_u64)
-                    .filter(|n| {
-                        *n <= u32::MAX as u64 && options.as_object().is_some_and(|o| o.len() == 1)
-                    })
-                    .ok_or_else(|| self.err("task 选项仅支持 { timeout: 非负整数毫秒 }"))?;
-                task.timeout_ms = Some(timeout);
-                self.skip_ws();
-            }
+            self.task_options(env, &mut task)?;
         }
         self.expect(')')?;
         task.task_input = Some(Box::new(TaskInput::Static(input)));
         Ok(task)
+    }
+
+    fn task_options(&mut self, env: &Env, task: &mut Call) -> Result<(), String> {
+        if self.eat(',') {
+            let options = self.parse_js_value(env)?;
+            let timeout = options
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .filter(|n| {
+                    *n <= u32::MAX as u64 && options.as_object().is_some_and(|o| o.len() == 1)
+                })
+                .ok_or_else(|| self.err("task 选项仅支持 { timeout: 非负整数毫秒 }"))?;
+            task.timeout_ms = Some(timeout);
+            self.skip_ws();
+        }
+        Ok(())
     }
 
     fn task_suffix(
@@ -196,7 +211,7 @@ impl Cursor<'_> {
         env: &Env,
         reads: &mut Reads,
         remaining: &mut usize,
-    ) -> Result<(String, TaskInput), String> {
+    ) -> Result<(Call, TaskInput), String> {
         self.skip_ws();
         self.expect('.')?;
         self.skip_ws();
@@ -205,11 +220,28 @@ impl Cursor<'_> {
         let name = self.task_name()?;
         self.expect(',')?;
         self.skip_ws();
-        let prefix = self.parse_quoted_static()?;
-        self.skip_ws();
-        self.expect('+')?;
-        self.skip_ws();
-        let input = if kind == "domTask" {
+        let prefixed = self.at_string();
+        let prefix = if prefixed {
+            let value = self.parse_quoted_static()?;
+            self.route_tokens(&["+"])?;
+            value
+        } else {
+            String::new()
+        };
+        let input = if kind == "dataTask" {
+            let CallbackRead::Path(path) = self.callback_read(reads, remaining)? else {
+                return Err(self.err("任务参数需要 JSON 路径"));
+            };
+            TaskInput::Data {
+                path,
+                prefix: prefixed.then_some(prefix),
+            }
+        } else if kind == "pageTask" {
+            if self.callback_read(reads, remaining)? != CallbackRead::Path(String::new()) {
+                return Err(self.err("页面任务只允许拼接回调参数"));
+            }
+            TaskInput::Page { prefix }
+        } else if kind == "domTask" {
             self.dom_parts(env, reads, remaining, prefix)?
         } else if kind == "cookieTask" {
             self.expect('(')?;
@@ -325,8 +357,10 @@ impl Cursor<'_> {
             }
         };
         self.skip_ws();
+        let mut task = plain_call("task", vec![name]);
+        self.task_options(env, &mut task)?;
         self.expect(')')?;
-        Ok((name, input))
+        Ok((task, input))
     }
 
     fn callback_expr(
@@ -365,6 +399,15 @@ impl Cursor<'_> {
         reads: &mut Reads,
         remaining: &mut usize,
     ) -> Result<CallbackRead, String> {
+        self.read_path(reads, remaining, false)
+    }
+
+    fn read_path(
+        &mut self,
+        reads: &mut Reads,
+        remaining: &mut usize,
+        extended: bool,
+    ) -> Result<CallbackRead, String> {
         let root = self
             .read_ident()
             .ok_or_else(|| self.err("需要回调参数或只读局部变量"))?;
@@ -382,11 +425,16 @@ impl Cursor<'_> {
                 let mark = self.i;
                 self.skip_ws();
                 if self.eat('(') {
-                    if matches!(name.as_str(), "replace" | "trim" | "slice")
+                    if extended && name == "each" {
+                        self.i = end;
+                        break;
+                    }
+                    if matches!(name.as_str(), "replace" | "trim" | "slice" | "includes")
                         && matches!(
                             read,
                             CallbackRead::Dom {
                                 field: CallbackField::Text
+                                    | CallbackField::Html
                                     | CallbackField::TrimmedText
                                     | CallbackField::NormalizedText,
                                 ..
@@ -401,6 +449,11 @@ impl Cursor<'_> {
                             queries: vec![],
                             field: CallbackField::Elements,
                         };
+                    }
+                    if extended && self.collection_method(&mut read, &name)? {
+                        self.skip_ws();
+                        self.expect(')')?;
+                        continue;
                     }
                     let CallbackRead::Dom {
                         queries,
@@ -444,9 +497,14 @@ impl Cursor<'_> {
                 self.i = end;
                 break;
             };
+            if extended && self.collection_property(&mut read, &field)? {
+                continue;
+            }
             match &mut read {
                 CallbackRead::Path(path)
-                | CallbackRead::Snapshot(SnapshotRead::Request { path, .. }) => {
+                | CallbackRead::Snapshot(SnapshotRead::Request {
+                    path, cast: false, ..
+                }) => {
                     if !path.is_empty() {
                         path.push('.');
                     }
@@ -473,13 +531,9 @@ impl Cursor<'_> {
                 SnapshotRead::Storage(key) | SnapshotRead::DocumentCount(key),
             ) => key.len(),
             CallbackRead::Snapshot(SnapshotRead::BodyText { .. }) => 16,
-            CallbackRead::Dom { queries, .. } => queries
-                .iter()
-                .map(|op| match op {
-                    CallbackQuery::First => 8,
-                    CallbackQuery::Find(selector) => 8 + selector.len(),
-                })
-                .sum(),
+            CallbackRead::Dom { queries, .. } => serde_json::to_vec(queries)
+                .map_err(|_| self.err("元素查询无效"))?
+                .len(),
         };
         *remaining = remaining
             .checked_sub(size + 1)
@@ -619,6 +673,15 @@ impl Cursor<'_> {
     // Only accept complete, read-only declarations and assertions. Never run
     // source text in the page, or extract a passing subset of a callback.
     pub(super) fn assertion_callback(&mut self, method: &str, env: &Env) -> Result<Call, String> {
+        self.callback_body(method, env, &mut Vec::new())
+    }
+
+    fn callback_body(
+        &mut self,
+        method: &str,
+        env: &Env,
+        commands: &mut Vec<Call>,
+    ) -> Result<Call, String> {
         let empty = self.empty_arrow();
         self.expect('(')?;
         self.skip_ws();
@@ -657,6 +720,8 @@ impl Cursor<'_> {
                             name: name.clone(),
                             path: String::new(),
                             guarded: false,
+                            cast: false,
+                            map: false,
                         })
                     } else {
                         CallbackRead::Counter(name.clone())
@@ -671,27 +736,61 @@ impl Cursor<'_> {
         }
         let queued = matches!(
             method,
-            "windowTask" | "cookieTask" | "countTask" | "domTask"
+            "windowTask" | "cookieTask" | "countTask" | "domTask" | "pageTask" | "dataTask"
         );
-        let mut call = plain_call(if queued { "task" } else { method }, Vec::new());
+        if queued && !block && !self.clone().eat_ident("cy") {
+            return Err(self.err("表达式形式的 then 只能返回 cy 命令链"));
+        }
+        let mut call = plain_call(if queued { "then" } else { method }, Vec::new());
+        let mut inputs = vec![];
+        let mut click = None;
         let mut remaining = STATIC_VALUE_BYTES;
         loop {
             self.skip_ws();
             if block && self.eat('}') {
                 break;
             }
-            if queued && self.eat_ident("cy") {
-                if !call.args.is_empty() {
-                    return Err(self.err("每个 then 仅支持一个 cy.task"));
+            if click.is_some() {
+                return Err(self.err("原生点击必须是回调最后一条语句"));
+            }
+            if block
+                && env.mode == Mode::Tasks
+                && matches!(method, "domTask" | "then")
+                && self.eat_ident("if")
+            {
+                click = Some(self.dom_click(&mut reads, &call.checks)?);
+                continue;
+            }
+            let returning = queued && block && self.eat_ident("return");
+            if returning {
+                let mark = self.i;
+                self.skip_ws();
+                if self.src[mark..self.i].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                    return Err(self.err("return 后不能换行"));
                 }
-                let (name, input) = self.queued_task(method, env, &mut reads, &mut remaining)?;
-                call.args.push(name);
-                call.task_input = Some(Box::new(input));
+            }
+            if queued && self.eat_ident("cy") {
+                self.enqueue_command(
+                    method,
+                    env,
+                    &mut reads,
+                    &mut remaining,
+                    commands,
+                    &mut inputs,
+                )?;
                 if !block {
                     break;
                 }
                 self.callback_separator()?;
+                if returning {
+                    self.skip_ws();
+                    self.expect('}')?;
+                    break;
+                }
                 continue;
+            }
+            if returning {
+                return Err(self.err("then 只能返回最后一条 cy 命令链"));
             }
             if block && self.eat_ident("const") {
                 self.skip_ws();
@@ -715,10 +814,18 @@ impl Cursor<'_> {
                 } else {
                     None
                 };
+                if method == "domTask" && self.peek() == Some('[') {
+                    let read = self.text_collection(&name, &mut reads, &mut remaining)?;
+                    reads.insert(name, (read, false));
+                    continue;
+                }
                 let read = match window_read {
                     Some(read) => read,
                     None if env.mode == Mode::Tasks && matches!(method, "domTask" | "then") => {
                         self.dom_expr(env, &mut reads, &mut remaining)?
+                    }
+                    None if method == "countTask" => {
+                        self.request_projection(env, &mut reads, &mut remaining)?
                     }
                     None => self.callback_read(&mut reads, &mut remaining)?,
                 };
@@ -741,6 +848,8 @@ impl Cursor<'_> {
             self.skip_ws();
             let read = if env.mode == Mode::Tasks && matches!(method, "domTask" | "then") {
                 self.dom_expr(env, &mut reads, &mut remaining)?
+            } else if matches!(method, "countTask" | "routeCheck") {
+                self.request_projection(env, &mut reads, &mut remaining)?
             } else if matches!(method, "windowTask" | "windowCheck") {
                 match self.window_read(&mut reads, env)? {
                     Some(read) => read,
@@ -780,6 +889,30 @@ impl Cursor<'_> {
                     }
                     if check.args.len() == 3 {
                         return Err(self.err("expect 最多接受两个断言参数"));
+                    }
+                    if self.peek() == Some('[')
+                        && matches!(
+                            read,
+                            CallbackRead::Dom {
+                                field: CallbackField::Strings,
+                                ..
+                            } | CallbackRead::Snapshot(SnapshotRead::Request { map: true, .. })
+                        )
+                        && matches!(check.args[0].as_str(), "deep.equal" | "have.members")
+                    {
+                        let value = self.parse_js_value(env)?;
+                        if !value
+                            .as_array()
+                            .is_some_and(|a| a.iter().all(Value::is_string))
+                            || check.args.len() != 1
+                        {
+                            return Err(self.err("需要静态字符串数组"));
+                        }
+                        check.args.push(value.to_string());
+                        check.expected_scalar = Some(value);
+                        self.skip_ws();
+                        self.expect(')')?;
+                        break;
                     }
                     let mut probe = self.clone();
                     if probe.read_ident().is_some_and(|name| {
@@ -870,30 +1003,20 @@ impl Cursor<'_> {
                 field: None,
             }));
         }
-        if queued || call.method == "routeCheck" {
-            let input = call
-                .task_input
-                .as_deref()
-                .ok_or_else(|| self.err("缺少 cy.task"))?;
-            if call.checks.iter().any(|(read, _)| match input {
-                TaskInput::Dom(_) => !matches!(read, CallbackRead::Dom { .. }),
-                TaskInput::Locations {first,second,..} => !matches!(read, CallbackRead::Path(p) if location(p).is_some_and(|v|v==*first || v==*second)),
-                TaskInput::Location { field, .. } => {
-                    *read != CallbackRead::Path(format!("location.{field}"))
-                }
-                TaskInput::Route { name, field, .. } => {
-                    !matches!(read, CallbackRead::Counter(p) if p == name) &&
-                    !matches!(read, CallbackRead::Path(p) if field.as_ref().is_some_and(|key| *p == format!("location.{key}")))
-                }
-                TaskInput::Snapshot {read:source,field,..} => {
-                    !matches!(read, CallbackRead::Snapshot(r) if source.same_source(r)) &&
-                    !matches!(read, CallbackRead::Path(p) if field.as_ref().is_some_and(|key| *p == format!("location.{key}")))
-                }
-                _ => true,
-            }) {
-                return Err(self.err("回调只能检查同一拦截变量或同一次页面快照"));
+        let scalar_dom = method == "domTask" && !call.checks.is_empty() && call.checks.iter().all(|(read,_)| {
+            matches!(read, CallbackRead::Dom { field, .. } if *field != CallbackField::Elements)
+        });
+        if !inputs.is_empty() || click.is_some() || scalar_dom {
+            if !inputs.is_empty() {
+                self.check_sources(&inputs, &call.checks)?;
             }
-        } else if call.checks.is_empty() {
+            call.task_input = Some(Box::new(TaskInput::Batch { inputs, click }));
+        } else if call.method == "routeCheck" {
+            self.check_sources(
+                std::slice::from_ref(call.task_input.as_deref().unwrap()),
+                &call.checks,
+            )?;
+        } else if call.checks.is_empty() && commands.is_empty() {
             return Err(self.err("断言回调不能为空"));
         }
         self.skip_ws();

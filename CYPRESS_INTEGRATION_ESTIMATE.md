@@ -5,12 +5,21 @@
 | 运行器 | 适用场景 | 首页和登录 50 份原始规格的执行预检 |
 | --- | --- | --- |
 | Rust（默认） | 项目 API、生成用例、会话覆盖，不加载项目插件 | 登录 R4、R9，2 份共 11 条 |
-| Rust + Node | 可信项目的磁盘规格，支持项目注册的 `cy.task`、受限的 `req.reply` 回调和只读快照 | 登录 R2、R4、R6、R7、R9、R13–R20、R14b，首页 R17、R21、R22，17 份共 80 条 |
+| Rust + Node | 可信项目的磁盘规格，支持项目 `cy.task`、受限的 `req.reply`、DOM 采集、条件点击与嵌套队列 | 登录 R2、R4、R6、R7、R9、R13–R20、R14b，首页 R4、R7、R8、R10、R17、R21、R22，21 份共 105 条 |
 | 官方 Cypress | 复杂拦截、动态 DOM 运算、其他 JavaScript 回调及插件 | 由官方运行器编译和执行，不使用 Rust 预检 |
 
-2026-12-29：新增首页 R21（多卡片异常，6 条）和 R22（分页边界，8 条）。Rust + Node 从 15 份 66 条增至 17 份 80 条。登录 14/22 份、首页 3/28 份通过整份预检。剩余 33 份涉及条件操作、多个任务、数组运算、Vue 实例等。34% 是这批历史规格的兼容率。
+## Rust 补齐路线：V3 / V4 阶段验收（2026-12-29）
 
-macOS Chrome 手动运行 17 份原始规格，79 条通过、仅 NN2 失败，`log` 任务成功 58 次。新增 14 条全部运行通过。R21 的 UU4 断言三个卡片分别有 4、7、1 行；R22 的 VV3 仅记录小数总数，VV4 只断言渲染 1 行，未断言分页总数文字。日志显示 VV3 为“共 7.5 条”、VV4 为空。R17 QQ6 只打印日期文本；登录 R14b 直接拼接的计数是排队时初值，不能充当对应业务断言。
+Rust + Node 从 17 份 80 条增至 **21/50 份、105 条**。登录 14/22 份，首页 7/28 份。42% 是整份规格的预检兼容率。新增首页 R4（状态判定表，8 条）、R7（三卡请求隔离，5 条）、R8（问卷交互，6 条）、R10（异常响应，6 条）。
+
+| 阶段 | 本次支持的行为 | 验收证据 |
+| --- | --- | --- |
+| V3 DOM / jQuery | 限定范围查询、元素下标、HTML / 属性 / 值、逐行文本列和禁用后缀、条件原生点击 | R4 逐行核验按钮和标签；R8 HH5 核验两条下拉选项，HH6 在问卷卡内点搜索，断言请求 `status=4`。Chrome / Firefox 夹具检查同名目标、未命中、禁用与显式重复点击。 |
+| V4 `then` 队列 | 同一回调取一次快照，先完成同步断言，再依次执行多条任务和嵌套命令。每条任务单独计时、报告、可停止；末条返回值可用于后续断言 | R7 GG1 同一回调记录两路请求并核验类型与次数；R10 JJ4 依次记录两项分页文本。夹具验证参数不会被中间的输入修改污染，任务保留 JSON 类型，失败、停止和单步边界阻止后续派发。 |
+
+仅限可完整解析的磁盘脚本。每个 `then` 最多 64 条展开命令、最多嵌套 6 层。原生点击只支持回调末尾的节点存在或长度保护，不重试；命令成功不证明点击后的业务状态。`should` / `and` 仍只做可重试的读取。剩余 29 份还涉及状态化拦截、动态数组与参数、通用控制流、Vue 实例、存储写入和事件。V5 仍需扩展数组运算和断言，V6 处理窗口、存储和事件，V7 做整批回归。任意 JavaScript 使用官方 Cypress。
+
+macOS Chrome 手动运行 21 份原始规格，**104 条通过、仅 NN2 失败，`log` 任务成功 92 次**。新增 25 条全部通过。HH2 虽然通过，但“是否含已停止发布”为 `false`，该文案只打印、不参与断言；JJ4 两项分页文本都为空，同样只记录。R21 的 UU4 断言三个卡片分别有 4、7、1 行；R22 的 VV3 仅记录小数总数，VV4 只断言渲染 1 行，未断言分页总数文字。日志显示 VV3 为“共 7.5 条”、VV4 为空。R17 QQ6 只打印日期文本；登录 R14b 直接拼接的计数是排队时初值，不能充当对应业务断言。
 
 复跑环境：禁用外部代理，本地服务为 `/xhhp-api/public/systemInfoConfig` 和 `/xhhp-api/public/systemDateTime` 提供 HTTP 200、业务码 200 的固定响应（`data` 分别是字符串 `"{}"` 和 `"2026-12-04 10:00:00"`），其余沿用原脚本。前一批 66 条在两个启动接口均返回 404 时出现两条全局提示，正文多出 20 个字符，NN2 和 PP1 均失败；补齐这两个接口后仅 NN2 失败。
 
@@ -18,7 +27,7 @@ macOS Chrome 手动运行 17 份原始规格，79 条通过、仅 NN2 失败，`
 
 可运行不代表每个业务预期都经过断言。登录 R7 的 BB1 在模拟响应延迟 1500 ms 时点击两次（第二次为强制点击），两次实跑都记录 `phoneCode 次数=2`。原脚本只打印次数；要验收防重复提交，需明确观察窗口，并在完成后断言 `cy.get('@phoneCode.all').should('have.length', 1)`。此处是模拟请求次数，不能据此判断短信实际发送量。
 
-预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目、本地应用和上述启动接口就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 17 份规格。此回归检查要求精确复现上述唯一失败；可设置 `TTT_TASK_RESULT` 指向不存在的 JSON 文件以单独留证。
+预检：`TTT_HISTORY_SPECS=/path/to/cypress/e2e cargo test --locked -p ttt-core --lib historical_run_inventory -- --ignored --nocapture`；在命令前增加 `TTT_HISTORY_TASKS=1` 可切换 Rust + Node。原项目、本地应用和上述启动接口就绪后，用 `TTT_TASK_PROJECT=/path/to/project node scripts/rust-dev.mjs test --locked -p ttt --lib rust_node_login_history -- --ignored --nocapture` 复跑这 21 份规格。此回归检查要求精确复现上述唯一失败；可设置 `TTT_TASK_RESULT` 指向不存在的 JSON 文件以单独留证。
 
 支持 `req.reply({body, statusCode?, delay?})`，按查询字段匹配有序分支或局部三元表达式，可引用静态数据工厂和固定长度 `Array.from`。每条路由可绑定多个独立变量：计数、标志、最新的 `req.body` / `req.query` 或按发起顺序追加的历史数组。仅更新变量时保留真实请求。计数与采集可按查询字段过滤，每份历史最多 64 条、合计 1 MiB，不因 `wait` 消费响应而清零。每次尝试重建路由。`then` 读取一次快照，同步断言通过才调用任务；支持页面正文、存储、两个 location 字段和元素文本。日志可截取文本，断言仍检查全文。具体限制见 [runner-api](.agents/skills/runner-api/SKILL.md)。
 

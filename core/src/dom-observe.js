@@ -1,29 +1,112 @@
-// Embedded inside dom_script. Resolve all checks and log segments in one JS turn.
-function observe(checks, parts) {
+// Embedded inside dom_script. Only deserialized operations, never callback source.
+function observe(checks, tasks, click) {
   const cache = new Map()
-  function stateFor(queries, field) {
+  function selectedFor(queries) {
     const key = JSON.stringify(queries)
-    if (!cache.has(key)) {
-      const selected = queries.reduce((items, op) => op.op === 'first'
-        ? items.slice(0, 1) : traverse(items, { op: 'find', sel: op.selector }), nodes)
-      const state = readState(selected, spec.attr)
-      // jQuery css('display') reads the first node only; this is not :visible.
-      state.displayed = !!selected.length && getComputedStyle(selected[0]).display !== 'none'
-      cache.set(key, state)
+    if (cache.has(key)) return cache.get(key)
+    let items = nodes, value, fallback
+    const last = queries[queries.length - 1]
+    // All column checks on a given row collection share one scan.
+    if (last?.op === 'column') {
+      const rows = selectedFor(queries.slice(0, -1))
+      const [index, column] = last.selector
+      if (!rows.value[index]) throw Error('未找到集合中的指定行')
+      return { items: rows.items, value: rows.value[index][column] }
     }
-    const state = cache.get(key)
-    if (field === 'trimmedText') return { ...state, collectionText: state.collectionText.trim() }
-    if (field === 'normalizedText') return { ...state, collectionText: state.collectionText.replace(/\s+/g, ' ').trim() }
-    return state
+    for (const { op, selector: arg } of queries) {
+      switch (op) {
+        case 'first': items = items.slice(0, 1); break
+        case 'index': {
+          const i = arg < 0 ? items.length + arg : arg
+          items = items[i] ? [items[i]] : []
+          break
+        }
+        case 'find': case 'filter': items = traverse(items, { op, sel: arg }); break
+        case 'required': if (!items.length) throw Error('未找到原生节点'); break
+        case 'native': items = Array.from(items[0].querySelectorAll(arg)); break
+        case 'exactText': {
+          const item = items.find(el => (el.textContent || '').trim() === arg)
+          items = item ? [item] : []
+          break
+        }
+        case 'attribute': value = items[0]?.getAttribute(arg) ?? undefined; break
+        case 'class': value = items.some(el => el.classList.contains(arg)); break
+        case 'htmlIncludes': value = (items[0]?.innerHTML || (fallback ?? items[0]?.innerHTML)).includes(arg); break
+        case 'includes': value = items.map(el => el.textContent || '').join('').includes(arg); break
+        case 'or': fallback = arg; break
+        case 'textList': value = items.map(el => (el.textContent || '').trim()).filter(Boolean); break
+        case 'rows':
+          value = items.map(row => {
+            const result = Object.create(null)
+            for (const { key, css, suffix } of arg) {
+              const texts = []
+              for (const el of row.querySelectorAll(css)) {
+                const text = (el.textContent || '').trim()
+                if (text) texts.push(text + (suffix ? (el.className.includes(suffix[0]) ? suffix[1] : suffix[2]) : ''))
+              }
+              result[key] = texts
+            }
+            return result
+          })
+          break
+        default: throw Error('未知元素查询')
+      }
+    }
+    const result = { items, value, fallback }
+    cache.set(key, result)
+    return result
   }
-  const states = checks.map(([queries, field]) => stateFor(queries, field))
-  const argument = parts.map(part => {
+  function read(queries, field) {
+    const { items, value, fallback } = selectedFor(queries)
+    const first = items[0]
+    const text = () => items.map(el => el.textContent || '').join('')
+    switch (field) {
+      case 'length': return items.length
+      case 'text': return text() || fallback || ''
+      case 'textLength': return text().length
+      case 'trimmedText': return text().trim()
+      case 'normalizedText': return text().replace(/\s+/g, ' ').trim()
+      case 'html': return first?.innerHTML || (fallback ?? first?.innerHTML)
+      case 'valueOrNull': return first ? first.value : null
+      case 'valueOrEmpty': return first ? first.value : ''
+      case 'value': return first?.value
+      case 'display': return first && getComputedStyle(first).display
+      case 'displayed': return !!first && getComputedStyle(first).display !== 'none'
+      case 'present': case 'node': case 'nullableNode': return !!first
+      case 'attribute': case 'boolean': case 'strings': case 'rows': return value
+      default: throw Error('未知元素字段')
+    }
+  }
+  const states = checks.map(([queries, field]) => {
+    const { items } = selectedFor(queries)
+    if (field === 'elements') return readState(items, spec.attr)
+    const observed = read(queries, field)
+    // Scalar reads don't need layout or unrelated input values.
+    const state = readState([], null)
+    state.found = !!items.length
+    state.length = field === 'textLength' ? observed : items.length
+    if (field === 'displayed') state.displayed = observed
+    else if (['text', 'trimmedText', 'normalizedText'].includes(field)) state.collectionText = observed
+    else state.observed = observed
+    return state
+  })
+  const args = tasks.map(parts => parts.map(part => {
     if (typeof part === 'string') return part
-    const state = stateFor(part.queries, part.field)
-    let value = part.field === 'length' ? state.length
-      : part.field === 'displayed' ? state.displayed : state.collectionText
+    let value = read(part.queries, part.field)
     if (part.limit != null) value = value.slice(0, part.limit)
-    return part.json ? JSON.stringify(value) : String(value)
-  }).join('')
-  return [states, argument]
+    return String(part.json ? JSON.stringify(value) : value)
+  }).join(''))
+  let outcome = null
+  if (click) {
+    // Only matching positive presence checks can precede this terminal action.
+    // Capture the reference once, even when the first click changes the DOM.
+    const { items } = selectedFor(click.queries)
+    const target = items[click.index]
+    outcome = 'skipped'
+    if (items.length >= click.minimum) {
+      outcome = target.matches(':disabled') ? 'disabled' : 'invoked'
+      for (let n = 0; n < click.times; n++) target.click()
+    }
+  }
+  return [states, args, outcome]
 }

@@ -302,7 +302,7 @@ mod tests {
         for action in [
             "cy.task('log',q)", "cy.wrap(q)", "cy.then(()=>{expect(q.name).to.have.length('1')})",
             "cy.then(()=>{cy.task('log','v='+JSON.stringify(q));q.name='a'})",
-            "cy.then(()=>{cy.task('log','v='+JSON.stringify(q));cy.task('log','v='+JSON.stringify(q))})",
+            "cy.then(()=>{cy.task('log','v='+JSON.stringify(q));cy.task('log','v='+JSON.stringify(other))})",
             "cy.then(()=>{cy.task('log','v='+JSON.stringify(q, null, 2))})",
             "cy.then(()=>{const JSON=q;cy.task('log','v='+JSON.stringify(q))})",
             "cy.intercept('POST','/x',r=>{q=r.body;r.reply({body:1})})",

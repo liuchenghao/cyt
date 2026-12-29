@@ -34,7 +34,7 @@ pub(super) fn assert_callback(
                     .then(|| expand_base(&check.args[1], base_url))
             });
             let element = Subject::Element(locator);
-            poll(stop, budget, || session.query_group(&element, &call.checks, &[]).map_err(classify), |(states, _)| {
+            poll(stop, budget, || session.query_group(&element, &call.checks, &[], None).map_err(classify), |(states, _, _)| {
                 if states.len() != call.checks.len() {
                     return Attempt::Fail("整组查询结果数量不符".into());
                 }
@@ -75,20 +75,91 @@ pub(super) fn assert_callback(
     }
 }
 
-pub(super) fn judge_element_field(field: CallbackField, state: &QueryState, name: &str, expected: &str, third: Option<&str>) -> Attempt {
+pub(super) fn string_array_matches(items: &[Value], name: &str, expected: &str) -> bool {
+    let Ok(mut wanted) = serde_json::from_str::<Vec<String>>(expected) else {
+        return false;
+    };
+    let Some(mut actual) = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    if name == "have.members" {
+        actual.sort_unstable();
+        wanted.sort_unstable();
+    }
+    actual == wanted
+}
+
+pub(super) fn judge_element_field(
+    field: CallbackField,
+    state: &QueryState,
+    name: &str,
+    expected: &str,
+    third: Option<&str>,
+) -> Attempt {
     match field {
         CallbackField::Elements => judge(name, expected, third, state),
-        CallbackField::Length => judge_dom_value(DomField::Length, state, name, expected),
+        CallbackField::Length | CallbackField::TextLength => {
+            judge_dom_value(DomField::Length, state, name, expected)
+        }
+        CallbackField::Node | CallbackField::NullableNode => {
+            if state.found == name.starts_with("not.") {
+                Attempt::Done
+            } else {
+                Attempt::Retry("节点存在性不符".into())
+            }
+        }
+        CallbackField::Present | CallbackField::Boolean => {
+            match state.observed.as_ref().and_then(Value::as_bool) {
+                Some(v) => judge_text(name, expected, if v { "true" } else { "false" }),
+                None => Attempt::Fail("缺少布尔值".into()),
+            }
+        }
+        CallbackField::Attribute
+        | CallbackField::Html
+        | CallbackField::Value
+        | CallbackField::Display => match (name, state.observed.as_ref().and_then(Value::as_str)) {
+            ("exist", Some(_)) | ("be.undefined" | "not.exist", None) => Attempt::Done,
+            (_, Some(v)) => judge_text(name, expected, v),
+            _ => Attempt::Retry("属性不存在".into()),
+        },
+        CallbackField::Rows | CallbackField::Strings => {
+            let Some(items) = state.observed.as_ref().and_then(Value::as_array) else {
+                return Attempt::Fail("未获得集合".into());
+            };
+            let ok = match name {
+                "have.length" => expected.parse::<usize>() == Ok(items.len()),
+                "include" | "not.include" => {
+                    items.iter().any(|v| v == expected) == (name == "include")
+                }
+                "deep.equal" | "have.members" => string_array_matches(items, name, expected),
+                _ => false,
+            };
+            if ok {
+                Attempt::Done
+            } else {
+                Attempt::Retry(format!("集合不满足 {name}"))
+            }
+        }
+        CallbackField::NodeList | CallbackField::ValueOrNull | CallbackField::ValueOrEmpty => {
+            Attempt::Fail("不支持该元素类型".into())
+        }
         CallbackField::Displayed => match state.displayed {
             Some(value) => judge_text(name, expected, if value { "true" } else { "false" }),
             None => Attempt::Fail("未取得 display 状态".into()),
         },
-        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText if name == "have.length.above" => {
+        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText
+            if name == "have.length.above" =>
+        {
             let length = state.collection_text.encode_utf16().count() as i64;
-            if expected.parse::<i64>().is_ok_and(|n| length > n) { Attempt::Done }
-            else { Attempt::Retry(format!("文本长度为 {length}，期望超过 {expected}")) }
+            if expected.parse::<i64>().is_ok_and(|n| length > n) {
+                Attempt::Done
+            } else {
+                Attempt::Retry(format!("文本长度为 {length}，期望超过 {expected}"))
+            }
         }
-        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText => judge_text(name, expected, &state.collection_text),
+        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText => {
+            judge_text(name, expected, &state.collection_text)
+        }
     }
 }
 

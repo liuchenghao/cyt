@@ -175,7 +175,7 @@ fn rust_node_login_history() {
     let mut specs = [2, 4, 6, 7, 9, 13, 14, 15, 16, 17, 18, 19, 20]
         .map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js")).to_vec();
     specs.push("cypress/e2e/login-explore-r14b.cy.js".into());
-    specs.extend([17, 21, 22].map(|round| format!("cypress/e2e/home-explore-r{round}.cy.js")));
+    specs.extend([4, 7, 8, 10, 17, 21, 22].map(|round| format!("cypress/e2e/home-explore-r{round}.cy.js")));
     let request = serde_json::from_value(json!({"project":root,"specs":specs,"engine":"rust-node",
         "browser":browser.path,"headless":true,"manual":true})).unwrap();
     let state = state();
@@ -190,11 +190,11 @@ fn rust_node_login_history() {
     let failures: Vec<_> = result["tests"].as_array().unwrap().iter().filter(|t| t["status"] != "passed").collect();
     // NN2 asserts an empty body at 1200 ms. The app renders a six-unit error
     // toast for the mocked business error, so its queued log must not run.
-    assert_eq!(result["passed"], 79, "{failures:?}");
+    assert_eq!(result["passed"], 104, "{failures:?}");
     assert_eq!(result["failed"], 1);
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["spec"], "cypress/e2e/login-explore-r18.cy.js");
     assert!(failures[0]["name"].as_str().unwrap().contains("NN2"));
     assert_eq!(failures[0]["error"], "第 2 条 expect：bodyText 长度实际为 6，期望 0");
-    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 58);
+    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 92);
 }

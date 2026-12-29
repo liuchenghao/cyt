@@ -209,6 +209,7 @@ pub(crate) struct QueryState {
     pub text: String,
     pub collection_text: String,
     pub displayed: Option<bool>,
+    pub observed: Option<Value>,
     pub value: String,
     pub disabled: bool,
     pub checked: bool,
@@ -218,6 +219,10 @@ pub(crate) struct QueryState {
     pub attr_found: bool,
     pub length: i64,
 }
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ClickOutcome { Skipped, Disabled, Invoked }
 
 enum NativeStubs {
     Chrome,
@@ -533,14 +538,14 @@ impl ChromeSession {
 
     pub(crate) fn query_group(
         &mut self, subject: &Subject, checks: &[(crate::spec::CallbackRead, crate::spec::Call)],
-        parts: &[crate::spec::DomPart],
-    ) -> Result<(Vec<QueryState>, String), String> {
+        parts: &[&[crate::spec::DomPart]], click: Option<&crate::spec::DomClick>,
+    ) -> Result<(Vec<QueryState>, Vec<String>, Option<ClickOutcome>), String> {
         use crate::spec::{CallbackField, CallbackRead};
         let queries: Vec<_> = checks.iter().map(|(read, _)| match read {
             CallbackRead::Dom { queries, field } => (queries.as_slice(), *field),
             _ => (&[][..], CallbackField::Elements),
         }).collect();
-        let body = format!("{}\nreturn observe({}, {})", include_str!("dom-observe.js"), json!(queries), json!(parts));
+        let body = format!("{}\nreturn observe({}, {}, {})", include_str!("dom-observe.js"), json!(queries), json!(parts), json!(click));
         let value = self.eval(&dom_script(subject, &body)?)?;
         serde_json::from_value(value).map_err(|_| "无法确认整组查询结果".into())
     }
@@ -877,7 +882,7 @@ impl ChromeSession {
         self.record_hits(&events)
     }
 
-    fn record_hits(&mut self, events: &Value) -> Result<(), String> {
+    pub(crate) fn record_hits(&mut self, events: &Value) -> Result<(), String> {
         for item in events.as_array().ok_or("无法读取拦截记录")? {
             if item["overflow"] == true { return Err("网络记录超过缓存上限".into()); }
             let Some(route) = self.routes.iter_mut().find(|r| Some(r.id) == item["id"].as_u64()) else { continue };
@@ -899,21 +904,6 @@ impl ChromeSession {
             .find(|route| route.alias == alias)
             .map(|route| i64::from(route.hits))
             .ok_or_else(|| format!("没有名为 {alias} 的拦截"))
-    }
-
-    pub(crate) fn counter_snapshot(&mut self, slot: usize, field: Option<&str>) -> Result<(u32, String), String> {
-        // Read both values in one browser turn: page code may trigger another
-        // request or navigate between separate protocol calls.
-        let location = if let Some(key) = field {
-            let snapshot = self.eval(&format!("[window.__tttNetwork.drain(), location[{}]]", json!(key)))?;
-            self.record_hits(&snapshot[0])?;
-            snapshot[1].as_str().ok_or("无法读取 location 字段")?.to_owned()
-        } else {
-            self.absorb_hits()?;
-            String::new()
-        };
-        let count = self.bound_value(slot)?.as_u64().ok_or("拦截计数类型无效")?;
-        Ok((count as u32, location))
     }
 
     pub(crate) fn flush_bindings(&mut self) -> Result<(), String> {

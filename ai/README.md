@@ -324,12 +324,24 @@ Handlers share state for one run and can return promises. Pass one static JSON v
 omit it; return JSON (up to 1 MiB), including explicit `null` for no result. The command
 `timeout` overrides `taskTimeout` (default 60 s). A timeout or stop closes the process;
 the transport never resends a task. Plugin output goes to stderr, outside the result stream.
-The parser also recognizes a single queued task using a string prefix plus one or two
-location fields or cookie presence. An element `then` can combine collection lengths,
-text, `.trim()`, `.replace(/\s+/g,' ').trim()` and the first element's display check
-(`m.length > 0 && m.css('display') !== 'none'`) in a single task. Single-parameter
-read-only helpers may use local `const` bindings and one return. Synchronous checks
-use the same observation and full text even when logging `JSON.stringify(t.slice(0,N))`.
+A disk-spec `then` can enqueue several tasks and nested `cy` chains (up to 64 expanded
+commands per block and six levels). Dynamic arguments use the callback's snapshot.
+All synchronous checks must pass before dispatch. The nested work runs in order before
+the outer chain resumes, with individual command events, timeouts and stop boundaries.
+The final command yields its subject, including typed JSON returned by a task. A final
+`return cy...` is allowed; mixing a synchronous return with commands is rejected.
+
+Element callbacks support scoped `find`, `filter`, `eq`, `first`, `last`, length, text,
+HTML, attributes, class membership, values and `css('display')`. The display test
+`m.length > 0 && m.css('display') !== 'none'` only reads the first match. Single-argument
+helpers may collect trimmed text columns per row with `each` / `querySelectorAll` /
+`forEach`. String lists support ordered `deep.equal` and unordered `have.members`.
+Logging `JSON.stringify(t.slice(0,N))` preserves the full text for synchronous checks.
+A terminal `if` may guard a native click by node presence or collection length. This
+runs once, on the same node as the observation, before the queue. Only a positive
+presence check on that target may precede the click. Skipped and disabled targets are
+reported separately. Verify resulting application state with a subsequent assertion.
+
 Restricted `intercept` handlers can reply by ordered `if` / `else if` branches with a
 default response, or set a local with a query ternary immediately before `req.reply`.
 Each condition compares a query field or its `String` conversion with a string using
@@ -344,12 +356,13 @@ A route can assign `req.query` or `req.body` to a local initialized to
 individual capture or counter, not the `.all` total. Requests are recorded at start,
 independently of response order or `wait`.
 A history holds up to 64 entries and 1 MiB; overflow and unreadable request bodies fail
-the read. A single callback can check fields and constant indices of one capture and
-pass a prefixed `JSON.stringify` result to a task. `window().then` also supports a
+the read. Multiple tasks can observe separate captures in one callback. A task can use a
+prefixed `JSON.stringify` result; assertions can inspect constant indices, scalar
+`String` conversions and `history.map(q => String(q && q.type))`. `window().then` also supports a
 local derived from `document.body.innerText.trim()` (the application document) or
 `win.localStorage.getItem('key')`. Only UTF-16 text length or storage presence may be
-logged alongside a location field. A separate snapshot can read and log the count from
-`win.document.querySelectorAll('static CSS').length`. Failed synchronous checks cancel the queued task.
+logged alongside a location field. The same callback can also read and log the count from
+`win.document.querySelectorAll('static CSS').length`. Failed synchronous checks cancel the entire queue.
 These extensions are for disk specs only. They do not enable callbacks or tasks in AI
 drafts or the HTTP bridge. Use official Cypress for general JS.
 
