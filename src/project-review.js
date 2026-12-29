@@ -1,7 +1,7 @@
 import { open } from '@tauri-apps/plugin-dialog'
 import { call, desktop } from './api.js'
 import { el, button, field, notice } from './ui.js'
-import { createSourceEditor } from './source-editor.js'
+import { createSourceEditor, linkSourceLines } from './source-editor.js'
 import { createArtifactsView } from './artifacts-view.js'
 
 export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepair = () => true }) {
@@ -100,10 +100,11 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
     validation.className = `form-notice ${value.validation?.ok ? 'ok' : 'bad'}`
     validation.textContent = value.validation?.ok
       ? `语法检查通过：${checks.length} 个用例脚本，${checks.reduce((n, file) => n + (file.tests?.length || 0), 0)} 条用例。`
-      : checks.filter(file => !file.ok).map(file => `${file.path}：${file.error}`).join('\n') || '规格未通过运行器语法检查。'
+      : '规格未通过运行器语法检查。'
     files.replaceChildren()
     editors = value.files.map(file => {
-      const editor = createSourceEditor({ title: file.path, content: file.content,
+      const error = checks.find(check => !check.ok && check.path === file.path)?.error || ''
+      const editor = createSourceEditor({ title: file.path, content: file.content, error,
         editable: file.path.includes('.cy.'), onEditing: reportBusy,
         onSave: content => updateFile(file.path, content) })
       editor.path = file.path
@@ -112,6 +113,16 @@ export function createProjectReview({ runner, onOpen, onBusy, onRepair, canRepai
       files.append(editor.root)
       return editor
     })
+    if (!value.validation?.ok && checks.some(check => !check.ok)) {
+      validation.replaceChildren()
+      for (const check of checks.filter(check => !check.ok)) {
+        const row = el('span', null, check.error)
+        const editor = editors.find(item => item.path === check.path)
+        if (editor) linkSourceLines(row, check.path, editor.lineCount, editor.showLine)
+        if (validation.childNodes.length) validation.append('\n')
+        validation.append(`${check.path}：`, row)
+      }
+    }
     openProject.hidden = true
     artifacts.show(value.artifacts || [],'',value.artifactError || '')
     feedback.set(value.artifactError ? `文档生成失败，可点击“生成 / 刷新项目文档”重试：${value.artifactError}` : '可编辑规格；用例文档、PNG/Markdown 流程图和 XMind 会随项目保存。',value.artifactError?'bad':'')

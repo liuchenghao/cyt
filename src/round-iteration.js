@@ -3,12 +3,29 @@ import { el, button, field, notice } from './ui.js'
 import { createProposal } from './proposal.js'
 import { runRequestId } from './runner-rounds.js'
 import { createArtifactsView } from './artifacts-view.js'
+import { renderSource, revealLine, linkSourceLines } from './source-editor.js'
 
 export function capturedSources(report) {
   const file=report?.files?.find(item=>/(?:^|[/\\])evidence\.json$/.test(item.path))
   if(!file)return []
   try {return JSON.parse(file.content).evidence?.specs?.filter(item=>typeof item.path==='string'&&typeof item.content==='string') || []}
   catch {return []}
+}
+
+// Use only a frame from this spec. Application and Cypress internals have their own line numbers.
+function specFailure(test, official) {
+  if (test.status !== 'failed' || !test.error) return null
+  if (!official) return test.name === '运行中断' ? test.error : null
+  const [message, ...stack] = test.error.split(/\n\s*at\s+/)
+  for (const frame of stack) {
+    const location = frame.replaceAll('\\', '/').trim().match(/:(\d+):\d+\)?$/)
+    if (!location) continue
+    const path = location.input.slice(0, location.index)
+    if (path === test.spec || path.endsWith('/' + test.spec) || path.endsWith('(' + test.spec)) {
+      return `${test.spec}: 第 ${location[1]} 行：${message.trim()}`
+    }
+  }
+  return null
 }
 
 export function createRoundIteration({ entry, runner, onBusy }) {
@@ -25,6 +42,14 @@ export function createRoundIteration({ entry, runner, onBusy }) {
   const sourceViews=el('details','round-source-versions')
   sourceViews.append(el('summary',null,'查看本轮原始用例源码'))
   const sources=capturedSources(entry.report)
+  const locations = new Map()
+  const failures = new Map()
+  for (const test of entry.result?.tests || []) {
+    const detail = specFailure(test, reportOnly)
+    if (!detail) continue
+    if (!failures.has(test.spec)) failures.set(test.spec, new Map())
+    failures.get(test.spec).set(test.error, detail)
+  }
   const scope=el('div','round-iteration-scope')
   for(const source of sources) {
     const label=el('label','check-label'),input=el('input')
@@ -33,7 +58,37 @@ export function createRoundIteration({ entry, runner, onBusy }) {
     label.append(input,el('span',null,source.path));scope.append(label)
     const view=el('details','source-review round-source')
     view.dataset.spec=source.path
-    view.append(el('summary',null,source.path),el('pre','source-code',source.content));sourceViews.append(view)
+    const errors = failures.get(source.path)
+    const code = el('pre','source-code',source.content)
+    // A session can retain 100 rounds. Create individual rows only for opened files.
+    function numberLines() {
+      if (!code.childElementCount) renderSource(code, source.content, errors ? [...errors.values()].join('\n') : '')
+    }
+    view.addEventListener('toggle', () => { if (view.open) numberLines() })
+    view.append(el('summary',null,source.path),code);sourceViews.append(view)
+    locations.set(source.path, {view, code, numberLines, errors, count: errors ? source.content.split('\n').length : 0})
+  }
+  function showSource(spec, line) {
+    const file = locations.get(spec)
+    if (!file) return
+    root.open = true; sourceViews.open = true; file.view.open = true
+    file.numberLines()
+    if (line || file.code.querySelector('.source-error')) revealLine(file.code, line)
+    else file.view.querySelector('summary').scrollIntoView({block:'nearest'})
+  }
+  function linkFailure(node, spec, select) {
+    const file = locations.get(spec)
+    if (!file?.errors) return
+    const text = node.textContent
+    const match = [...file.errors].find(([error]) => text.endsWith(error))
+    if (!match) return
+    if (reportOnly) {
+      node.title = text
+      node.textContent = text.slice(0, -match[0].length) + match[1]
+    }
+    linkSourceLines(node, spec, file.count, line => {
+      if (select(match[0])) showSource(spec, line)
+    })
   }
   const notes=field('探索记录（补充）',{tag:'textarea',rows:3,placeholder:'填写实际观察、操作或请求、初始数据、假设及证据位置。未观察的内容保持待核验。'})
   notes.input.setAttribute('aria-label','本轮探索记录')
@@ -224,5 +279,5 @@ export function createRoundIteration({ entry, runner, onBusy }) {
   const actions=el('div','actions');if(!reportOnly)actions.append(generate)
   exploreActions.append(cancel)
   body.append(actions,feedback.node,proposals,sourceViews);root.append(body);sync()
-  return {root,sync,explore,cancel:cancelCurrent,showSource(spec){root.open=true;sourceViews.open=true;const view=[...body.querySelectorAll('.round-source')].find(item=>item.dataset.spec===spec);if(view){view.open=true;view.scrollIntoView({block:'nearest'})}}}
+  return {root,sync,explore,cancel:cancelCurrent,showSource,linkFailure}
 }

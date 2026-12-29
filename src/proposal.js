@@ -2,6 +2,7 @@ import { call } from './api.js'
 import { el, button, notice } from './ui.js'
 import { diffLines } from './proposal-diff.js'
 import { describeRun } from './runner-view.js'
+import { linkSourceLines, renderSource, revealLine } from './source-editor.js'
 
 export function createProposal({ runner, refresh, rerun, mode = 'generate', onOverlay = () => {}, hasOverlay = () => false, onBusy = () => {} }) {
   const adjusting = mode === 'adjust'
@@ -103,12 +104,6 @@ export function createProposal({ runner, refresh, rerun, mode = 'generate', onOv
     })
   }
 
-  function highlightSource(node, lines) {
-    node.replaceChildren()
-    lines.forEach((line, index) => node.append(el('span', `diff-line ${line.kind}`,
-      line.text + (index < lines.length - 1 ? '\n' : ''))))
-  }
-
   function show(value, context) {
     if (!value?.proposalId || typeof value.original !== 'string' || typeof value.updated !== 'string') {
       throw new Error('AI 返回的修改方案不完整，请重试。')
@@ -126,16 +121,29 @@ export function createProposal({ runner, refresh, rerun, mode = 'generate', onOv
     validation.className = `form-notice ${value.validation?.ok === true ? 'ok' : 'bad'}`
     path.textContent = value.specPath || ''
     const sourceLines = diffLines(value.original, value.updated, { full: true })
-    highlightSource(before, sourceLines.filter(line => line.kind !== 'added'))
-    highlightSource(after, sourceLines.filter(line => line.kind !== 'removed'))
-    script.textContent = value.pageScript || ''
+    renderSource(before, value.original, '', sourceLines.filter(line => line.kind !== 'added'))
+    const error = value.validation?.ok ? '' : value.validation?.error || ''
+    renderSource(after, value.updated, error, sourceLines.filter(line => line.kind !== 'removed'))
+    if (error) linkSourceLines(validation, value.specPath, after.childElementCount, line => {
+      full.open = true
+      revealLine(after, line)
+    })
+    renderSource(script, value.pageScript || '')
     pageReview.hidden = !value.pageScript
     applyPage.hidden = !value.pageScript
     diff.replaceChildren()
     const lines = diffLines(value.original, value.updated)
+    // The compact diff includes up to three unchanged lines before the edit.
+    let oldLine = Math.max(1, sourceLines.findIndex(line => line.kind !== 'context') - 2)
+    let newLine = oldLine
+    diff.style.setProperty('--line-digits', String(Math.max(2, String(sourceLines.length).length)))
     for (const line of lines) {
       const prefix = line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' '
-      diff.append(el('span', `diff-line ${line.kind}`, `${prefix} ${line.text}\n`))
+      const row = el('span', `source-line diff-line ${line.kind}`, `${prefix} ${line.text}\n`)
+      row.dataset.line = String(line.kind === 'removed' ? oldLine : newLine)
+      if (line.kind !== 'added') oldLine++
+      if (line.kind !== 'removed') newLine++
+      diff.append(row)
     }
     if (!lines.length) diff.textContent = '用例源码没有变化。'
     feedback.set()

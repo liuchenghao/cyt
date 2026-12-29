@@ -78,6 +78,7 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .panel .artifacts-body { max-height: none; overflow: visible; }
 .panel .source-code { max-height: none; overflow: visible; }
 .panel .source-review > summary { overflow-wrap: anywhere; }
+.round-source[open] > summary { position: sticky; top: 0; z-index: 1; background: var(--card); padding: 6px 0; color: var(--ink); border-bottom: 1px solid var(--line); }
 .form-notice { font-size: 13px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .form-notice.bad { color: var(--bad); }
 .form-notice.ok { color: var(--good); }
@@ -131,7 +132,11 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .source-editor[open] > summary::before { content: '▾'; }
 .source-editor > summary > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .source-editor-form { display: grid; gap: 10px; margin-top: 10px; }
-.source-editor-input { min-height: 220px; font: 12px/1.6 ui-monospace, Menlo, monospace; }
+.source-input-wrap { display: flex; min-width: 0; }
+.source-editor-gutter, .source-editor-input { font: 12px/20px ui-monospace, Menlo, monospace; }
+.source-editor-gutter { position: relative; flex: none; overflow: hidden; background: var(--side); border: 1px solid var(--line); border-right: 0; border-radius: 8px 0 0 8px; user-select: none; color: var(--muted); }
+.source-editor-gutter pre { position: absolute; top: 10px; right: 1ch; margin: 0; text-align: right; font: inherit; }
+.source-editor-input { min-height: 220px; min-width: 0; margin: 0; border-radius: 0 8px 8px 0; white-space: pre; overflow-wrap: normal; }
 .stream-output { min-height: 50px; max-height: 240px; overflow: auto; margin: 12px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, Menlo, monospace; color: var(--muted); }
 .proposal { display: grid; gap: 14px; }
 .proposal-summary { font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
@@ -143,7 +148,12 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .source-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .source-columns > div { min-width: 0; }
 .source-code { margin: 10px 0 0; padding: 10px; background: var(--bg); border-radius: 6px; max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, Menlo, monospace; }
-.source-columns .diff-line { padding: 0 6px; border-left: 2px solid transparent; }
+.source-line { display: block; position: relative; min-height: 1.6em; padding: 0 6px 0 calc((var(--line-digits) + 4) * 1ch); border-left: 2px solid transparent; }
+.source-line::before { content: attr(data-line); position: absolute; left: 0; top: 0; width: calc((var(--line-digits) + 3) * 1ch); padding-right: 1ch; box-sizing: border-box; text-align: right; color: var(--muted); border-right: 1px solid var(--line); user-select: none; }
+.source-code .source-error { background: rgba(224, 139, 125, 0.15); border-left-color: var(--bad); color: var(--ink); }
+.source-error::before { content: '› ' attr(data-line); color: var(--bad); font-weight: 650; }
+.source-error:focus { outline: 1px solid var(--bad); outline-offset: -1px; }
+.source-jump { font: inherit; color: var(--bad); padding: 0 2px; border: 0; border-radius: 3px; text-decoration: underline; text-underline-offset: 3px; }
 .source-columns .diff-line.added { border-left-color: var(--good); }
 .source-columns .diff-line.removed { border-left-color: var(--bad); }
 .diff-legend { margin-top: 10px; }

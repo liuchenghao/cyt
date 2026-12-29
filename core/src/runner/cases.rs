@@ -1,5 +1,30 @@
 use super::*;
 
+fn preflight_error(source: &str, error: &str, with_tasks: bool) -> String {
+    let engine = if with_tasks { "Rust + Node" } else { "Rust" };
+    let reason = format!("{error}。{engine} 未执行此规格。");
+    if error.ends_with(crate::spec::RETRY_COMMAND_ERROR) {
+        return reason;
+    }
+    if !with_tasks && error.ends_with(crate::spec::TASK_REQUIRES_NODE) {
+        // Check the entire spec without loading a project config or dispatching tasks.
+        match crate::spec::parse_with_tasks(source) {
+            Ok(tests) if !tests.is_empty() => return format!(
+                "{reason}「Rust + Node」预检通过，可信项目可在桌面选择该模式运行磁盘原脚本。"
+            ),
+            Err(next) => {
+                let blocked = format!("{reason}「Rust + Node」预检也未通过：{next}。");
+                if next.ends_with(crate::spec::RETRY_COMMAND_ERROR) {
+                    return blocked;
+                }
+                return format!("{blocked}请在桌面选择「官方 Cypress」运行磁盘原脚本。");
+            }
+            _ => {}
+        }
+    }
+    format!("{reason}如采用原生 Cypress API，可在桌面选择「官方 Cypress」运行磁盘原脚本。")
+}
+
 pub(super) fn run_spec(
     session: &mut ChromeSession,
     policy: CasePolicy<'_>,
@@ -32,7 +57,10 @@ pub(super) fn run_spec(
             }]);
         }
         Ok(tests) => tests,
-        Err(err) => return Err(StepError::Failed(format!("{spec}: {err}。Rust 运行器未执行此规格；如采用原生 Cypress API，可选择「官方 Cypress」运行磁盘上的原脚本。"))),
+        Err(err) => {
+            let detail = preflight_error(source, &err, policy.tasks.is_some());
+            return Err(StepError::Failed(format!("{spec}: {detail}")));
+        }
     };
     let mut results = Vec::new();
     let mut matched = until.is_none();

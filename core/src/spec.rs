@@ -263,6 +263,9 @@ pub(crate) fn parse_spec(source: &str) -> Result<Vec<TestCase>, String> {
     parse(source, Mode::Design)
 }
 
+pub(crate) const TASK_REQUIRES_NODE: &str = "默认 Rust 不加载项目插件，无法执行 cy.task";
+pub(crate) const RETRY_COMMAND_ERROR: &str = "回调会重试，不能执行 cy 命令；请将命令移至独立的 then 回调";
+
 pub(crate) fn parse_run(source: &str) -> Result<Vec<TestCase>, String> {
     parse(source, Mode::Run)
 }
@@ -1869,6 +1872,9 @@ impl<'a> Cursor<'a> {
             self.expect('.')?;
             self.skip_ws();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
+            if method == "task" && env.mode == Mode::Run {
+                return Err(self.err(TASK_REQUIRES_NODE));
+            }
             self.skip_ws();
             if method == "task" && env.mode == Mode::Tasks {
                 if !calls.is_empty() { return Err(self.err("task 需要从 cy 开始")); }
@@ -1878,16 +1884,16 @@ impl<'a> Cursor<'a> {
             }
             if method == "then" && matches!(env.mode, Mode::Tasks | Mode::Run) {
                 let (start, end) = self.clone().capture_balanced('(', ')')?;
-                let needs_queue = self.needs_queue(start, end, env.mode == Mode::Tasks)?;
-                if needs_queue && env.mode == Mode::Run && (window || calls.last().is_some_and(|prev| prev.method == "getCookie")) {
-                    return Err(self.err("回调含 cy.task，请选择「Rust + Node」或「官方 Cypress」"));
+                let queued = self.queue_site(start, end, env.mode == Mode::Tasks)?;
+                if let (Mode::Run, Some(site)) = (env.mode, &queued) {
+                    return Err(site.err(TASK_REQUIRES_NODE));
                 }
                 let element = calls.last().is_some_and(|prev| match prev.method.as_str() {
                     "get" => !prev.args[0].starts_with('@'),
                     "contains" | "find" | "first" | "last" | "eq" | "filter" | "children" | "closest" => true,
                     _ => false,
                 });
-                if env.mode == Mode::Tasks && (needs_queue || (element && !self.empty_arrow())) {
+                if env.mode == Mode::Tasks && (queued.is_some() || (element && !self.empty_arrow())) {
                     let kind = if window && calls.is_empty() { "windowTask" }
                         else if calls.is_empty() || self.empty_arrow() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
@@ -1956,7 +1962,6 @@ impl<'a> Cursor<'a> {
                 break;
             }
             if matches!(method.as_str(), "then" | "window" | "task" | "on") {
-                if method == "task" && env.mode == Mode::Run { return Err(self.err("cy.task 需要选择「Rust + Node」或「官方 Cypress」")); }
                 if env.mode == Mode::Proposal || (matches!(env.mode, Mode::Run | Mode::Tasks) && method == "on") {
                     return Err(self.err(&format!("不支持的命令 {method}，请使用静态命令链")));
                 }

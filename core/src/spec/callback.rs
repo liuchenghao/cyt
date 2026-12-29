@@ -80,12 +80,13 @@ impl SnapshotRead {
 }
 
 impl Cursor<'_> {
-    pub(super) fn needs_queue(
+    // Keep the token position: a multi-line callback can start far above the task.
+    pub(super) fn queue_site(
         &self,
         start: usize,
         end: usize,
         nested: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Self>, String> {
         let mut probe = Cursor {
             src: self.src,
             i: start,
@@ -93,18 +94,26 @@ impl Cursor<'_> {
         };
         while probe.i < end {
             probe.skip_ws();
+            let site = probe.clone();
             if probe.at_string() {
                 probe.skip_string()?;
             } else if let Some(name) = probe.read_ident() {
                 if nested && name == "if" {
-                    return Ok(true);
+                    return Ok(Some(site));
                 }
                 if name == "cy" {
                     probe.skip_ws();
                     if probe.eat('.') {
                         probe.skip_ws();
-                        if nested || probe.eat_ident("task") {
-                            return Ok(true);
+                        if nested {
+                            return Ok(Some(site));
+                        }
+                        // A read such as expect(data.cy.task) is not a task invocation.
+                        if probe.eat_ident("task") {
+                            probe.skip_ws();
+                            if probe.peek() == Some('(') {
+                                return Ok(Some(site));
+                            }
                         }
                     }
                 }
@@ -112,7 +121,7 @@ impl Cursor<'_> {
                 probe.bump();
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn task_name(&mut self) -> Result<String, String> {
@@ -617,6 +626,9 @@ impl Cursor<'_> {
         };
         let window =
             matches!(reads.get(&root), Some((CallbackRead::Path(path), _)) if path.is_empty());
+        if root == "Array" && !window && probe.route_tokens(&[".", "from", "("]).is_ok() {
+            return Err(self.err("window 回调不支持 Array.from(...) 转换集合；querySelectorAll 仅支持读取 length"));
+        }
         if window {
             probe.skip_ws();
             if !probe.eat('.') {
@@ -834,6 +846,9 @@ impl Cursor<'_> {
                 continue;
             }
             if !self.eat_ident("expect") {
+                if matches!(method, "should" | "and") && self.clone().eat_ident("cy") {
+                    return Err(self.err(&format!("{method} {RETRY_COMMAND_ERROR}")));
+                }
                 let statement = self
                     .rest()
                     .split(|ch: char| !is_ident_char(ch) && ch != '.')

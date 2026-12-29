@@ -127,7 +127,7 @@ function selectRound(round) {
     iterationHost.hidden=false
     passedCount.textContent=String(entry.result?.passed || 0);failedCount.textContent=String(entry.result?.failed || 0)
     const outcome=entry.result?.interruption?{label:'已中断',message:entry.result.interruption,kind:'bad'}:describeRun(entry.result || {tests:[]},entry.command || 0)
-    setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(`第 ${entry.round} 轮：${outcome.message}`,outcome.kind)
+    setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(`第 ${entry.round} 轮：${outcome.message}`,outcome.kind,entry)
   } else {
     const latest=history[history.length-1]
     iterationHost.replaceChildren(...(!manualResult&&latest?.iteration?[latest.iteration.root]:[]));iterationHost.hidden=Boolean(manualResult)||!latest?.iteration
@@ -135,7 +135,7 @@ function selectRound(round) {
     passedCount.textContent=String(manualResult ? manualResult.passed : history.reduce((sum,item)=>sum+(item.result?.passed || 0),0))
     failedCount.textContent=String(manualResult ? manualResult.failed : history.reduce((sum,item)=>sum+(item.result?.failed || 0),0))
     const outcome=manualResult?.outcome || aggregateOutcome
-    if(outcome){setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(outcome.message,outcome.kind)}
+    if(outcome){setStatus(outcome.label,outcome.kind==='ok'?'good':outcome.kind);setBanner(outcome.message,outcome.kind,manualResult ? null : firstFailedRound())}
   }
   syncRun();onCases()
 }
@@ -155,9 +155,25 @@ async function reviewRound(entry) {
   await entry.iteration.explore({duringRoundReview:true})
 }
 
-function setBanner(message, kind) {
+function firstFailedRound() {
+  return history.find(entry => entry.result?.tests?.some(test => test.status === 'failed'))
+}
+
+function linkFailure(node, entry, spec) {
+  entry.iteration?.linkFailure(node, spec, error => {
+    if (state.running || state.pageBusy) return false
+    if (selectedRound !== entry.round) selectRound(entry.round)
+    if (node !== banner) setBanner(`第 ${entry.round} 轮：运行失败：${error}`, 'bad', entry, spec)
+    return true
+  })
+}
+
+function setBanner(message, kind, entry, spec) {
   banner.textContent = message || ''
+  banner.removeAttribute('title')
   banner.className = kind === 'ok' ? 'banner ok' : 'banner'
+  const target = spec || entry?.result?.tests?.find(test => test.status === 'failed')?.spec
+  if (target) linkFailure(banner, entry, target)
 }
 
 function setError(message) {
@@ -194,6 +210,7 @@ function syncRun() {
   for(const input of boxes)input.disabled=state.running||state.pageBusy||selectedRound!=null
   if (!state.running) runBtn.disabled = state.pageBusy || selectedRound!=null || selected === 0 || browserSelect.options.length === 0
   for (const button of log.querySelectorAll('.run')) button.disabled = official() || state.running || state.pageBusy || !button.parentElement.dataset.test
+  for (const button of root.querySelectorAll('.source-jump')) button.disabled = state.running || state.pageBusy
   for(const tab of [...sourceTabs.querySelectorAll('button'),...resultTabs.querySelectorAll('button')])tab.disabled=state.running||state.pageBusy||tab.dataset.unavailable==='true'
   for(const entry of history)entry.iteration?.sync()
 }
@@ -570,6 +587,10 @@ runBtn.addEventListener('click', async () => {
         finishRound(entry,result)
         passedCount.textContent = String(summary.passed); failedCount.textContent = String(summary.failed)
         renderSummary(log, result, rowFor, round)
+        for (const row of log.querySelectorAll(`.case.failed[data-round="${round}"]`)) {
+          if (entry.engine !== 'cypress' && row.dataset.test !== '运行中断') continue
+          linkFailure(row.querySelector('.line'), entry, row.dataset.spec)
+        }
         state.activeRunId = ''
         await reviewRound(entry)
       },
@@ -588,7 +609,7 @@ runBtn.addEventListener('click', async () => {
     const outcome = result.interruption ? {label:'已中断',message:result.interruption,kind:'bad'} : result.summary.cancelled ? describeRun({...combined,cancelled:true}) : historyOutcome()
     aggregateOutcome=outcome
     const progress = rounds > 1 ? `已完成 ${result.completed} / ${rounds} 轮。` : ''
-    setBanner(progress + outcome.message, outcome.kind)
+    setBanner(progress + outcome.message, outcome.kind, firstFailedRound())
     setStatus(outcome.label, outcome.kind === 'ok' ? 'good' : outcome.kind)
   } catch (error) { setError(String(error)); setStatus('已中断', 'bad') }
   finally {
