@@ -179,16 +179,22 @@ struct Route {
     /// query 条件分支（来自 `if (String(req.query.k)==='V') reply(A) … reply(B)`）。
     /// 空 = 静态单 body（绝大多数拦截），非空 = 请求时按 query 匹配分支。
     branches: Vec<RouteBranch>,
+    plan: Option<Value>,
 }
 
-fn resolve_route_body(route: &Route, url: &str) -> Result<(u16, String), String> {
+fn resolve_route_body(route: &Route, url: &str, request_body: Option<&str>) -> Result<(u16, String, u64), String> {
+    if let Some(plan) = &route.plan {
+        let reply = crate::v5::response(plan, capture::query(Some(url))?, request_body.map(|s|serde_json::from_str(s).unwrap_or_else(|_|json!(s))).unwrap_or(Value::Null))?;
+        crate::v5::check_reply(&reply)?;
+        return Ok(split_stub(&reply.to_string()));
+    }
     if !route.branches.is_empty() {
         let fields = capture::query(Some(url))?;
         if let Some(branch) = route.branches.iter().find(|b| b.filter.matches(&fields)) {
-            return Ok((branch.status, branch.body.clone()));
+            return Ok((branch.status, branch.body.clone(), branch.delay));
         }
     }
-    Ok((route.status, route.body.clone()))
+    Ok((route.status, route.body.clone(), route.delay))
 }
 
 impl Route {
@@ -229,6 +235,7 @@ enum NativeStubs {
     Firefox { intercept: String, subscription: String },
 }
 
+struct DeferredResponse { due: Instant, method: &'static str, params: Value, route: u64, exchange: Exchange }
 pub(crate) struct ChromeSession {
     ws: Option<Ws>,
     child: Option<Child>,
@@ -242,6 +249,7 @@ pub(crate) struct ChromeSession {
     watch_errors: bool,
     preload: Option<String>,
     native_stubs: Option<NativeStubs>,
+    deferred: Vec<DeferredResponse>,
     inbox: Vec<Value>,
     ignored: HashSet<u64>,
     context: Option<String>,
@@ -348,6 +356,7 @@ impl ChromeSession {
                     watch_errors: false,
                     preload: None,
                     native_stubs: None,
+                    deferred: Vec::new(),
                     inbox: Vec::new(),
                     ignored: HashSet::new(),
                     context: None,
@@ -391,6 +400,7 @@ impl ChromeSession {
             watch_errors: false,
             preload: None,
             native_stubs: None,
+                    deferred: Vec::new(),
             inbox: Vec::new(),
             ignored: HashSet::new(),
             context: None,
@@ -407,6 +417,7 @@ impl ChromeSession {
         if !self.watch_errors && self.routes.is_empty() && self.preload.is_none() && self.native_stubs.is_none() { return Ok(()); }
         self.watch_errors = false;
         self.routes.clear();
+        self.deferred.clear();
         self.publish_script_routes()?;
         match self.native_stubs.take() {
             Some(NativeStubs::Chrome) => {
@@ -538,6 +549,22 @@ impl ChromeSession {
     pub(crate) fn query(&mut self, subject: &Subject) -> Result<QueryState, String> {
         let value = self.eval(&dom_script(subject, "return readState(nodes, spec.attr)")?)?;
         serde_json::from_value(value).map_err(|err| format!("无法确认查询结果：{err}"))
+    }
+
+    pub(crate) fn v5_plan(&mut self, program: &Value, subject: Option<&Subject>, captures: &Value) -> Result<Value, String> {
+        let interpreter = include_str!("v5-plan.js");
+        let script = if program["kind"] == "domTask" {
+            dom_script(subject.ok_or("V5 缺少元素")?, &format!("{interpreter}\nreturn runV5({program}, nodes, {captures})"))?
+        } else {
+            let root = match subject {
+                Some(Subject::Data { value, .. }) => value.clone().unwrap_or(Value::Null),
+                Some(Subject::Page(key)) => json!(self.read_page(key)?),
+                _ => Value::Null,
+            };
+            let root = if matches!(subject, Some(Subject::Data { value: None, .. })) { "undefined".into() } else { root.to_string() };
+            format!("(function(){{{interpreter}\nreturn runV5({program}, {root}, {captures})}})()")
+        };
+        self.page_eval(&script)
     }
 
     pub(crate) fn query_group(
@@ -730,6 +757,7 @@ impl ChromeSession {
             if self.stopped() {
                 return Err("已停止".into());
             }
+            self.flush_deferred()?;
             if Instant::now() > deadline {
                 return Err(format!("{method} 超时"));
             }
@@ -792,12 +820,13 @@ impl ChromeSession {
             self.enable_native_stubs()?;
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let (status, body, delay, branches) = split_stub_branches(raw.unwrap_or_default())?;
+        let plan = raw.and_then(|s| s.strip_prefix('\u{8}')).map(serde_json::from_str::<Value>).transpose().map_err(|e|e.to_string())?;
+        let (status, body, delay, branches) = split_stub_branches(if plan.is_some() { "{}" } else { raw.unwrap_or_default() })?;
         self.routes.push(Route {
             id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(),
             bindings: bindings.iter().map(capture::Capture::new).collect(),
             method: method.to_ascii_uppercase(), pattern: pattern.to_string(),
-            status, body, delay, branches, alias: String::new(), hits: 0,
+            status, body, delay, branches, plan, alias: String::new(), hits: 0,
             completed: VecDeque::new(), overflow: false,
         });
         self.publish_script_routes()
@@ -882,6 +911,7 @@ impl ChromeSession {
                         "captureUrl": route.bindings.iter().any(capture::Capture::needs_url),
                         "captureBody": route.bindings.iter().any(capture::Capture::needs_body),
                         "delay": route.delay,
+                        "plan": route.plan,
                         // query 条件分支也下发给 WebView 的 JS 拦截，
                         // 否则 WebView 模式仍返回静态默认 body（survey 数据丢失）。
                         "branches": route.branches.iter().map(|b| {
@@ -933,6 +963,7 @@ impl ChromeSession {
     pub(crate) fn record_hits(&mut self, events: &Value) -> Result<(), String> {
         for item in events.as_array().ok_or("无法读取拦截记录")? {
             if item["overflow"] == true { return Err("网络记录超过缓存上限".into()); }
+            if let Some(error) = item["error"].as_str() { return Err(error.into()); }
             let Some(route) = self.routes.iter_mut().find(|r| Some(r.id) == item["id"].as_u64()) else { continue };
             if item["started"] == true {
                 route.started(item["url"].as_str(), item["requestBody"].as_str());
@@ -1084,19 +1115,34 @@ impl ChromeSession {
             .and_then(|item| item["value"].as_str()).map(str::to_owned))
     }
 
-    fn native_response(&mut self, method: String, url: String, request_body: Option<String>) -> Result<Option<(u16, String)>, String> {
+    fn defer_response(&mut self,delay:u64,route:u64,exchange:Exchange,method:&'static str,params:Value)->Result<(),String>{
+        if self.deferred.len()>=128{return Err("原生待响应请求超过 128 条".into())}
+        let due=Instant::now().checked_add(Duration::from_millis(delay)).ok_or("响应延迟超限")?;
+        self.deferred.push(DeferredResponse{due,method,params,route,exchange});self.flush_deferred()
+    }
+    fn flush_deferred(&mut self)->Result<(),String>{
+        while let Some(i)=self.deferred.iter().position(|r|r.due<=Instant::now()){
+            let reply=self.deferred.remove(i);
+            let id=self.send_only(reply.method,reply.params)?;self.ignored.insert(id);
+            if let Some(route)=self.routes.iter_mut().find(|r|r.id==reply.route){route.complete(reply.exchange)}
+        }
+        Ok(())
+    }
+    fn native_response(&mut self, method: String, url: String, request_body: Option<String>) -> Result<Option<(u16, String, u64, u64, Exchange)>, String> {
         let Some(route) = self.routes.iter_mut().rev()
             .find(|r| method.eq_ignore_ascii_case(&r.method) && url_matches(&r.pattern, &url)) else { return Ok(None); };
         if !route.mock { return Ok(None); }
-        let (status, body) = resolve_route_body(route, &url)?;
-        let encoded = b64(body.as_bytes());
         route.started(Some(&url), request_body.as_deref());
-        route.complete(Exchange {
+        let posted=request_body.as_deref().or_else(||matches!(method.as_str(),"GET"|"HEAD").then_some(""));
+        if route.plan.is_some() && posted.is_none(){return Err("原生资源拦截无法同步读取此请求体".into())}
+        let (status, body, delay) = resolve_route_body(route, &url, posted)?;
+        let encoded = b64(body.as_bytes());
+        let exchange=Exchange {
             method, url, status,
             request_body: request_body.filter(|s| s.len() <= 1024 * 1024),
             response_body: (body.len() <= 1024 * 1024).then_some(body),
-        });
-        Ok(Some((status, encoded)))
+        };
+        Ok(Some((status, encoded, delay, route.id, exchange)))
     }
 
     fn answer_paused(&mut self, event: &Value) -> Result<(), String> {
@@ -1118,8 +1164,8 @@ impl ChromeSession {
         let posted = event.pointer("/params/request/postData").and_then(Value::as_str)
             .or_else(|| (event.pointer("/params/request/hasPostData") != Some(&Value::Bool(true))).then_some(""));
         let prepared = self.native_response(method, url, posted.map(str::to_owned))?;
-        if let Some((status, body)) = prepared {
-            let id = self.send_only(
+        if let Some((status, body, delay, route, exchange)) = prepared {
+            self.defer_response(delay, route, exchange,
                 "Fetch.fulfillRequest",
                 json!({
                     "requestId": request_id,
@@ -1128,7 +1174,6 @@ impl ChromeSession {
                     "body": body
                 }),
             )?;
-            self.ignored.insert(id);
             return Ok(());
         }
         let id = self.send_only("Fetch.continueRequest", json!({ "requestId": request_id }))?;
@@ -1262,8 +1307,8 @@ impl ChromeSession {
             .unwrap_or("")
             .to_string();
         let prepared = self.native_response(method, url, None)?;
-        if let Some((status, body)) = prepared {
-            let id = self.send_only(
+        if let Some((status, body, delay, route, exchange)) = prepared {
+            self.defer_response(delay, route, exchange,
                 "network.provideResponse",
                 json!({
                     "request": request_id,
@@ -1274,7 +1319,6 @@ impl ChromeSession {
                     "body": { "type": "base64", "value": body }
                 }),
             )?;
-            self.ignored.insert(id);
             return Ok(());
         }
         let id = self.send_only("network.continueRequest", json!({ "request": request_id }))?;
@@ -1479,7 +1523,7 @@ fn split_text_pattern(raw: String) -> (String, bool) {
 }
 
 pub fn network_hook(payload: &str) -> String {
-    format!("({})({payload})", include_str!("network.js"))
+    format!("(function(){{ {}\n return ({})({payload}) }})()", include_str!("v5-plan.js"), include_str!("network.js"))
 }
 
 fn url_matches(pattern: &str, url: &str) -> bool {

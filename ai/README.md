@@ -393,6 +393,25 @@ carry original source lines and assertion indices. The UI opens and highlights t
 round's captured source, with line numbers kept out of copied code. See
 [the V5 acceptance record](../CYPRESS_INTEGRATION_ESTIMATE.md) for results and remaining work.
 
+The completed V5 disk extension also compiles bounded local `let`, `each`/`forEach`,
+conditions, collection expressions, pure helpers and block callback arguments to a fixed
+AST. It never evaluates spec source. Each observation prepares all checks and arguments;
+checks must pass before any task dispatch. Synchronous returns must be final complete
+JSON or undefined and cannot mix with tasks. Helper callbacks retain their caller's
+lexical static values. Plans have step, depth, operation, task and byte limits; runtime
+type errors remain failures even after structural preflight.
+
+Dynamic replies can use decimal `Number` conversions yielding safe integers, arithmetic,
+and `Array.from` with a computed length in 0..1000 plus pure record factories. Fetch/XHR
+and native resource responses share a restricted pure subset (no `JSON.stringify`);
+status codes are 200..599 and delays 0..300000 ms. Native delays are queued without
+blocking other protocol traffic. State mutations, dynamic storage, events and Vue access
+remain V6 work. See the latest V5 acceptance section in
+[CYPRESS_INTEGRATION_ESTIMATE.md](../CYPRESS_INTEGRATION_ESTIMATE.md).
+These capabilities apply only to explicitly selected trusted disk specs with Rust + Node;
+the public manifest and AI generation scope are unchanged. Manual regression creates no
+round or exploration artifacts. Count completed task events once, excluding running events.
+
 V5's second batch lowers pure request history operations in source order: `filter`
 by a static scalar or `!= null`, `map` of a field, scalar `String` conversion or
 a static object projection, constant property/index reads and `list[list.length - 1]`.
@@ -405,6 +424,25 @@ though JSON array logs show null. Objects omit undefined properties. `deep.equal
 compares projected object arrays in order; `have.members` supports scalar members
 with duplicate counts. An empty last item is undefined, and reading its fields fails.
 These disk-spec extensions do not enlarge the public API used for generated drafts.
+
+V5's third batch also projects data at request start, for example
+`seen.push({name:req.query.name,id:req.body.row.id,current:String(req.query.current)})`.
+A single projection may read both query and body from the same request. Named fields
+must be unique (at most 32); dotted paths have at most 32 segments. Missing terminal
+fields are omitted, while explicit null, false, zero and empty strings remain typed.
+Missing or null intermediate paths fail the read. `let q=null` followed by `q={...}`
+replaces the latest object rather than merging its previous fields.
+`seen.push(String(req.query.current))` builds a scalar string history; supported inputs
+are strings, safe integers, booleans, null and missing terminal fields (`"undefined"`).
+Arrays, objects, non-integral numbers and unsafe integers are rejected by this conversion.
+JSON numbers `1.0`, `1e3` and `-0.0` become `"1"`, `"1000"` and `"0"` respectively.
+Uncast individual fields must be collected inside an object. Dynamic keys, fallbacks,
+arithmetic and arbitrary callbacks remain unsupported. Query conditions filter captures,
+not the `.all` total. A projection without reply still listens to the real response.
+Histories retain the 64-entry and 1 MiB limits, including duplicated projected data.
+Raw captured arrays support ordered `deep.equal`; unordered `have.members` still
+requires scalar members and preserves duplicate counts. These are trusted disk-spec
+extensions only, with no change to the manifest used for generated drafts.
 
 Only `link` requires page probing. Document/manual-only generation needs no opened project;
 tests require an opened project but grant no general code-reading access. Unselected stale inputs

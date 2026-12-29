@@ -11,6 +11,7 @@ mod runner;
 mod runner_api;
 mod server;
 mod spec;
+mod v5;
 mod design;
 pub use design::{describe_spec, CaseDesign, DesignPhase};
 

@@ -969,9 +969,89 @@ fn nested_queue_uses_one_snapshot_and_stops_at_each_command_boundary() {
 }
 
 #[test]
+fn request_capture_projections_preserve_start_order_and_cancel_tasks_in_browsers() {
+    run_fixture(r#"<!doctype html><button id=batch onclick=sendEntries()>send</button><span id=done></span>
+    <button id=read onclick="fetch('/items.json?id=live')">read</button>
+    <script>async function sendEntries(){for(const [kind,value] of [['A',{id:1,active:false,empty:null}],['skip',null],['A',{id:2,active:true,empty:null}]])
+    await fetch('/entries?kind='+kind+'&current='+value?.id,{method:'POST',body:JSON.stringify(value)});document.querySelector('#done').textContent='done'}</script>"#, r#"
+        it('projects query and body at request start and preserves missing fields',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries*',r=>{
+                if(String(r.query.kind)==='A') seen.push({id:r.body.id,current:String(r.query.current),active:r.body.active,empty:r.body.empty,missing:r.body.missing})
+                r.reply({body:{}})
+            }).as('entries')
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.get('@entries.all').should('have.length',3)
+            cy.then(()=>{
+                cy.task('echo','ids='+JSON.stringify(seen.map(r=>r.id))).should('eq','ids=[1,2]')
+                expect(seen).to.deep.equal([{id:1,current:'1',active:false,empty:null},{id:2,current:'2',active:true,empty:null}])
+                expect(seen[0].missing).to.be.undefined
+                expect(seen[1].empty).to.be.null
+                expect(seen[seen.length - 1].id).to.eq(2)
+            })
+        })
+        it('scalar String histories preserve query order',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries*',r=>{seen.push(String(r.query.current));r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{
+                cy.task('echo','current='+JSON.stringify(seen)).should('eq','current=["1","undefined","2"]')
+                expect(seen).to.deep.equal(['1','undefined','2'])
+                expect(seen).to.include('1')
+            })
+        })
+        it('latest object capture replaces the previous object',()=>{
+            let q=null
+            cy.intercept('POST','/entries*',r=>{
+                if(String(r.query.kind)==='A') q={id:r.body.id,missing:r.body.missing}
+                r.reply({body:{}})
+            })
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{expect(q.id).to.eq(2);expect(q.missing).to.be.undefined})
+        })
+        it('listener projections preserve the real response',()=>{
+            const seen=[]
+            cy.intercept('GET','/items.json*',r=>{seen.push({id:r.query.id})}).as('real')
+            cy.visit('/')
+            cy.get('#read').click()
+            cy.wait('@real').its('response.body.rows.0.id').should('eq',42)
+            cy.then(()=>{
+                cy.task('echo','real='+JSON.stringify(seen)).should('eq','real=[{"id":"live"}]')
+                expect(seen).to.deep.equal([{id:'live'}])
+            })
+        })
+        it('wrong projected value fails before a queued task',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries*',r=>{
+                if(String(r.query.kind)==='A') seen.push({id:r.body.id})
+                r.reply({body:{}})
+            })
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{cy.task('never','projected='+JSON.stringify(seen));expect(seen[0].id).to.eq(99)})
+        })
+        it('an absent intermediate body field fails instead of becoming undefined',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries*',r=>{seen.push({id:r.body.row.id});r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{cy.task('never','invalid path='+JSON.stringify(seen));expect(seen.length).to.eq(3)})
+        })
+    "#, 4, &["属性 seen.0.id 不满足 eq", "中间字段不存在或为 null"], Some(&Echo));
+}
+
+#[test]
 fn request_arrays_preserve_order_types_and_missing_values_in_browsers() {
-    run_fixture(r#"<!doctype html><button id=batch onclick=run()>send</button><span id=done></span>
-    <script>async function run(){for(const body of [{id:1,kind:'A',value:null},{id:2,kind:'B'},{id:3,kind:'A',value:false}])
+    run_fixture(r#"<!doctype html><button id=batch onclick=sendEntries()>send</button><span id=done></span>
+    <script>async function sendEntries(){for(const body of [{id:1,kind:'A',value:null},{id:2,kind:'B'},{id:3,kind:'A',value:false}])
     await fetch('/entries',{method:'POST',body:JSON.stringify(body)});document.querySelector('#done').textContent='done'}</script>"#, r#"
         it('filters and projects the same captured history',()=>{
             const seen=[]
@@ -1250,4 +1330,205 @@ fn scoped_dom_and_nested_tasks_in_browsers() {
     for expected in ["已调用原生 click() 2 次", "目标已禁用", "条件未满足"] {
         assert!(details.iter().any(|d| d.starts_with(expected)), "{details:?}");
     }
+}
+
+#[test]
+fn v5_plans_compute_dynamic_responses_and_local_collections_in_browsers() {
+    struct Echo;
+    impl super::TaskRunner for Echo {
+        fn execute(&self,name:&str,arg:Option<serde_json::Value>,_:Option<u64>,_:&mut dyn FnMut()->Result<(),String>)->Result<serde_json::Value,String>{
+            assert_ne!(name,"never","断言失败不能调用任务");Ok(arg.unwrap_or(serde_json::Value::Null))
+        }
+    }
+    run_fixture(r#"<!doctype html><ul><li>x</li><li>xy</li><li>z</li><li>xy</li></ul>
+    <button id=send onclick=sendEntries()>send</button><pre id=result></pre>
+    <button id=native onclick="const start=performance.now();const image=new Image();image.onerror=()=>{document.querySelector('#native-result').textContent=String(performance.now()-start>=40)};image.src='/native?n=2';document.body.append(image)">native</button><pre id=native-result></pre>
+    <script>async function sendEntries(){try{document.querySelector('#result').textContent='start';let r=await fetch('/entries?current=2&size=3');let v=await r.json();document.querySelector('#result').textContent=JSON.stringify(v)}catch(e){document.querySelector('#result').textContent=e.message}}</script>"#,r#"
+        const Row=(id,name)=>({id,name})
+        function tail(xs){const last=xs[xs.length-1];return last?last.name:'empty'}
+        function readRows(cb){return cy.window().then(w=>{const rows=Array.from(w.document.querySelectorAll('li'));const extra=[];cb(rows,extra)})}
+        function elements(){return cy.get('ul')}
+        function inspect(target,label){target.then(c=>{let count=0;c.find('li').each((i,n)=>{count=count+1});expect(count).to.eq(4);cy.task('echo',label+count)})}
+        it('dynamic Number arithmetic and Array.from are read at request start',()=>{
+            const seen=[]
+            cy.intercept('GET','/entries*',req=>{
+                seen.push(req.query)
+                const page=Number(req.query.current)
+                const size=Number(req.query.size)
+                const records=Array.from({length:size},(_,i)=>Row((page-1)*size+i+1,'row'+i))
+                req.reply({body:{records,total:records.length}})
+            }).as('rows')
+            cy.visit('/')
+            cy.get('#send').click()
+            cy.get('#result').should('contain','row2')
+            cy.wait('@rows').its('response.body.records.0.id').should('eq',4)
+            cy.then(()=>{
+                const last=seen[seen.length-1]
+                if(last){expect(['1','2'].includes(last.current)).to.eq(true)}
+                cy.task('echo','length='+(last&&last.current?last.current.length:0))
+            })
+        })
+        it('let each updates the last match and retains empty fallback',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{
+                const items=c.find('li')
+                let found=''
+                items.each((i,el)=>{const t=el.textContent||'';if(t.length===2&&t.includes('x'))found=t})
+                cy.task('echo','found='+found)
+                expect(found).to.eq('xy')
+                let empty='none'
+                c.find('.absent').each((i,n)=>{empty=n.textContent})
+                expect(empty).to.eq('none')
+            })
+        })
+        it('pure helper callbacks and local arrow helpers yield typed values',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const count=(sel)=>w.document.querySelectorAll(sel).length
+                const rows=Array.from(w.document.querySelectorAll('li')).map(n=>({name:(n.textContent||'').trim()}))
+                expect(count('li')).to.eq(4)
+                expect(tail(rows)).to.eq('xy')
+                cy.task('echo','tail='+tail(rows)+' count='+count('li'))
+            })
+        })
+        it('conditional assertions skip inactive paths and retain types',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{
+                let last=null
+                c.find('li').each((i,n)=>{if(n.textContent==='xy')last=n})
+                expect(last?last.textContent:'missing').to.eq('xy')
+                if(c.find('.absent').length){expect(last.missing.path).to.eq('never')}
+                const values=[null,false,0,'']
+                expect(values.filter(v=>v!==null)).to.deep.equal([false,0,''])
+                cy.task('echo','done='+values.length)
+            })
+        })
+        it('native resource replies use the same response plan and delay',()=>{
+            cy.intercept('GET','/native*',req=>{
+                const n=Number(req.query.n)
+                const rows=Array.from({length:n},(_,i)=>Row(i+1,'native'+i))
+                req.reply({body:{rows},delay:50,statusCode:201})
+            }).as('native')
+            cy.visit('/')
+            cy.get('#native').click()
+            cy.wait('@native').its('response.statusCode').should('eq',201)
+            cy.get('@native.all').should('have.length',1)
+            cy.get('#native-result').should('have.text','true')
+        })
+        it('higher order callbacks and command helper parameters preserve values',()=>{
+            cy.visit('/')
+            readRows((rows)=>{
+                expect(rows.length).to.eq(4)
+                cy.task('echo','first='+rows[0].textContent)
+            })
+            inspect(elements(),'items=')
+        })
+        it('returns a computed scalar and keeps user JSON separate from interpreter values',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{let count=0;c.find('li').each((i,n)=>{count=count+1});return count}).should('eq',4)
+            cy.get('ul').then(c=>{
+                const value={builtin:'Array',collection:true,lambda:true,nodes:[1,2]}
+                const items=[value]
+                expect(items[0]).to.eq(value)
+                expect(items).to.include(value)
+                expect(items).to.not.include({builtin:'Array',collection:true,lambda:true,nodes:[1,2]})
+                expect(value.nodes).to.deep.equal([1,2])
+                expect(value).to.not.eq({builtin:'Array',collection:true,lambda:true,nodes:[1,2]})
+                cy.task('echo','tag='+JSON.stringify(value))
+            })
+        })
+        it('empty collections arithmetic bounded dates and undefined retain their types',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{
+                let total=0
+                c.find('li').each((i,n)=>{total=total+1})
+                const empty=[]
+                expect(empty.some(n=>true)).to.eq(false)
+                expect(empty.every(n=>false)).to.eq(true)
+                expect(Number(' 2e1 ')+total).to.eq(24)
+                expect(Number(null)).to.eq(0)
+                const dates=['2026-12-29','x2026-12-29','202x-12-29','12345-']
+                expect(dates.filter(t=>/^\d{4}-/.test(t))).to.deep.equal(['2026-12-29'])
+                const max=Array.from({length:1000},(_,i)=>i)
+                expect(max[999]).to.eq(999)
+                expect(Array.from({length:0},(_,i)=>i)).to.deep.equal([])
+                cy.task('echo','total='+total)
+            })
+            cy.get('ul').then(c=>{const v=[];return v[0]}).then(value=>{
+                const values=[value]
+                expect(values[0]).to.be.undefined
+                expect(values).to.include(undefined)
+                expect(values).to.not.include(null)
+                cy.task('echo','undefined='+String(values[0]))
+            })
+        })
+        it('separate captures and counts share one immutable observation',()=>{
+            const first=[]
+            const second=[]
+            let count=0
+            cy.intercept('GET','/entries*',req=>{
+                first.push(req.query)
+                second.push({current:req.query.current})
+                count++
+                req.reply({body:{ok:true}})
+            }).as('entries')
+            cy.visit('/')
+            cy.get('#send').click()
+            cy.wait('@entries')
+            cy.then(()=>{
+                const rows=first.filter(q=>q.current==='2'||true)
+                const last=rows[second.length-1]
+                expect(last.current).to.eq(second[0].current)
+                expect(rows[rows.length-2]).to.be.undefined
+                cy.task('echo','count='+count+' current='+last.current)
+            })
+            cy.window().then(w=>{
+                expect(count).to.eq(1)
+                expect(w.location.pathname).to.eq('/')
+                cy.task('echo','count='+count+' path='+w.location.pathname+' hash='+w.location.hash)
+            })
+        })
+        it('failed conditional checks cancel all prepared tasks',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{
+                let found=''
+                c.find('li').each((i,n)=>{if(n.textContent==='xy')found=n.textContent})
+                cy.task('never','found='+found)
+                if(found){expect(found).to.eq('wrong')}
+            })
+        })
+        it('undefined array members do not equal null',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{
+                const rows=Array.from(c[0].querySelectorAll('li')).map(n=>({text:n.textContent}).missing)
+                expect(rows).to.deep.equal([null,null,null,null])
+                cy.task('never','rows='+JSON.stringify(rows))
+            })
+        })
+        it('wrong precedence cannot coerce an invalid comparison to a pass',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{const value='n='+c.length>0&&true;expect(value).to.eq(true);cy.task('never',value)})
+        })
+        it('unsafe arithmetic stops before dispatch',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{const value=1/0;expect(value).to.eq(0);cy.task('never',value)})
+        })
+        it('oversized computed arrays are never truncated',()=>{
+            cy.visit('/')
+            cy.get('ul').then(c=>{const values=Array.from({length:1001},(_,i)=>i);expect(values.length).to.eq(1000);cy.task('never',values)})
+        })
+        it('wrong input types cannot be used as selectors',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{const count=sel=>w.document.querySelectorAll(sel).length;expect(count(1)).to.eq(0);cy.task('never','x')})
+        })
+        it('conditional aliases cannot mutate an input snapshot',()=>{
+            cy.wrap([1]).then(input=>{
+                let values=[]
+                if(input.length){values=input}
+                values.push(2)
+                expect(input.length).to.eq(2)
+                cy.task('never','modified')
+            })
+        })
+    "#,9,&["期望 eq wrong","deep.equal","关系比较需要同类型","安全整数","Array.from 长度必须为 0..1000","DOM 查询需要文本参数","只能修改本回调创建的局部数组"],Some(&Echo));
 }

@@ -210,6 +210,21 @@ fn rust_node_v5_history() {
     assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 6);
 }
 
+#[test]
+#[ignore = "requires TTT_TASK_PROJECT and the local app with its fixed startup responses"]
+fn rust_node_v5_completed_history() {
+    let specs = [1, 2, 11, 14, 16, 18].map(|round| format!("cypress/e2e/home-explore-r{round}.cy.js")).to_vec();
+    let (result, tasks) = run_history(specs);
+    let tests = result["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 41, "{result}");
+    for failure in tests.iter().filter(|t| t["status"] != "passed") {
+        eprintln!("V5 business result: {} / {}: {}", failure["spec"], failure["name"], failure["error"]);
+    }
+    assert_eq!(result["passed"], 41, "{result}");
+    assert_eq!(result["failed"], 0, "{result}");
+    assert_eq!(tasks.iter().filter(|t|t["status"] == "passed").count(), 54);
+}
+
 fn run_history(specs: Vec<String>) -> (Value, Vec<Value>) {
     let root = std::env::var("TTT_TASK_PROJECT").unwrap();
     let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();

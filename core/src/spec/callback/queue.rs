@@ -8,8 +8,41 @@ impl Cursor<'_> {
         kind: &str,
         env: &Env,
     ) -> Result<Vec<Call>, String> {
+        if kind == "countTask" || (kind == "windowTask" && self.empty_arrow()) {
+            let mut read = self.clone();
+            if let Ok(call) = read.assertion_callback("routeCheck", env) {
+                *self = read;
+                return Ok(vec![call]);
+            }
+        }
         let mut commands = vec![];
-        let observation = self.callback_body(kind, env, &mut commands)?;
+        let mut normal = self.clone();
+        let observation = match normal.callback_body(kind, env, &mut commands) {
+            Ok(call)
+                if matches!(kind, "countTask" | "windowTask")
+                    && call.task_input.is_none()
+                    && !call.checks.is_empty() =>
+            {
+                let mut plan = self.clone();
+                let calls = plan.v5_then(kind, env)?;
+                *self = plan;
+                return Ok(calls);
+            }
+            Ok(call) => {
+                *self = normal;
+                call
+            }
+            Err(original) => {
+                let mut plan = self.clone();
+                return match plan.v5_then(kind, env) {
+                    Ok(calls) => {
+                        *self = plan;
+                        Ok(calls)
+                    }
+                    Err(_) => Err(original),
+                };
+            }
+        };
         if observation.task_input.is_some() || !observation.checks.is_empty() {
             commands.insert(0, observation);
         }
@@ -165,7 +198,6 @@ mod tests {
             "cy.task('a','n='+c.length); cy.get('button').then(x=>{x.remove()})",
             "cy.task('a','n='+c.length); cy.get('button').should(x=>{cy.task('bad','n='+x.length)})",
             "cy.task('a','n='+c.attr('id','new'))",
-            "cy.task('a','n='+c.length>0&&c.css('display')!=='none')",
         ] {assert!(parse_with_tasks(&source(invalid)).is_err(),"{invalid}");}
         let many = "cy.task('echo','n='+c.length);".repeat(65);
         assert!(parse_with_tasks(&source(&many)).is_err());

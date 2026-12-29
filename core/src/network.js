@@ -53,11 +53,33 @@ function installNetwork(config) {
       if (route.captureUrl) event.url = text(url.href)
       if (route.captureBody) event.requestBody = text(body)
       emit(event)
-      const stub = route.mock && (route.branches.find(({ filter }) => {
+      let stub = route.mock && (route.branches.find(({ filter }) => {
         const values = url.searchParams.getAll(filter.key)
         const actual = !values.length ? undefined : values.length === 1 ? values[0] : values
         return ((filter.cast ? String(actual) : actual) === filter.value) !== filter.negative
       }) || route)
+      if (route.plan) {
+        const query = Object.create(null)
+        for (const [k,v] of url.searchParams) {
+          if (!Object.prototype.hasOwnProperty.call(query,k)) query[k]=v
+          else if (Array.isArray(query[k])) query[k].push(v)
+          else query[k]=[query[k],v]
+        }
+        const raw = text(body)
+        let parsed = raw
+        try { parsed=JSON.parse(raw) } catch {}
+        const output=runV5(route.plan,{query,body:parsed},{})
+        let error=output.error
+        if(output.result?.missing?.length)error='V5 动态响应数组不能含 undefined'
+        const reply=output.result?.value
+        if (!error && (!output.result?.defined || reply===null || typeof reply!=='object' || Array.isArray(reply)
+          || Object.keys(reply).some(k=>!['body','statusCode','delay'].includes(k))
+          || !Object.prototype.hasOwnProperty.call(reply,'body')
+          || (reply.statusCode!==undefined && (!Number.isInteger(reply.statusCode)||reply.statusCode<200||reply.statusCode>599))
+          || (reply.delay!==undefined && (!Number.isInteger(reply.delay)||reply.delay<0||reply.delay>300000)))) error='V5 动态响应格式或状态无效'
+        if (error) { emit({id,error}); throw Error(error) }
+        stub={status:reply.statusCode??200,body:JSON.stringify(reply.body),delay:reply.delay??0}
+      }
       return {
         stub,
         finish(status, requestBody, responseBody) {

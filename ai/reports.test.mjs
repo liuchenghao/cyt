@@ -95,7 +95,7 @@ test('batch reports only aggregate trusted stored results, reject foreign/missin
   const batch=store.batch({project,reportIds:[first.reportId,second.reportId],requestedRounds:2,summary:{passed:999}})
   assert.match(batch.files[0].content,/通过：1/)
   assert.match(batch.files[0].content,/失败：1/)
-  assert.equal(batch.files[0].content.includes('999'),false)
+  assert.doesNotMatch(batch.files[0].content,/fake 999 passed|通过：999(?:\D|$)/)
   assert.throws(()=>store.batch({project:other,reportIds:[first.reportId],requestedRounds:1}),/不属于/)
   assert.throws(()=>store.batch({project,reportIds:['missing'],requestedRounds:1}),/不存在/)
   assert.throws(()=>store.batch({project,reportIds:[first.reportId,first.reportId],requestedRounds:2}),/无效/)

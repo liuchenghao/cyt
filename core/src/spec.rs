@@ -1,4 +1,5 @@
 mod callback;
+mod plan;
 mod routes;
 pub(crate) use routes::{RouteBinding, CaptureSource, QueryFilter};
 pub(crate) mod config;
@@ -36,6 +37,7 @@ pub(crate) enum TaskInput {
     Static(Option<Value>),
     Batch { inputs: Vec<TaskInput>, click: Option<DomClick>, document: bool },
     Prepared,
+    Plan(Value),
     Page { prefix: String },
     Data { path: String, prefix: Option<String> },
     Dom(Vec<DomPart>),
@@ -82,6 +84,7 @@ pub(crate) enum RequestOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequestColumn {
+    pub empty_fallback: bool,
     pub key: Option<String>,
     pub path: String,
     pub guarded: bool,
@@ -286,9 +289,13 @@ struct Factory {
 enum Mode { Design, Run, Tasks, Proposal }
 
 #[derive(Clone)]
+struct PlanCallback { params: Vec<String>, start: usize, end: usize, static_values: HashMap<String, Value>, captures: std::collections::HashSet<String> }
+#[derive(Clone)]
 struct Env {
     mode: Mode,
     response_literal: bool,
+    plan_callbacks: HashMap<String, PlanCallback>,
+    command_params: HashMap<String, (Vec<Call>, Rc<Cell<bool>>)>,
     nested: u8,
     route_vars: HashMap<String, routes::Variable>,
     bindings: HashMap<String, String>,
@@ -339,6 +346,7 @@ fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     };
     let mut env = Env {
         mode,
+        plan_callbacks: Default::default(), command_params: Default::default(),
         response_literal: false,
         nested: 0,
         route_vars: HashMap::new(),
@@ -1397,7 +1405,11 @@ impl<'a> Cursor<'a> {
                         self.i = mark;
                         self.skip_expression()?;
                     } else {
-                        if let Some(value) = env.static_values.get(&rhs).cloned() {
+                        if let Some(var) = env.route_vars.get(&rhs).filter(|v| !v.capture) {
+                            let value = if var.flag { Value::Bool(false) } else { Value::from(0) };
+                            env.bindings.insert(name.clone(), value.to_string());
+                            env.static_values.insert(name, value);
+                        } else if let Some(value) = env.static_values.get(&rhs).cloned() {
                             env.bindings.insert(name.clone(), value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()));
                             env.static_values.insert(name, value);
                         } else {
@@ -1793,6 +1805,9 @@ fn parse_commands_with_return(
                 }
             }
             "cy" => chains.push(cursor.parse_chain(env)?),
+            _ if env.mode==Mode::Tasks && env.command_params.contains_key(&ident) => {
+                let (prefix,used)=&env.command_params[&ident];if used.replace(true){return Err(cursor.err("命令参数只能使用一次"))}chains.push(cursor.parse_chain_from(env,prefix.clone())?);
+            },
             _ => {
                 if !env.functions.contains_key(&ident) {
                     if env.mode != Mode::Design { return Err(cursor.err(&format!("不支持的语句 {ident}"))); }
@@ -1843,6 +1858,7 @@ impl<'a> Cursor<'a> {
         }
         self.expect('(')?;
         let mut leading = Vec::new();
+        let mut callback_args = HashMap::new();let mut chain_args = HashMap::new();let mut typed_args=HashMap::new();
         let mut args = Vec::new();
         loop {
             self.skip_ws();
@@ -1857,17 +1873,27 @@ impl<'a> Cursor<'a> {
                 }
             }
             let mark = self.i;
+            if env.mode==Mode::Tasks {
+                let mut probe=self.clone();
+                if let Ok(callback)=probe.plan_callback_arg(env){callback_args.insert(args.len(),callback);args.push(String::new());*self=probe;continue;}
+            }
             if let Some(nested) = self.read_ident() {
                 self.skip_ws();
                 if self.peek() == Some('(') && env.functions.contains_key(&nested) {
-                    leading.extend(self.finish_invocation(&nested, env)?);
+                    let commands=self.finish_invocation(&nested, env)?;
+                    if env.mode==Mode::Tasks {
+                        if commands.len()!=1{return Err(self.err("命令参数必须返回单条静态命令链"))}
+                        chain_args.insert(args.len(),commands.into_iter().next().unwrap());
+                    }else{leading.extend(commands);}
                     args.push(String::new());
                     continue;
                 }
                 self.i = mark;
             }
+            let mut typed=self.clone();let value=typed.parse_js_value(env).ok();
             let arg = self.parse_arg(env)?;
             if arg != SKIP_ARG {
+                if typed.i==self.i {if let Some(v)=value{typed_args.insert(args.len(),v);}}
                 args.push(arg);
             }
         }
@@ -1879,8 +1905,13 @@ impl<'a> Cursor<'a> {
             .cloned()
             .ok_or_else(|| self.err(&format!("不支持的语句 {name}")))?;
         let mut local = env.clone();
+        if env.mode==Mode::Tasks {if local.nested>=6{return Err(self.err("辅助函数展开超过 6 层"))}local.nested+=1;}
         for (name, value) in &local.static_values { if value.is_object() { local.bindings.remove(name); } }
         local.static_values = function.static_values.clone();
+        for (index,param) in function.params.iter().enumerate(){
+            if let Some(callback)=callback_args.remove(&index){local.plan_callbacks.insert(param.name.clone(),callback);}
+            if let Some(chain)=chain_args.remove(&index){local.command_params.insert(param.name.clone(),(chain,Rc::new(Cell::new(false))));}
+        }
         for (index, param) in function.params.iter().enumerate() {
             let value = args
                 .get(index)
@@ -1889,8 +1920,12 @@ impl<'a> Cursor<'a> {
                 .unwrap_or_default();
             local.static_values.remove(&param.name);
             local.bindings.insert(param.name.clone(), value);
+            if env.mode==Mode::Tasks {if let Some(value)=typed_args.remove(&index){local.static_values.insert(param.name.clone(),value);}}
         }
         let (mut body, returns_chain) = parse_commands_with_return(self.src, function.start, function.end, &mut local)?;
+        if env.mode==Mode::Tasks {
+            for param in &function.params{if let Some((_,used))=local.command_params.get(&param.name){if !used.get()||body.len()!=1{return Err(self.err("命令参数必须在辅助函数的唯一命令链中使用一次"))}}}
+        }
         if !leading.is_empty() {
             let mut merged = leading;
             merged.append(&mut body);
@@ -1949,13 +1984,17 @@ impl<'a> Cursor<'a> {
                     "contains" | "find" | "first" | "last" | "eq" | "filter" | "children" | "closest" => true,
                     _ => false,
                 });
-                if env.mode == Mode::Tasks && (queued.is_some() || (element && !self.empty_arrow())) {
+                if env.mode == Mode::Tasks && (queued.is_some() || (element && !self.empty_arrow()) || self.empty_arrow()) {
                     let kind = if window && calls.is_empty() { "windowTask" }
                         else if calls.is_empty() || self.empty_arrow() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
                         else if calls.last().is_some_and(|prev| matches!(prev.method.as_str(), "location" | "url" | "title")) { "pageTask" }
-                        else if calls.last().is_some_and(|prev| matches!(prev.method.as_str(), "task" | "wrap" | "fixture" | "its")) { "dataTask" }
+                        else if calls.last().is_some_and(|prev| (matches!(prev.method.as_str(), "task" | "wrap" | "fixture" | "its") || matches!(prev.task_input.as_deref(), Some(TaskInput::Plan(p)) if p["body"].as_array().is_some_and(|a|a.iter().any(|s|s["op"]=="return"))))) { "dataTask" }
                         else { "domTask" };
+                    if kind == "windowTask" {
+                        let mut storage = self.clone();
+                        if let Ok(call) = storage.window_storage() { *self = storage; calls.push(call); window = false; if self.continues_chain() { continue; } break; }
+                    }
                     calls.extend(self.then_queue(kind, env)?);
                     window = false;
                     if self.continues_chain() { continue; }
@@ -1974,7 +2013,17 @@ impl<'a> Cursor<'a> {
                         if self.continues_chain() { return Err(self.err("window 存储操作后不支持链式命令")); }
                         break;
                     }
-                    let mut check = self.assertion_callback("windowCheck", env)?;
+                    let mut normal = self.clone();
+                    let mut check = match normal.assertion_callback("windowCheck", env) {
+                        Ok(check) => { *self = normal; check },
+                        Err(original) => {
+                            let mut plan = self.clone();
+                            match plan.v5_then("windowTask", env) {
+                                Ok(new) => { *self = plan; calls.extend(new); if self.continues_chain() { continue; } break; },
+                                Err(_) => return Err(original),
+                            }
+                        }
+                    };
                     if check.task_input.is_some() {
                         calls.push(check);
                         if self.continues_chain() { return Err(self.err("window 断言块不支持后续链式命令")); }
@@ -2265,7 +2314,8 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         let env = Env {
             mode: Mode::Design,
             nested: 0,
-            response_literal: false,
+            plan_callbacks: Default::default(), command_params: Default::default(),
+        response_literal: false,
             route_vars: HashMap::new(),
             bindings: HashMap::new(),
             static_values: HashMap::new(),
@@ -3984,7 +4034,8 @@ mod tests {
         let env = super::Env {
             mode: super::Mode::Design,
             nested: 0,
-            response_literal: false,
+            plan_callbacks: Default::default(), command_params: Default::default(),
+        response_literal: false,
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
@@ -4031,7 +4082,8 @@ mod tests {
         let env = super::Env {
             mode: super::Mode::Design,
             nested: 0,
-            response_literal: false,
+            plan_callbacks: Default::default(), command_params: Default::default(),
+        response_literal: false,
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),

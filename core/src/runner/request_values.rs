@@ -162,7 +162,7 @@ pub(super) fn evaluate(root: &Value, ops: &[RequestOp]) -> Result<RequestResult,
     })
 }
 
-pub(super) fn arrays_match(actual: &[Value], wanted: &[Value], unordered: bool) -> bool {
+pub(in crate::runner) fn arrays_match(actual: &[Value], wanted: &[Value], unordered: bool) -> bool {
     if !unordered {
         return actual == wanted;
     }

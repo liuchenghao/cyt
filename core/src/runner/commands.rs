@@ -70,6 +70,9 @@ pub(super) fn exec_chain(
         // run before the tail of the enclosing batch, including on failure/stop.
         let mut detail = String::new();
         let result = match call.task_input.as_deref() {
+            Some(crate::spec::TaskInput::Plan(program)) => {
+                super::v5::prepare(session, &mut subject, call, program).map(|values| prepared.extend(values.into_iter().rev()))
+            }
             Some(crate::spec::TaskInput::Batch { inputs, click, .. }) => {
                 snapshots::prepare(session, subject.as_ref(), call, inputs, click.as_ref(), base_url)
                     .map(|(values, outcome)| {

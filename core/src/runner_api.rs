@@ -316,6 +316,13 @@ fn next_subject(
                 if subject != "none" {return Err("task 需要从 cy 开始".into());}
                 return Ok("json");
             }
+            "then" if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::Plan(_))) => {
+                let Some(crate::spec::TaskInput::Plan(program)) = call.task_input.as_deref() else { unreachable!() };
+                let required = match program["kind"].as_str() { Some("domTask") => "element", Some("dataTask") => "json", Some("pageTask") => "page", Some("windowTask" | "countTask") => "none", _ => return Err("V5 不支持此回调对象".into()) };
+                if required != "none" && subject != required { return Err(format!("V5 then 需要 {required}，当前为 {subject}")); }
+                if program["body"].as_array().is_some_and(|a|a.iter().any(|s|s["op"]=="return")) { return Ok("json"); }
+                return Ok(subject);
+            }
             "routeCheck" | "then" if call.task_input.is_some() => {
                 use crate::spec::TaskInput;
                 let inputs = match call.task_input.as_deref().unwrap() {
@@ -334,6 +341,10 @@ fn next_subject(
                 };
                 if subject != required && (required != "none" || document) { return Err(format!("then 需要 {required}，当前为 {subject}")); }
                 for (read, check) in &call.checks {
+                    if matches!(read, CallbackRead::Counter(_) | CallbackRead::Snapshot(_)) && matches!(assertion_name(&check.args[0]), "be.gte" | "be.lte") {
+                        if check.args.len()!=2 || !check.expected_scalar.as_ref().is_some_and(Value::is_i64){return Err("内部快照数值比较需要整数".into())}
+                        continue;
+                    }
                     if required == "json" { next_subject("json", check, false)?; continue; }
                     if let CallbackRead::Dom { field, .. } = read {
                         if (!document && required != "element") || *field == CallbackField::Elements {return Err("元素任务断言需要文本、数量或 display 判断".into());}
@@ -358,13 +369,15 @@ fn next_subject(
                         if !matches!(check.args[0].as_str(),"deep.equal"|"have.members"|"have.length") { return Err("请求映射只支持数组比较或长度".into()); }
                         continue;
                     }
-                    if let CallbackRead::Snapshot(source @ crate::spec::SnapshotRead::RequestPlan { .. }) = read {
-                        match assertion_name(&check.args[0]) {
-                            "deep.equal" | "have.members" if check.args.len() == 2 && check.expected_scalar.as_ref().is_some_and(Value::is_array) => (),
-                            "include" | "not.include" | "contain" | "not.contain" if check.args.len() == 2 && source.array_result() => (),
-                            _ => { next_subject("json", check, false)?; }
+                    if let CallbackRead::Snapshot(source) = read {
+                        if source.request_slot().is_some() {
+                            match assertion_name(&check.args[0]) {
+                                "deep.equal" | "have.members" if check.args.len() == 2 && check.expected_scalar.as_ref().is_some_and(Value::is_array) => (),
+                                "include" | "not.include" | "contain" | "not.contain" if check.args.len() == 2 && source.array_result() => (),
+                                _ => { next_subject("json", check, false)?; }
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     if matches!(read, CallbackRead::Snapshot(_)) {
                         next_subject("json", check, false)?;
@@ -725,7 +738,6 @@ mod tests {
         for code in ["cy.task('')", "cy.task('log',undefined)", "cy.task('log',null,{timeout:-1})", "cy.task('log',false,{log:false})",
             "cy.task('log',foo())", "cy.get('a').task('log')", "cy.task('log').click()", "cy.on('x',()=>false)",
             "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);return 1})",
-            "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);expect(w.location.hash).to.eq('x')})",
             "cy.window().then(w=>{cy.task('log','url='+w.location.pathname);cy.task('log','again='+w.unknown)})",
             "cy.window().then(w=>{expect(w.location.pathname).to.eq('/');unknown()})",
             "cy.window().then(w=>{other.sessionStorage.clear()})",

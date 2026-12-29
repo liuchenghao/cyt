@@ -245,7 +245,47 @@ impl Cursor<'_> {
         Ok((reply, returned))
     }
 
-    pub(in crate::spec) fn task_route(
+    pub(in crate::spec) fn task_route(&mut self, env: &Env) -> Result<(Option<String>, Vec<RouteBinding>), String> {
+        let saved: Vec<_> = env.route_vars.values().map(|v| (v, v.bound.get())).collect();
+        let mut normal = self.clone();
+        match normal.simple_task_route(env) {
+            Ok(result) => { *self = normal; Ok(result) }
+            Err(original) => {
+                for (v, prior) in &saved { v.bound.set(*prior); }
+                let mut plan = self.clone();
+                match plan.plan_task_route(env) {
+                    Ok(result) => { *self = plan; Ok(result) }
+                    Err(_) => { for (v, prior) in saved { v.bound.set(prior); } Err(original) }
+                }
+            }
+        }
+    }
+    fn plan_task_route(&mut self, env: &Env) -> Result<(Option<String>, Vec<RouteBinding>), String> {
+        let parameter = self.arrow_parameter()?;
+        if taken(env, &parameter) { return Err(self.err("请求参数不能遮蔽外层声明")); }
+        self.route_tokens(&["{"])?;
+        let mut bindings = vec![];
+        loop {
+            self.skip_ws(); let mut probe = self.clone();
+            let condition = if probe.eat_ident("if") {
+                probe.route_tokens(&["("])?;
+                let query = probe.query_ref(env, &parameter, &Queries::new())?.ok_or_else(|| probe.err("需要请求条件"))?;
+                let filter = probe.compare_query(query)?;
+                probe.route_tokens(&[")"])?; Some(filter)
+            } else { None };
+            let braced = condition.is_some() && probe.eat('{'); probe.skip_ws();
+            let Some(var) = probe.read_ident().and_then(|n| env.route_vars.get(&n)) else { break; };
+            let binding = probe.binding(&parameter, var, condition)?;
+            if matches!(&binding.source, CaptureSource::Projection(columns) if columns.iter().any(|column| column.cast)) && taken(env,"String") { return Err(probe.err("String 不能被遮蔽")); }
+            if braced { probe.route_tokens(&["}"])?; }
+            if bindings.len() >= 16 { return Err(probe.err("最多 16 个请求变量")); }
+            bindings.push(binding); *self = probe;
+        }
+        let program = self.v5_response(env, &parameter)?;
+        Ok((Some(format!("\u{8}{}", program)), bindings))
+    }
+
+    fn simple_task_route(
         &mut self,
         env: &Env,
     ) -> Result<(Option<String>, Vec<RouteBinding>), String> {
@@ -347,7 +387,13 @@ impl Cursor<'_> {
                     return Err(self.err("拦截变量必须在响应分支之前更新"));
                 }
                 *self = probe;
-                bindings.push(self.binding(&parameter, var, condition)?);
+                let binding = self.binding(&parameter, var, condition)?;
+                if matches!(&binding.source, CaptureSource::Projection(columns) if columns.iter().any(|column| column.cast))
+                    && (local.bindings.contains_key("String") || local.static_values.contains_key("String")
+                        || local.factories.contains_key("String") || local.functions.contains_key("String")) {
+                    return Err(self.err("String 不能被遮蔽"));
+                }
+                bindings.push(binding);
                 if braced {
                     self.route_tokens(&["}"])?;
                 }

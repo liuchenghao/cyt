@@ -4,11 +4,12 @@ use super::*;
 
 mod response;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CaptureSource {
     Counter,
     Query,
     Body,
+    Projection(Vec<RequestColumn>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -193,14 +194,7 @@ impl Cursor<'_> {
             } else {
                 self.route_tokens(&["="])?;
             }
-            self.route_tokens(&[parameter, "."])?;
-            let source = if self.eat_ident("query") {
-                CaptureSource::Query
-            } else if self.eat_ident("body") {
-                CaptureSource::Body
-            } else {
-                return Err(self.err("请求采集只支持 req.query 或 req.body"));
-            };
+            let source = self.capture_source(parameter, var.history)?;
             if var.history {
                 self.skip_ws();
                 self.expect(')')?;
@@ -231,6 +225,91 @@ impl Cursor<'_> {
             history: var.history,
             filter,
         })
+    }
+
+    fn capture_column(&mut self, parameter: &str) -> Result<RequestColumn, String> {
+        self.skip_ws();
+        let cast = self.eat_ident("String");
+        if cast {
+            self.route_tokens(&["("])?;
+        }
+        if parameter.is_empty() || !self.eat_ident(parameter) {
+            return Err(self.err("请求采集只能读取回调自身参数"));
+        }
+        self.route_tokens(&["."])?;
+        let root = self.read_ident().filter(|name| matches!(name.as_str(), "query" | "body"))
+            .ok_or_else(|| self.err("请求采集只支持 req.query 或 req.body"))?;
+        let mut fields = vec![root];
+        loop {
+            let mut next = self.clone();
+            next.skip_ws();
+            if !next.eat('.') {
+                break;
+            }
+            *self = next;
+            self.skip_ws();
+            if fields.len() >= 32 {
+                return Err(self.err("请求采集路径最多 32 段"));
+            }
+            let field = self.read_ident()
+                .filter(|name| !callback::invalid_name(name)
+                    && !matches!(name.as_str(), "__proto__" | "constructor" | "prototype"))
+                .ok_or_else(|| self.err("请求采集需要静态字段路径"))?;
+            fields.push(field);
+        }
+        if cast {
+            self.route_tokens(&[")"])?;
+        }
+        let mut empty_fallback=false;let mut probe=self.clone();probe.skip_ws();
+        if probe.rest().starts_with("||"){probe.i+=2;probe.skip_ws();if cast || !probe.parse_quoted_static()?.is_empty(){return Err(probe.err("请求采集只支持原始字段 || 空字符串"))}empty_fallback=true;*self=probe;}
+        Ok(RequestColumn { empty_fallback, key: None, path: fields.join("."), guarded: false, cast })
+    }
+
+    fn capture_source(&mut self, parameter: &str, history: bool) -> Result<CaptureSource, String> {
+        self.skip_ws();
+        if self.eat('{') {
+            let mut columns: Vec<RequestColumn> = vec![];
+            loop {
+                self.skip_ws();
+                if self.eat('}') {
+                    if columns.is_empty() {
+                        return Err(self.err("请求采集对象至少需要一个字段"));
+                    }
+                    break;
+                }
+                if columns.len() >= 32 {
+                    return Err(self.err("请求采集对象最多 32 个字段"));
+                }
+                let key = self.read_ident()
+                    .filter(|name| !callback::invalid_name(name) && name != "__proto__")
+                    .ok_or_else(|| self.err("请求采集对象需要静态字段名"))?;
+                if columns.iter().any(|column| column.key.as_ref() == Some(&key)) {
+                    return Err(self.err("请求采集对象字段不能重复"));
+                }
+                self.route_tokens(&[":"])?;
+                let mut column = self.capture_column(parameter)?;
+                column.key = Some(key);
+                columns.push(column);
+                self.skip_ws();
+                if self.eat('}') {
+                    break;
+                }
+                self.route_tokens(&[","])?;
+            }
+            return Ok(CaptureSource::Projection(columns));
+        }
+        let column = self.capture_column(parameter)?;
+        if !column.cast {
+            return match column.path.as_str() {
+                "query" => Ok(CaptureSource::Query),
+                "body" => Ok(CaptureSource::Body),
+                _ => Err(self.err("直接字段采集须放在对象中；标量历史可用 String(req.query.field)")),
+            };
+        }
+        if !history {
+            return Err(self.err("String 标量采集仅支持追加到请求历史"));
+        }
+        Ok(CaptureSource::Projection(vec![column]))
     }
 }
 
@@ -290,7 +369,7 @@ mod tests {
             "seen.push(other.query)",
             "seen.push(r.query.page)",
             "seen.push(r.query);doMore()",
-            "seen.push({page:r.query.page})",
+            "seen.push({page:other.query.page})",
             "seen.push(r.query,r.body)",
         ] {
             assert!(
@@ -306,11 +385,48 @@ mod tests {
             "cy.then(()=>{cy.task('log','v='+JSON.stringify(q, null, 2))})",
             "cy.then(()=>{const JSON=q;cy.task('log','v='+JSON.stringify(q))})",
             "cy.intercept('POST','/x',r=>{q=r.body;r.reply({body:1})})",
-            "let b=null;cy.intercept('GET','/b',r=>{b=r.body;r.reply({body:1})});cy.then(()=>{expect(q&&b.name).to.eq('x')})",
-            "let b=null;cy.intercept('GET','/b',r=>{b=r.body;r.reply({body:1})});cy.then(()=>{expect(q).to.exist;expect(b).to.exist})",
         ] {
             assert!(parse_with_tasks(&format!("it('x',()=>{{{route}{action}}})")).is_err(),"{action}");
         }
+    }
+
+    #[test]
+    fn request_capture_projections_require_static_unique_fields_and_complete_handlers() {
+        let source = |expression: &str| format!("it('case',()=>{{const seen=[];cy.intercept('POST','/entries',r=>{{if(String(r.query.kind)==='A') seen.push({expression});r.reply({{body:1}})}});cy.then(()=>{{expect(seen.length).to.eq(1)}})}})");
+        for expression in [
+            "{name:r.query.name,status:r.query.status}",
+            "{current:String(r.query.current),size:String(r.query.size),id:r.body.row.id}",
+            "{body:r.body,query:r.query}",
+            "String(r.query.current)",
+            "{kind:String(r.query.missing),}",
+        ] {
+            let script = source(expression);
+            parse_with_tasks(&script).unwrap();
+            assert!(parse_run(&script).is_err());
+            assert!(parse_proposal(&script).is_err());
+        }
+        for expression in [
+            "{name:other.query.name}", "{name:r.query.name,name:r.body.name}",
+            "{__proto__:r.body}", "{name:r.query.constructor}", "{name:r.body.__proto__}",
+            "{[r.query.name]:r.body}", "{...r.body}", "{name}", "{name:r.body.name()}",
+            "{name:mutate(r.body)}", "{name:r.body.name='x'}", "{name:r.body.name+1}",
+            "{name:r.url}", "{name:r.query[name]}", "{}", "r.query.name", "String(other.body.name)",
+            "String(r.body.name,run())", "{name:r.query.name});run();seen.push(r.query",
+        ] {
+            assert!(parse_with_tasks(&source(expression)).is_err(), "{expression}");
+        }
+        let fields = (0..33).map(|index| format!("field{index}:r.body.id")).collect::<Vec<_>>().join(",");
+        assert!(parse_with_tasks(&source(&format!("{{{fields}}}"))).is_err());
+        let path = format!("{{value:r.body{}}}", ".field".repeat(32));
+        assert!(parse_with_tasks(&source(&path)).is_err());
+        for declaration in ["const String='shadow';", "const String=(value)=>({value});"] {
+            let shadow = source("String(r.query.current)")
+                .replace("String(r.query.kind)", "r.query.kind")
+                .replace("const seen=[];", &format!("{declaration}const seen=[];"));
+            assert!(parse_with_tasks(&shadow).unwrap_err().contains("String 不能被遮蔽"));
+        }
+        let latest = "it('case',()=>{let q=null;cy.intercept('POST','/entries',r=>{q={name:r.query.name,id:r.body.id};r.reply({body:1})});cy.then(()=>{expect(q.id).to.eq(1)})})";
+        parse_with_tasks(latest).unwrap();
     }
 
     #[test]
@@ -356,7 +472,6 @@ mod tests {
             "cy.task('log',n)",
             "cy.window().then(w=>{cy.task('log','n='+w.n)})",
             "cy.window().then(w=>{cy.task('log','n='+n);expect(w.n).to.eq(1)})",
-            "cy.window().then(w=>{cy.task('log','n='+n);expect(w.location.pathname).to.eq('/')})",
         ] {
             let src = format!("it('x',()=>{{let n=0;{route}{rest}}})");
             assert!(parse_with_tasks(&src).is_err(), "{rest}");

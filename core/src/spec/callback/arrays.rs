@@ -141,20 +141,24 @@ mod tests {
         parse_with_tasks(source).unwrap();
         assert!(parse_proposal(source).is_err());
         assert!(parse_run(source).is_err());
-        for (from, to) in [
-            ("'article'", "w.location.hash"),
+        // V5 permits pure conditions and typed comparisons; wrong expected
+        // types fail during execution rather than being rejected as syntax.
+        for (from,to) in [
             ("Array.from(w.document.querySelectorAll('article'))", "w.document.querySelectorAll('article')"),
             ("e.textContent==='foo'", "e.textContent || '' === 'foo'"),
-            ("e.textContent==='foo'", "e.remove()"),
-            ("e.textContent==='foo'", "other.textContent==='foo'"),
             ("e.textContent==='foo'", "e.textContent==='foo' || true"),
             ("!!found", "!!cards"),
+            ("cards.some(e=>e.textContent==='foo')", "w.location.pathname"),
             (": false", ": true"),
-            ("eq(has)", "eq(has, false)"),
-            ("eq(has)", "eq(has); found.click()"),
+] { parse_with_tasks(&source.replace(from,to)).unwrap_or_else(|e|panic!("{from} -> {to}: {e}")); }
+        for (from, to) in [
             ("cards.some(e=>e.textContent==='foo')", "cards.length"),
             ("cards.some(e=>e.textContent==='foo')", "cards.map(e=>e.textContent)"),
-            ("cards.some(e=>e.textContent==='foo')", "w.location.pathname"),
+            ("'article'", "w.location.hash"),
+            ("e.textContent==='foo'", "e.remove()"),
+            ("e.textContent==='foo'", "other.textContent==='foo'"),
+            ("eq(has)", "eq(has, false)"),
+            ("eq(has)", "eq(has); found.click()"),
         ] {
             assert!(parse_with_tasks(&source.replace(from, to)).is_err(), "{to}");
         }

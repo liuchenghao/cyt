@@ -5,6 +5,7 @@ use crate::spec::{CallbackField, CallbackRead, DomClick, SnapshotRead, TaskInput
 use serde_json::Value;
 #[path = "request_values.rs"]
 mod request_values;
+pub(super) use request_values::arrays_match;
 
 fn failed(msg: &str) -> StepError {
     StepError::Failed(msg.into())
@@ -366,6 +367,9 @@ impl Observations {
             CallbackRead::Snapshot(read) => (read.label(), self.value(read)?),
             _ => return Err("无效的快照断言".into()),
         };
+        if matches!(op,"be.gte"|"be.lte") {
+            return if actual.as_ref().and_then(Value::as_i64).zip(wanted.as_i64()).is_some_and(|(a,b)|if op=="be.gte"{a>=b}else{a<=b}){Ok(())}else{Err(format!("{label} 不满足 {op} {expected}"))};
+        }
         if let ("have.length", Some(Value::String(s))) = (op, &actual) {
             let length = s.encode_utf16().count() as u64;
             return if Some(length) == wanted.as_u64() {

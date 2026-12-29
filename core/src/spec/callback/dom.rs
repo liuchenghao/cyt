@@ -378,15 +378,17 @@ mod tests {
         parse_with_tasks(src).unwrap();
         assert!(parse_run(src).is_err());
         assert!(parse_proposal(src).is_err());
+        for (from,to) in [
+            ("m.css", "c.css"),
+] { parse_with_tasks(&src.replace(from,to)).unwrap(); }
         for (from, to) in [
+            (".eq(false)", ".eq('false')"),
+            (".lte(8)", ".lte('8')"),
             ("return m", "c.click();return m"),
             ("return m", "return\nm"),
             ("'none'", "'none';mutate()"),
-            ("m.css", "c.css"),
             ("'display'", "'display','none'"),
             ("'display'", "'visibility'"),
-            (".eq(false)", ".eq('false')"),
-            (".lte(8)", ".lte('8')"),
             (".lte(8)", ".lte(8,9)"),
             ("'section').then", "'section').its('length').then"),
             ("rows.length+' shown='", "rows.text('x')+' shown='"),

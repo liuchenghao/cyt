@@ -920,11 +920,11 @@ impl Cursor<'_> {
                     }
                     if self.peek() == Some('[')
                         && (matches!(read, CallbackRead::Dom { field: CallbackField::Strings, .. })
-                            || matches!(&read, CallbackRead::Snapshot(r) if r.array_result()))
+                            || matches!(&read, CallbackRead::Snapshot(r) if r.request_slot().is_some()))
                         && matches!(check.args[0].as_str(), "deep.equal" | "have.members")
                     {
                         let value = self.parse_js_value(env)?;
-                        let json_array = matches!(&read, CallbackRead::Snapshot(SnapshotRead::RequestPlan { .. }));
+                        let json_array = matches!(&read, CallbackRead::Snapshot(source) if source.request_slot().is_some());
                         if check.args.len() != 1 || !value.as_array().is_some_and(|a| json_array || a.iter().all(Value::is_string)) {
                             return Err(self.err("需要兼容的静态数组期望值"));
                         }

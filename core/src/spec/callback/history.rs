@@ -17,7 +17,7 @@ fn plan(read: &CallbackRead) -> Option<(usize, String, Vec<RequestOp>)> {
         }) => {
             let mut ops = vec![];
             if *map {
-                ops.push(RequestOp::Map(vec![RequestColumn {
+                ops.push(RequestOp::Map(vec![RequestColumn { empty_fallback: false,
                     key: None,
                     path: path.clone(),
                     guarded: *guarded,
@@ -123,7 +123,7 @@ impl Cursor<'_> {
         if cast {
             self.route_tokens(&[")"])?;
         }
-        Ok(RequestColumn {
+        Ok(RequestColumn { empty_fallback: false,
             key: None,
             path,
             guarded,
@@ -337,6 +337,9 @@ mod tests {
             format!("it('case',()=>{{const seen=[];cy.intercept('POST','/entries',r=>{{seen.push(r.body);r.reply({{body:1}})}});cy.then(()=>{{{body}}})}})")
         };
         for body in [
+            "expect(seen.filter(r=>r.id===1 || true).length).to.eq(1)",
+            "const rows=seen.filter(r=>r.id===1);const last=rows[seen.length - 1];expect(last.id).to.eq(1)",
+            "const last=seen[seen.length - 2];expect(last.id).to.eq(1)",
             "const rows=seen.filter(r=>r.kind==='A').map(r=>({id:r.id,kind:String(r.kind)}));const last=rows[rows.length - 1];expect(last.id).to.eq(3)",
             "const types=seen.map(r=>String(r && r.type));expect(types).to.have.members(['1','1'])",
             "expect(seen.filter(r=>r.value != null).length).to.eq(1)",
@@ -349,14 +352,11 @@ mod tests {
         }
         for body in [
             "expect(seen.filter(r=>mutate(r)).length).to.eq(1)",
-            "expect(seen.filter(r=>r.id===1 || true).length).to.eq(1)",
             "expect(seen.filter(r=>r.id===9007199254740992).length).to.eq(1)",
             "const rows=seen.map(r=>({id:r.id,id:r.kind}));expect(rows.length).to.eq(1)",
             "const rows=seen.map(r=>({id:outside.id}));expect(rows.length).to.eq(1)",
             "const rows=seen.map(r=>r.remove());expect(rows.length).to.eq(1)",
             "expect(seen.map(r=>({id:r.id}))).to.have.members([{id:1}])",
-            "const rows=seen.filter(r=>r.id===1);const last=rows[seen.length - 1];expect(last.id).to.eq(1)",
-            "const last=seen[seen.length - 2];expect(last.id).to.eq(1)",
             "expect(seen.map(r=>r.id)).to.deep.equal([1]);unknown()",
             "const String=seen[0].kind;const names=seen.map(r=>String(r.kind));expect(names.length).to.eq(1)",
         ] { assert!(parse_with_tasks(&source(body)).is_err(), "{body}"); }
