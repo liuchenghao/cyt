@@ -52,7 +52,7 @@ fn stopping_at_a_command_boundary_prevents_dispatch() {
         Box::new(|_| panic!("停止后不应执行页面操作")),
         Arc::clone(&stop), Arc::new(Mutex::new(None)),
     );
-    let call = super::Call { chain_start: false, method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
+    let call = super::Call { line: None, chain_start: false, method: "viewport".into(), args: vec!["1024".into(), "768".into()], timeout_ms: None, force: false, expected_scalar: None, expected_dom: None, checks: Vec::new(), task_input: None, route: Vec::new() };
     let report = |event: super::RunEvent| {
         assert_eq!(event.status, "running");
         stop.store(true, Ordering::SeqCst);
@@ -289,7 +289,7 @@ fn lost_response_does_not_replay_action_or_prove_absence() {
     );
     let button = super::Subject::Element(super::Locator::css("button".into()));
     assert!(session.query(&button).is_err());
-    let call = super::Call { chain_start: false, method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, checks: Vec::new(), task_input: None, route: Vec::new() };
+    let call = super::Call { line: None, chain_start: false, method: "click".into(), args: vec![], timeout_ms: None, force: false, expected_scalar: None, expected_dom: None, checks: Vec::new(), task_input: None, route: Vec::new() };
     let result = super::apply_call(&mut session, "", &call, &mut Some(button), &stop, false, super::COMMAND_TIMEOUT, &mut Default::default());
     assert!(matches!(result, Err(super::StepError::Failed(msg)) if msg.contains("navigation")));
 }
@@ -383,6 +383,12 @@ fn dom_tasks_keep_typed_checks_and_log_the_same_observation() {
                 cy.task('echo','count='+count)
                 expect(count).to.eq(3)
             }).should('eq','count=3')
+            cy.window().then(w=>{
+                const n=w.document.querySelectorAll('i').length
+                cy.task('echo','path='+w.location.pathname).should('eq','path=/')
+                cy.task('echo','rows='+n)
+                expect(n).to.eq(3)
+            }).should('eq','rows=3')
         })
         it('checks display of the first match, including hidden and empty collections',()=>{
             cy.visit('/')
@@ -960,6 +966,222 @@ fn nested_queue_uses_one_snapshot_and_stops_at_each_command_boundary() {
             );
         }
     }
+}
+
+#[test]
+fn request_arrays_preserve_order_types_and_missing_values_in_browsers() {
+    run_fixture(r#"<!doctype html><button id=batch onclick=run()>send</button><span id=done></span>
+    <script>async function run(){for(const body of [{id:1,kind:'A',value:null},{id:2,kind:'B'},{id:3,kind:'A',value:false}])
+    await fetch('/entries',{method:'POST',body:JSON.stringify(body)});document.querySelector('#done').textContent='done'}</script>"#, r#"
+        it('filters and projects the same captured history',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{
+                const selected=seen.filter(r=>r.kind==='A').map(r=>({id:r.id,kind:String(r.kind),missing:r.missing}))
+                const kinds=seen.map(r=>r.kind)
+                const last=selected[selected.length - 1]
+                cy.task('echo','rows='+JSON.stringify(selected)).should('eq','rows=[{"id":1,"kind":"A"},{"id":3,"kind":"A"}]')
+                expect(selected).to.deep.equal([{id:1,kind:'A'},{id:3,kind:'A'}])
+                expect(last.id).to.eq(3)
+                expect(kinds).to.have.members(['A','A','B'])
+                expect(seen.filter(r=>r.value != null).length).to.eq(1)
+                expect(seen.filter(r=>r.kind !== 'A')[0].id).to.eq(2)
+                expect(seen.filter(r=>r.kind==='A')[seen.filter(r=>r.kind==='A').length - 1].id).to.eq(3)
+            })
+        })
+        it('undefined is distinct from null even after mapping',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{
+                const values=seen.map(r=>r.value)
+                const strings=values.map(v=>String(v))
+                const filtered=values.filter(v=>v !== null)
+                cy.task('echo','values='+JSON.stringify(values)).should('eq','values=[null,null,false]')
+                expect(values[0]).to.be.null
+                expect(values[1]).to.be.undefined
+                expect(values[2]).to.eq(false)
+                expect(strings).to.deep.equal(['null','undefined','false'])
+                expect(filtered[0]).to.be.undefined
+                expect(filtered[1]).to.eq(false)
+                expect(values.filter(v=>v != null).length).to.eq(1)
+            })
+        })
+        it('empty selection yields undefined at the last index',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{
+                const empty=seen.filter(r=>r.kind==='X')
+                const last=empty[empty.length - 1]
+                cy.task('echo','rows='+JSON.stringify(empty)).should('eq','rows=[]')
+                expect(last).to.be.undefined
+                expect(empty).to.deep.equal([])
+            })
+        })
+        it('map and later nested requests share one initial snapshot',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{
+                const ids=seen.map(r=>r.id)
+                cy.task('echo','ids='+JSON.stringify(ids)).should('eq','ids=[1,2,3]')
+                cy.get('#batch').click()
+                cy.wait(200)
+                cy.task('echo','still='+JSON.stringify(ids))
+                expect(seen.length).to.eq(3)
+            }).should('eq','still=[1,2,3]')
+            cy.then(()=>{expect(seen.length).to.eq(6)})
+        })
+        it('wrong projection cancels queued tasks',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{
+                const selected=seen.filter(r=>r.kind==='A').map(r=>({id:r.id}))
+                cy.task('never','rows='+JSON.stringify(selected))
+                expect(selected).to.deep.equal([{id:1},{id:2}])
+            })
+        })
+        it('mapped undefined does not compare equal to a null member',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{expect(seen.filter(r=>r.kind==='B').map(r=>r.value)).to.include(null)})
+        })
+        it('empty last item cannot supply a property',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.then(()=>{
+                const last=seen[seen.length - 1]
+                expect(last.id).to.be.undefined
+            })
+        })
+        it('mapped undefined does not compare equal to a null array',()=>{
+            const seen=[]
+            cy.intercept('POST','/entries',r=>{seen.push(r.body);r.reply({body:{}})})
+            cy.visit('/')
+            cy.get('#batch').click()
+            cy.get('#done').should('have.text','done')
+            cy.then(()=>{expect(seen.filter(r=>r.kind==='B').map(r=>r.value)).to.deep.equal([null])})
+        })
+    "#, 4, &["不满足 deep.equal", "数组成员不满足 include", "中间字段为 undefined", "不满足 deep.equal"], Some(&Echo));
+}
+
+#[test]
+fn document_start_errors_and_array_limits_stop_the_queue() {
+    run_fixture(r#"<!doctype html><main></main><script>
+        if(localStorage.getItem('config')) JSON.parse(localStorage.getItem('config'))
+        fetch('/items.json')
+        document.querySelector('main').innerHTML='<i></i>'.repeat(1001)
+    </script>"#, r#"
+        it('static response distinguishes omitted keys from null',()=>{
+            cy.intercept('GET','/items.json',{body:{row:{missing:undefined,empty:null}}}).as('items')
+            cy.visit('/')
+            cy.wait('@items').then(r=>{
+                expect(r.response.body.row.missing).to.be.undefined
+                expect(r.response.body.row.empty).to.be.null
+            })
+            cy.window().then(w=>{w.localStorage.setItem('config','{}')})
+            cy.getLocalStorage('config').should('eq','{}')
+            cy.visit('/')
+            cy.window().then(w=>{expect(w.document.querySelectorAll('i').length).to.eq(1001)})
+        })
+        it('uncaught application error on the next visit',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{w.localStorage.setItem('config','{broken')})
+            cy.visit('/')
+            cy.task('never','ran')
+        })
+        it('does not truncate arrays and then pass',()=>{
+            cy.clearLocalStorage('config')
+            cy.visit('/')
+            cy.window().then(w=>{
+                const rows=Array.from(w.document.querySelectorAll('i'))
+                cy.task('never','count='+rows.length)
+                expect(rows.length).to.eq(1000)
+            })
+        })
+    "#, 1, &["页面未捕获异常：SyntaxError", "节点数组超过 1000 项"], Some(&Echo));
+}
+
+#[test]
+fn array_queries_share_a_snapshot_and_cancel_tasks_on_mismatch() {
+    run_fixture(r#"<!doctype html><meta charset=utf-8>
+        <section>评估<button disabled> Go </button><i>A    B</i><i></i><i>A B</i></section>
+        <section>问卷<button>Go</button></section><section>评估</section>"#, r#"
+        it('document array checks without tasks',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const list=w.document.querySelectorAll('section')
+                const cards=Array.from(list)
+                const first=cards.find(c=>(c.textContent||'').includes('评估'))
+                const absent=cards.find(c=>c.textContent==='none')
+                const enabled=first ? !!first.querySelector('button:disabled') : false
+                const missing=absent ? !!absent.querySelector('button') : false
+                const html=w.document.body.innerHTML || ''
+                expect(html.includes('问卷')).to.eq(true)
+                expect(cards.filter(c=>c.textContent.includes('评估')).length).to.eq(2)
+                expect(cards.some(c=>c.textContent==='评估')).to.eq(true)
+                expect(cards.every(c=>c.textContent.includes('评估'))).to.eq(false)
+                expect(absent).to.be.undefined
+                expect(enabled).to.eq(true)
+                expect(missing).to.not.eq(enabled)
+                expect(cards.length).to.eq(list.length)
+            })
+        })
+        it('keeps duplicates and empty entries, slice affects only the log',()=>{
+            cy.visit('/')
+            cy.get('section').first().then(c=>{
+                const cells=[]
+                c.find('i').each((i,el)=>cells.push((el.textContent || '').replace(/\s+/g,' ').trim()))
+                const nodes=Array.from(c[0].querySelectorAll('i'))
+                const names=nodes.map(n=>(n.textContent||'').trim())
+                const first=nodes[0].textContent
+                cy.task('echo','rows='+JSON.stringify(cells.map(t=>t.slice(0,1))))
+                expect(cells).to.deep.equal(['A B','','A B'])
+                expect(cells).to.have.members(['A B','A B',''])
+                expect(cells.length).to.eq(nodes.length)
+                expect(cells.includes('A B')).to.eq(true)
+                expect(names[0]).to.eq('A    B')
+                expect(first).to.not.eq(nodes[2].textContent)
+            }).should('eq','rows=["A","","A"]')
+        })
+        it('different cards fail before dispatch',()=>{
+            cy.visit('/')
+            cy.window().then(win=>{
+                const cards=Array.from(win.document.querySelectorAll('section'))
+                const a=cards.find(c=>(c.textContent || '').includes('评估'))
+                const b=cards.find(c=>(c.textContent || '').includes('问卷'))
+                const left=a ? !!a.querySelector('button:disabled') : false
+                const right=b ? !!b.querySelector('button:disabled') : false
+                cy.task('never','a='+left+' b='+right)
+                expect(cards.length).to.eq(3)
+                expect(right).to.eq(left)
+            })
+        })
+        it('missing parent is not an empty list',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const absent=Array.from(w.document.querySelectorAll('aside')).find(c=>c.textContent==='X')
+                expect(absent.querySelector('button')).to.be.null
+            })
+        })
+    "#, 2, &["第 2 条 expect：实际为 false，期望 eq left（true）", "未找到原生节点"], Some(&Echo));
 }
 
 #[test]

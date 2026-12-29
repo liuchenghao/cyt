@@ -12,10 +12,11 @@ export function capturedSources(report) {
   catch {return []}
 }
 
-// Use only a frame from this spec. Application and Cypress internals have their own line numbers.
+// Rust errors already carry original source lines. For Cypress, use only a
+// frame from this spec: application and runner internals have separate lines.
 function specFailure(test, official) {
   if (test.status !== 'failed' || !test.error) return null
-  if (!official) return test.name === '运行中断' ? test.error : null
+  if (!official) return test.error
   const [message, ...stack] = test.error.split(/\n\s*at\s+/)
   for (const frame of stack) {
     const location = frame.replaceAll('\\', '/').trim().match(/:(\d+):\d+\)?$/)

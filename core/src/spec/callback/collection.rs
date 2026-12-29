@@ -4,7 +4,7 @@ use CallbackField as F;
 use CallbackQuery as Q;
 
 impl Cursor<'_> {
-    fn css_literal(&mut self) -> Result<String, String> {
+    pub(super) fn css_literal(&mut self) -> Result<String, String> {
         let s = self.parse_quoted_static()?;
         if s.trim().is_empty() || s.contains(BASE_URL_MARK) {
             return Err(self.err("需要非空静态选择器"));
@@ -22,6 +22,7 @@ impl Cursor<'_> {
         };
         self.skip_ws();
         match (*field, name) {
+            (F::NodeArray | F::Strings, _) => return self.array_method(queries, field, name),
             (F::Elements, "eq") => queries.push(Q::Index(
                 self.parse_number()?
                     .parse()
@@ -64,9 +65,17 @@ impl Cursor<'_> {
             return Ok(false);
         };
         match (*field, key) {
-            (F::NodeList, "length") => *field = F::Length,
+            (F::NodeList | F::NodeArray, "length") => *field = F::Length,
+            (F::Strings, "length") => {
+                queries.push(Q::StringCount);
+                *field = F::TextLength;
+            }
+            (F::Strings, _) if key.parse::<u32>().is_ok() => {
+                queries.push(Q::StringAt(key.parse().unwrap()));
+                *field = F::Attribute;
+            }
             (F::Text, "length") => *field = F::TextLength,
-            (F::Elements | F::NodeList, _) if key.parse::<i32>().is_ok() => {
+            (F::Elements | F::NodeList | F::NodeArray, _) if key.parse::<i32>().is_ok() => {
                 queries.push(Q::Index(key.parse().unwrap()));
                 *field = F::Node;
             }
@@ -99,32 +108,6 @@ impl Cursor<'_> {
         Ok(true)
     }
 
-    pub(super) fn array_find(
-        &mut self,
-        reads: &mut Reads,
-        remaining: &mut usize,
-    ) -> Result<CallbackRead, String> {
-        self.route_tokens(&["Array", ".", "from", "("])?;
-        let CallbackRead::Dom {
-            mut queries,
-            field: F::NodeList,
-        } = self.read_path(reads, remaining, true)?
-        else {
-            return Err(self.err("Array.from 需要 querySelectorAll 的节点列表"));
-        };
-        self.route_tokens(&[")", ".", "find", "("])?;
-        let param = self.arrow_parameter()?;
-        self.trimmed_node_text(&param)?;
-        self.route_tokens(&["==="])?;
-        queries.push(Q::ExactText(self.parse_quoted_static()?));
-        self.skip_ws();
-        self.expect(')')?;
-        Ok(CallbackRead::Dom {
-            queries,
-            field: F::Node,
-        })
-    }
-
     fn trimmed_node_text(&mut self, name: &str) -> Result<(), String> {
         self.route_tokens(&["(", name, ".", "textContent", "||"])?;
         if !self.parse_quoted_static()?.is_empty() {
@@ -146,7 +129,7 @@ impl Cursor<'_> {
             return Err(self.err("条件点击需要元素"));
         };
         *used = true;
-        let collection = matches!(field, F::Elements | F::NodeList);
+        let collection = matches!(field, F::Elements | F::NodeList | F::NodeArray);
         let minimum = if collection {
             self.route_tokens(&[".", "length"])?;
             self.expect('>')?;
@@ -235,7 +218,7 @@ impl Cursor<'_> {
         self.local_name(scope)?;
         self.route_tokens(&[","])?;
         let node = self.local_name(scope)?;
-        self.route_tokens(&[")", "=>", "{"])?;
+        self.route_tokens(&[")", "=>"])?;
         Ok(node)
     }
 
@@ -294,10 +277,19 @@ impl Cursor<'_> {
         };
         let mut scope = vec![target.to_owned()];
         let node = self.each_node(&mut scope)?;
-        if self.collect_text(&mut scope, &node, target)?.is_some() {
-            return Err(self.err("单列文本不支持后缀"));
+        if self.eat('{') {
+            if self.collect_text(&mut scope, &node, target)?.is_some() {
+                return Err(self.err("单列文本不支持后缀"));
+            }
+            queries.push(Q::TextList);
+        } else {
+            self.route_tokens(&[target, ".", "push", "("])?;
+            let text = self.node_text(&node, false)?;
+            self.route_tokens(&[")"])?;
+            self.expect(')')?;
+            self.callback_separator()?;
+            queries.push(Q::MapText(text));
         }
-        queries.push(Q::TextList);
         Ok(CallbackRead::Dom {
             queries,
             field: F::Strings,
@@ -326,6 +318,7 @@ impl Cursor<'_> {
         self.skip_ws();
         self.expect_str(param)?;
         let row = self.each_node(&mut scope)?;
+        self.route_tokens(&["{"])?;
         let mut columns = vec![];
         while self.eat_ident("const") {
             let key = self.local_name(&mut scope)?;

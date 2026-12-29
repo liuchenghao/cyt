@@ -3,9 +3,23 @@
 use super::*;
 use crate::spec::{CallbackField, CallbackRead, DomClick, SnapshotRead, TaskInput};
 use serde_json::Value;
+#[path = "request_values.rs"]
+mod request_values;
 
 fn failed(msg: &str) -> StepError {
     StepError::Failed(msg.into())
+}
+
+fn scalar(field: CallbackField, state: &crate::cdp::QueryState) -> Result<Value, StepError> {
+    use CallbackField::{Length, TextLength, Text, TrimmedText, NormalizedText, Displayed, Boolean, Present};
+    match field {
+        Length | TextLength => Ok(json!(state.length)),
+        Text | TrimmedText | NormalizedText => Ok(json!(state.collection_text)),
+        Displayed => state.displayed.map(Value::Bool).ok_or_else(|| failed("缺少 display 状态")),
+        Boolean | Present => state.observed.as_ref().and_then(Value::as_bool)
+            .map(Value::Bool).ok_or_else(|| failed("缺少布尔值")),
+        _ => Err(failed("跨元素比较需要标量")),
+    }
 }
 
 pub(super) fn prepare(
@@ -26,22 +40,37 @@ pub(super) fn prepare(
                 _ => Err(failed("不能混用不同的元素快照")),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let root = match call.task_input.as_deref() {
+            Some(TaskInput::Batch { document: true, .. }) => None,
+            _ => Some(subject.ok_or_else(|| failed("缺少元素"))?),
+        };
         let (states, args, outcome) = session
-            .query_group(
-                subject.ok_or_else(|| failed("缺少元素"))?,
-                &call.checks,
-                &parts,
-                click,
-            )
+            .query_group(root, &call.checks, &parts, click)
             .map_err(classify)?;
-        if states.len() != call.checks.len() {
+        let extra = call.checks.iter().filter(|(_, c)| c.expected_dom.is_some()).count();
+        if states.len() != call.checks.len() + extra {
             return Err(failed("整组查询结果数量不符"));
         }
-        for (i, ((read, check), state)) in call.checks.iter().zip(&states).enumerate() {
+        let mut states = states.iter();
+        for (i, (read, check)) in call.checks.iter().enumerate() {
+            let state = states.next().unwrap();
             let CallbackRead::Dom { field, .. } = read else {
                 return Err(failed("缺少元素读取"));
             };
             let name = crate::runner_api::assertion_name(&check.args[0]);
+            if let Some((_, rhs)) = check.expected_dom.as_deref() {
+                let actual = scalar(*field, state)?;
+                let expected = scalar(*rhs, states.next().unwrap())?;
+                if (actual == expected) != (name == "eq") {
+                    let reason = if actual.is_string() {
+                        format!("文本不满足 {name} {}", check.args[1])
+                    } else {
+                        format!("实际为 {actual}，期望 {name} {}（{expected}）", check.args[1])
+                    };
+                    return Err(StepError::Failed(check.expect_error(i, &reason)));
+                }
+                continue;
+            }
             let expected = expand_base(check.args.get(1).map_or("", String::as_str), base);
             if !matches!(
                 judge_element_field(*field, state, name, &expected, None),
@@ -51,16 +80,16 @@ pub(super) fn prepare(
                     CallbackField::Length => {
                         format!("元素数量为 {}，期望 {name} {expected}", state.length)
                     }
+                    CallbackField::Boolean | CallbackField::Present => {
+                        format!("实际为 {}，期望 {name} {expected}", scalar(*field, state)?)
+                    }
                     CallbackField::Displayed => format!("display 状态不满足 {name} {expected}"),
                     CallbackField::Text
                     | CallbackField::TrimmedText
                     | CallbackField::NormalizedText => format!("元素文本不满足 {name}"),
                     _ => format!("元素读取结果不满足 {name}"),
                 };
-                return Err(StepError::Failed(format!(
-                    "第 {} 条 expect：{reason}",
-                    i + 1
-                )));
+                return Err(StepError::Failed(check.expect_error(i, &reason)));
             }
         }
         if let Some(action) = click {
@@ -76,7 +105,7 @@ pub(super) fn prepare(
         for (i, (read, check)) in call.checks.iter().enumerate() {
             observations
                 .check(read, check, base)
-                .map_err(|reason| StepError::Failed(format!("第 {} 条 expect：{reason}", i + 1)))?;
+                .map_err(|reason| StepError::Failed(check.expect_error(i, &reason)))?;
         }
         if call.method == "routeCheck" {
             return Ok((vec![], detail));
@@ -153,7 +182,7 @@ impl Observations {
                     field.as_ref()
                 }
                 TaskInput::Snapshot { read, field, .. } => {
-                    drain |= matches!(read, SnapshotRead::Request { .. });
+                    drain |= read.request_slot().is_some();
                     if !obs.fields.iter().any(|(r, _)| r.same_source(read)) {
                         obs.fields.push((read.clone(), Value::Null));
                     }
@@ -183,7 +212,7 @@ impl Observations {
         );
         for (read, _) in &obs.fields {
             exprs.push(match read {
-                SnapshotRead::Request { .. } => "null".into(),
+                SnapshotRead::Request { .. } | SnapshotRead::RequestPlan { .. } => "null".into(),
                 SnapshotRead::BodyText { .. } => "document.body.innerText.trim()".into(),
                 SnapshotRead::Storage(key) => {
                     format!("window.localStorage.getItem({})", json!(key))
@@ -214,7 +243,7 @@ impl Observations {
         }
         for ((read, v), raw) in obs.fields.iter_mut().zip(values) {
             *v = match read {
-                SnapshotRead::Request { slot, .. } => {
+                SnapshotRead::Request { slot, .. } | SnapshotRead::RequestPlan { slot, .. } => {
                     session.bound_value(*slot).map_err(classify)?.clone()
                 }
                 SnapshotRead::BodyText { .. } if raw.is_string() => raw.clone(),
@@ -248,6 +277,7 @@ impl Observations {
             .ok_or("缺少回调快照")?
             .1;
         match read {
+            SnapshotRead::RequestPlan { ops, .. } => Ok(request_values::evaluate(root, ops)?.value),
             SnapshotRead::Request {
                 path,
                 guarded,
@@ -306,6 +336,10 @@ impl Observations {
             .expected_scalar
             .clone()
             .unwrap_or_else(|| json!(third.as_ref().unwrap_or(&expected)));
+        let undefined = if let CallbackRead::Snapshot(source @ SnapshotRead::RequestPlan { ops, .. }) = read {
+            let root = &self.fields.iter().find(|(r, _)| r.same_source(source)).ok_or("缺少回调快照")?.1;
+            request_values::evaluate(root, ops)?.undefined
+        } else { vec![] };
         let (label, actual) = match read {
             CallbackRead::Path(path) if self.data.is_some() => (
                 path.clone(),
@@ -321,8 +355,11 @@ impl Observations {
                 };
                 return if matches!(judge_text(op, &expected, v), Attempt::Done) {
                     Ok(())
+                } else if path == "location.pathname" {
+                    Err(format!("location.pathname 实际为 {v:?}，期望 {op} {expected:?}"))
                 } else {
-                    Err(format!("{path} 不满足 {op}"))
+                    let label = if path.is_empty() { "页面属性" } else { path };
+                    Err(format!("{label} 不满足 {op}"))
                 };
             }
             CallbackRead::Counter(name) => (name.clone(), self.counters.get(name).cloned()),
@@ -342,11 +379,19 @@ impl Observations {
                 .as_ref()
                 .and_then(Value::as_array)
                 .ok_or("需要请求数组")?;
-            return if string_array_matches(items, op, &expected) {
+            let wanted = wanted.as_array().ok_or("需要数组期望值")?;
+            return if undefined.is_empty() && request_values::arrays_match(items, wanted, op == "have.members") {
                 Ok(())
             } else {
                 Err(format!("{label} 不满足 {op}"))
             };
+        }
+        if let Some(items) = actual.as_ref().and_then(Value::as_array) {
+            if matches!(op, "include" | "contain" | "not.include" | "not.contain") {
+                let contains = items.iter().enumerate().any(|(i,v)| !undefined.contains(&i) && v == &wanted);
+                return if contains != op.starts_with("not.") { Ok(()) }
+                    else { Err(format!("{label} 数组成员不满足 {op}")) };
+            }
         }
         let result = judge_data(
             &label,
@@ -408,7 +453,7 @@ impl Observations {
             } => {
                 let value = self.value(read)?;
                 match read {
-                    SnapshotRead::Request { .. } => format!(
+                    SnapshotRead::Request { .. } | SnapshotRead::RequestPlan { .. } => format!(
                         "{prefix}{}",
                         value
                             .map(|v| v.to_string())

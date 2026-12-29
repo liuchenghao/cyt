@@ -186,6 +186,21 @@ fn property_type(subject: &str, path: &str) -> Result<&'static str, String> {
 
 fn dom_kind(field: CallbackField, check: &Call) -> Result<&'static str, String> {
     let op = assertion_name(&check.args[0]);
+    if let Some((_, other)) = check.expected_dom.as_deref() {
+        use CallbackField::*;
+        let scalar = |field| match field {
+            Length | TextLength => Some("number"),
+            Present | Displayed | Boolean => Some("boolean"),
+            Text | TrimmedText | NormalizedText => Some("text"),
+            _ => None,
+        };
+        return if matches!(op, "eq" | "not.eq") && check.args.len() == 2
+            && scalar(field).is_some() && scalar(field) == scalar(*other) {
+            Ok("checked")
+        } else {
+            Err("跨元素比较需要同类型的数量、布尔值或文本和 eq / not.eq".into())
+        };
+    }
     match field {
         CallbackField::Elements => Ok("element"),
         CallbackField::Length | CallbackField::TextLength => {
@@ -262,7 +277,7 @@ fn dom_kind(field: CallbackField, check: &Call) -> Result<&'static str, String> 
             }
             Ok("text")
         }
-        CallbackField::NodeList | CallbackField::ValueOrNull | CallbackField::ValueOrEmpty => {
+        CallbackField::NodeArray | CallbackField::NodeList | CallbackField::ValueOrNull | CallbackField::ValueOrEmpty => {
             Err("不能直接断言此类型".into())
         }
         CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText => {
@@ -307,7 +322,9 @@ fn next_subject(
                     TaskInput::Batch { inputs, .. } => inputs.as_slice(),
                     input => std::slice::from_ref(input),
                 };
+                let document = matches!(call.task_input.as_deref(), Some(TaskInput::Batch { document: true, .. }));
                 let required = match inputs.first() {
+                    _ if document => "none",
                     Some(TaskInput::CookiePresent { .. }) => "cookie",
                     Some(TaskInput::Page { .. }) => "page",
                     Some(TaskInput::Data { .. }) => "json",
@@ -315,11 +332,11 @@ fn next_subject(
                     None => "element",
                     _ => "none",
                 };
-                if subject != required && required != "none" { return Err(format!("then 需要 {required}，当前为 {subject}")); }
+                if subject != required && (required != "none" || document) { return Err(format!("then 需要 {required}，当前为 {subject}")); }
                 for (read, check) in &call.checks {
                     if required == "json" { next_subject("json", check, false)?; continue; }
                     if let CallbackRead::Dom { field, .. } = read {
-                        if required != "element" || *field == CallbackField::Elements {return Err("元素任务断言需要文本、数量或 display 判断".into());}
+                        if (!document && required != "element") || *field == CallbackField::Elements {return Err("元素任务断言需要文本、数量或 display 判断".into());}
                         if matches!((field, check.args[0].as_str()),
                             (CallbackField::Length, "be.lte" | "be.gte") |
                             (CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText, "have.length.above")) {
@@ -339,6 +356,14 @@ fn next_subject(
                     if matches!(read, CallbackRead::Snapshot(crate::spec::SnapshotRead::Request { map:true,.. })) {
                         dom_kind(CallbackField::Strings,check)?;
                         if !matches!(check.args[0].as_str(),"deep.equal"|"have.members"|"have.length") { return Err("请求映射只支持数组比较或长度".into()); }
+                        continue;
+                    }
+                    if let CallbackRead::Snapshot(source @ crate::spec::SnapshotRead::RequestPlan { .. }) = read {
+                        match assertion_name(&check.args[0]) {
+                            "deep.equal" | "have.members" if check.args.len() == 2 && check.expected_scalar.as_ref().is_some_and(Value::is_array) => (),
+                            "include" | "not.include" | "contain" | "not.contain" if check.args.len() == 2 && source.array_result() => (),
+                            _ => { next_subject("json", check, false)?; }
+                        }
                         continue;
                     }
                     if matches!(read, CallbackRead::Snapshot(_)) {

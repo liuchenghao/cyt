@@ -1,7 +1,10 @@
 use super::*;
 
 mod collection;
+mod arrays;
 mod dom;
+mod document;
+mod history;
 mod queue;
 
 pub(super) fn invalid_name(name: &str) -> bool {
@@ -70,9 +73,24 @@ fn location(path: &str) -> Option<String> {
 }
 
 impl SnapshotRead {
+    pub(crate) fn request_slot(&self) -> Option<usize> {
+        match self {
+            Self::Request { slot, .. } | Self::RequestPlan { slot, .. } => Some(*slot),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn array_result(&self) -> bool {
+        match self {
+            Self::Request { map: true, .. } => true,
+            Self::RequestPlan { ops, .. } => matches!(ops.last(), Some(RequestOp::Map(_) | RequestOp::Filter { .. })),
+            _ => false,
+        }
+    }
+
     pub(crate) fn same_source(&self, other: &Self) -> bool {
+        if let (Some(slot), Some(other)) = (self.request_slot(), other.request_slot()) { return slot == other; }
         match (self, other) {
-            (Self::Request { slot, .. }, Self::Request { slot: other, .. }) => slot == other,
             (Self::BodyText { .. }, Self::BodyText { .. }) => true,
             _ => self == other,
         }
@@ -250,8 +268,8 @@ impl Cursor<'_> {
                 return Err(self.err("页面任务只允许拼接回调参数"));
             }
             TaskInput::Page { prefix }
-        } else if kind == "domTask" {
-            self.dom_parts(env, reads, remaining, prefix)?
+        } else if kind == "domTask" || (kind == "windowTask" && self.window_dom_start(reads)) {
+            self.dom_parts(env, reads, remaining, prefix, kind == "windowTask")?
         } else if kind == "cookieTask" {
             self.expect('(')?;
             self.skip_ws();
@@ -275,11 +293,12 @@ impl Cursor<'_> {
                 return Err(self.err("JSON 不能被遮蔽"));
             }
             self.route_tokens(&[".", "stringify", "("])?;
-            let CallbackRead::Snapshot(read @ SnapshotRead::Request { .. }) =
-                self.callback_expr(reads, remaining)?
+            let CallbackRead::Snapshot(read) =
+                self.request_projection(env, reads, remaining)?
             else {
                 return Err(self.err("JSON.stringify 仅支持已绑定的请求采集变量"));
             };
+            if read.request_slot().is_none() { return Err(self.err("JSON.stringify 需要请求采集变量")); }
             self.skip_ws();
             self.expect(')')?;
             TaskInput::Snapshot {
@@ -305,14 +324,7 @@ impl Cursor<'_> {
             }
         } else {
             let read = self.callback_read(reads, remaining)?;
-            if let CallbackRead::Snapshot(read @ SnapshotRead::DocumentCount(_)) = read {
-                TaskInput::Snapshot {
-                    read,
-                    prefix,
-                    suffix: String::new(),
-                    field: None,
-                }
-            } else if let CallbackRead::Counter(path) = read {
+            if let CallbackRead::Counter(path) = read {
                 let var = env
                     .route_vars
                     .get(&path)
@@ -424,7 +436,17 @@ impl Cursor<'_> {
             .get_mut(&root)
             .ok_or_else(|| self.err("只能读取本次回调参数或已声明的局部变量"))?;
         *used = true;
-        let mut read = source.clone();
+        let source = source.clone();
+        self.path_tail(source, reads, remaining, extended)
+    }
+
+    fn path_tail(
+        &mut self,
+        mut read: CallbackRead,
+        reads: &mut Reads,
+        remaining: &mut usize,
+        extended: bool,
+    ) -> Result<CallbackRead, String> {
         loop {
             let end = self.i;
             self.skip_ws();
@@ -437,6 +459,11 @@ impl Cursor<'_> {
                     if extended && name == "each" {
                         self.i = end;
                         break;
+                    }
+                    if extended && self.request_method(&mut read, &name)? {
+                        self.skip_ws();
+                        self.expect(')')?;
+                        continue;
                     }
                     if matches!(name.as_str(), "replace" | "trim" | "slice" | "includes")
                         && matches!(
@@ -492,6 +519,7 @@ impl Cursor<'_> {
                 name
             } else if self.eat('[') {
                 self.skip_ws();
+                if extended && self.request_last(&mut read, reads, remaining)? { continue; }
                 let index = self.parse_number()?;
                 if index
                     .parse::<u32>()
@@ -507,6 +535,10 @@ impl Cursor<'_> {
                 break;
             };
             if extended && self.collection_property(&mut read, &field)? {
+                continue;
+            }
+            if extended && matches!(&read, CallbackRead::Snapshot(SnapshotRead::RequestPlan { .. })) {
+                self.request_push(&mut read, RequestOp::Read { path: field, guarded: false, cast: false })?;
                 continue;
             }
             match &mut read {
@@ -536,9 +568,8 @@ impl Cursor<'_> {
             CallbackRead::Snapshot(SnapshotRead::Request { name, path, .. }) => {
                 name.len() + path.len()
             }
-            CallbackRead::Snapshot(
-                SnapshotRead::Storage(key) | SnapshotRead::DocumentCount(key),
-            ) => key.len(),
+            CallbackRead::Snapshot(SnapshotRead::RequestPlan { name, ops, .. }) => name.len() + format!("{ops:?}").len(),
+            CallbackRead::Snapshot(SnapshotRead::Storage(key) | SnapshotRead::DocumentCount(key)) => key.len(),
             CallbackRead::Snapshot(SnapshotRead::BodyText { .. }) => 16,
             CallbackRead::Dom { queries, .. } => serde_json::to_vec(queries)
                 .map_err(|_| self.err("元素查询无效"))?
@@ -579,7 +610,7 @@ impl Cursor<'_> {
         Ok(parameter)
     }
 
-    pub(super) fn window_clear(&mut self) -> Result<Call, String> {
+    pub(super) fn window_storage(&mut self) -> Result<Call, String> {
         self.expect('(')?;
         let parameter = self.arrow_parameter()?;
         let block = self.eat('{');
@@ -587,10 +618,19 @@ impl Cursor<'_> {
         if !self.eat_ident(&parameter) {
             return Err(self.err("需要 window 回调参数"));
         }
-        for token in [".", "sessionStorage", ".", "clear", "(", ")"] {
+        self.route_tokens(&["."])?;
+        let call = if self.eat_ident("localStorage") {
+            self.route_tokens(&[".", "setItem", "("])?;
+            let key = self.parse_quoted_static()?;
+            self.route_tokens(&[","])?;
+            let value = self.parse_quoted_static()?;
             self.skip_ws();
-            self.expect_str(token)?;
-        }
+            self.expect(')')?;
+            plain_call("setLocalStorage", vec![key, value])
+        } else {
+            self.route_tokens(&["sessionStorage", ".", "clear", "(", ")"])?;
+            plain_call("clearSessionStorage", vec![])
+        };
         self.skip_ws();
         if block {
             self.eat(';');
@@ -599,7 +639,7 @@ impl Cursor<'_> {
             self.skip_ws();
         }
         self.expect(')')?;
-        Ok(plain_call("clearSessionStorage", vec![]))
+        Ok(call)
     }
 
     pub(super) fn empty_arrow(&self) -> bool {
@@ -619,67 +659,34 @@ impl Cursor<'_> {
         &mut self,
         reads: &mut Reads,
         env: &Env,
+        remaining: &mut usize,
     ) -> Result<Option<CallbackRead>, String> {
         let mut probe = self.clone();
-        let Some(root) = probe.read_ident() else {
-            return Ok(None);
-        };
-        let window =
-            matches!(reads.get(&root), Some((CallbackRead::Path(path), _)) if path.is_empty());
-        if root == "Array" && !window && probe.route_tokens(&[".", "from", "("]).is_ok() {
-            return Err(self.err("window 回调不支持 Array.from(...) 转换集合；querySelectorAll 仅支持读取 length"));
-        }
-        if window {
-            probe.skip_ws();
-            if !probe.eat('.') {
-                return Ok(None);
-            }
-            probe.skip_ws();
-        }
-        let read = if window && probe.eat_ident("localStorage") {
+        let root = probe.read_ident().unwrap_or_default();
+        let window = matches!(reads.get(&root), Some((CallbackRead::Path(path), _)) if path.is_empty());
+        if window && probe.route_tokens(&["."]).is_err() { return Ok(None); }
+        if window && probe.eat_ident("localStorage") {
             probe.route_tokens(&[".", "getItem", "("])?;
             let key = probe.parse_quoted_static()?;
             probe.skip_ws();
             probe.expect(')')?;
-            SnapshotRead::Storage(key)
-        } else if (window && probe.eat_ident("document")) || (!window && root == "document") {
-            if !window
-                && (reads.contains_key(&root)
-                    || env.static_values.contains_key(&root)
-                    || env.bindings.contains_key(&root)
-                    || env.functions.contains_key(&root)
-                    || env.factories.contains_key(&root))
-            {
+            reads.get_mut(&root).unwrap().1 = true;
+            *self = probe;
+            return Ok(Some(CallbackRead::Snapshot(SnapshotRead::Storage(key))));
+        }
+        if !self.window_dom_start(reads) { return Ok(None); }
+        if ((window && probe.eat_ident("document")) || (root == "document" && !reads.contains_key(&root)))
+            && probe.route_tokens(&[".", "body", ".", "innerText", ".", "trim", "("]).is_ok() {
+            if !window && (env.static_values.contains_key(&root) || env.bindings.contains_key(&root)
+                || env.functions.contains_key(&root) || env.factories.contains_key(&root) || env.route_vars.contains_key(&root)) {
                 return Err(self.err("document 不能被遮蔽"));
             }
-            probe.route_tokens(&["."])?;
-            if probe.eat_ident("querySelectorAll") {
-                probe.route_tokens(&["("])?;
-                let selector = probe.parse_quoted_static()?;
-                if selector.trim().is_empty() || selector.contains(BASE_URL_MARK) {
-                    return Err(probe.err("querySelectorAll 需要非空静态选择器"));
-                }
-                probe.route_tokens(&[")", "."])?;
-                if !probe.eat_ident("length") {
-                    return Err(probe.err("querySelectorAll 只支持读取 length"));
-                }
-                SnapshotRead::DocumentCount(selector)
-            } else {
-                probe.route_tokens(&["body", ".", "innerText", ".", "trim", "("])
-                    .map_err(|_| self.err("document 只支持 body.innerText.trim() 或 querySelectorAll(静态选择器).length"))?;
-                probe.expect(')')?;
-                SnapshotRead::BodyText { length: false }
-            }
-        } else {
-            return Ok(None);
-        };
-        if window {
-            if let Some((_, used)) = reads.get_mut(&root) {
-                *used = true;
-            }
+            probe.expect(')')?;
+            if window { reads.get_mut(&root).unwrap().1 = true; }
+            *self = probe;
+            return Ok(Some(CallbackRead::Snapshot(SnapshotRead::BodyText { length: false })));
         }
-        *self = probe;
-        Ok(Some(CallbackRead::Snapshot(read)))
+        self.window_dom_expr(env, reads, remaining).map(Some)
     }
 
     // Only accept complete, read-only declarations and assertions. Never run
@@ -821,8 +828,9 @@ impl Cursor<'_> {
                 self.skip_ws();
                 self.expect('=')?;
                 self.skip_ws();
+                let start = self.i;
                 let window_read = if matches!(method, "windowTask" | "windowCheck") {
-                    self.window_read(&mut reads, env)?
+                    self.window_read(&mut reads, env, &mut remaining)?
                 } else {
                     None
                 };
@@ -831,20 +839,24 @@ impl Cursor<'_> {
                     reads.insert(name, (read, false));
                     continue;
                 }
-                let read = match window_read {
+                let mut read = match window_read {
                     Some(read) => read,
                     None if env.mode == Mode::Tasks && matches!(method, "domTask" | "then") => {
                         self.dom_expr(env, &mut reads, &mut remaining)?
                     }
-                    None if method == "countTask" => {
+                    None if matches!(method, "countTask" | "routeCheck") => {
                         self.request_projection(env, &mut reads, &mut remaining)?
                     }
                     None => self.callback_read(&mut reads, &mut remaining)?,
                 };
+                let root = &self.src[start..self.i];
+                let guard = reads.contains_key(root).then(|| root.to_owned());
+                self.guarded_child(guard, &mut read)?;
                 reads.insert(name, (read, false));
                 self.callback_separator()?;
                 continue;
             }
+            let expect_line = self.line();
             if !self.eat_ident("expect") {
                 if matches!(method, "should" | "and") && self.clone().eat_ident("cy") {
                     return Err(self.err(&format!("{method} {RETRY_COMMAND_ERROR}")));
@@ -866,7 +878,7 @@ impl Cursor<'_> {
             } else if matches!(method, "countTask" | "routeCheck") {
                 self.request_projection(env, &mut reads, &mut remaining)?
             } else if matches!(method, "windowTask" | "windowCheck") {
-                match self.window_read(&mut reads, env)? {
+                match self.window_read(&mut reads, env, &mut remaining)? {
                     Some(read) => read,
                     None => self.callback_expr(&mut reads, &mut remaining)?,
                 }
@@ -890,6 +902,7 @@ impl Cursor<'_> {
                 name.push_str(&self.read_ident().ok_or_else(|| self.err("需要断言名"))?);
             }
             let mut check = plain_call("should", vec![name]);
+            check.line = Some(expect_line);
             let mark = self.i;
             self.skip_ws();
             if self.eat('(') {
@@ -906,22 +919,17 @@ impl Cursor<'_> {
                         return Err(self.err("expect 最多接受两个断言参数"));
                     }
                     if self.peek() == Some('[')
-                        && matches!(
-                            read,
-                            CallbackRead::Dom {
-                                field: CallbackField::Strings,
-                                ..
-                            } | CallbackRead::Snapshot(SnapshotRead::Request { map: true, .. })
-                        )
+                        && (matches!(read, CallbackRead::Dom { field: CallbackField::Strings, .. })
+                            || matches!(&read, CallbackRead::Snapshot(r) if r.array_result()))
                         && matches!(check.args[0].as_str(), "deep.equal" | "have.members")
                     {
                         let value = self.parse_js_value(env)?;
-                        if !value
-                            .as_array()
-                            .is_some_and(|a| a.iter().all(Value::is_string))
-                            || check.args.len() != 1
-                        {
-                            return Err(self.err("需要静态字符串数组"));
+                        let json_array = matches!(&read, CallbackRead::Snapshot(SnapshotRead::RequestPlan { .. }));
+                        if check.args.len() != 1 || !value.as_array().is_some_and(|a| json_array || a.iter().all(Value::is_string)) {
+                            return Err(self.err("需要兼容的静态数组期望值"));
+                        }
+                        if check.args[0] == "have.members" && value.as_array().is_some_and(|a| a.iter().any(|v| v.is_object() || v.is_array())) {
+                            return Err(self.err("对象数组请使用 deep.equal；have.members 仅支持标量成员"));
                         }
                         check.args.push(value.to_string());
                         check.expected_scalar = Some(value);
@@ -930,6 +938,20 @@ impl Cursor<'_> {
                         break;
                     }
                     let mut probe = self.clone();
+                    if matches!(method, "windowTask" | "windowCheck" | "domTask")
+                        && matches!(read, CallbackRead::Dom { .. })
+                        && check.args.len() == 1
+                        && matches!(check.args[0].as_str(), "eq" | "not.eq")
+                        && self.clone().read_ident().is_some_and(|id| matches!(reads.get(&id), Some((CallbackRead::Dom { .. }, _))))
+                    {
+                        let start = self.i;
+                        let CallbackRead::Dom { queries, field } = self.read_path(&mut reads, &mut remaining, true)? else { unreachable!() };
+                        check.args.push(self.src[start..self.i].to_owned());
+                        check.expected_dom = Some(Box::new((queries, field)));
+                        self.skip_ws();
+                        self.expect(')')?;
+                        break;
+                    }
                     if probe.read_ident().is_some_and(|name| {
                         reads.contains_key(&name)
                             || (!matches!(name.as_str(), "true" | "false" | "null")
@@ -1018,14 +1040,20 @@ impl Cursor<'_> {
                 field: None,
             }));
         }
-        let scalar_dom = method == "domTask" && !call.checks.is_empty() && call.checks.iter().all(|(read,_)| {
+        if method == "windowTask" && inputs.iter().any(|i| !matches!(i, TaskInput::Dom(_))) {
+            self.mixed_window_counts(&mut inputs, &mut call.checks)?;
+        }
+        let scalar_dom = matches!(method, "domTask" | "windowCheck" | "windowTask") && !call.checks.is_empty() && call.checks.iter().all(|(read,_)| {
             matches!(read, CallbackRead::Dom { field, .. } if *field != CallbackField::Elements)
         });
         if !inputs.is_empty() || click.is_some() || scalar_dom {
             if !inputs.is_empty() {
                 self.check_sources(&inputs, &call.checks)?;
             }
-            call.task_input = Some(Box::new(TaskInput::Batch { inputs, click }));
+            let document = matches!(method, "windowCheck" | "windowTask")
+                && (scalar_dom || inputs.iter().any(|i| matches!(i, TaskInput::Dom(_))));
+            call.method = "then".into();
+            call.task_input = Some(Box::new(TaskInput::Batch { inputs, click, document }));
         } else if call.method == "routeCheck" {
             self.check_sources(
                 std::slice::from_ref(call.task_input.as_deref().unwrap()),

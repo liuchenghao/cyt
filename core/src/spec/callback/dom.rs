@@ -9,18 +9,8 @@ impl Cursor<'_> {
         reads: &mut Reads,
         remaining: &mut usize,
     ) -> Result<CallbackRead, String> {
-        if self.rest().starts_with("Array")
-            && !reads.contains_key("Array")
-            && !env.bindings.contains_key("Array")
-            && !env.static_values.contains_key("Array")
-            && !env.functions.contains_key("Array")
-            && !env.factories.contains_key("Array")
-            && !env.route_vars.contains_key("Array")
-        {
-            let mut probe = self.clone();
-            if probe.eat_ident("Array") {
-                return self.array_find(reads, remaining);
-            }
+        if self.clone().eat_ident("Array") {
+            return self.array_from(env, reads, remaining, false);
         }
         let mut call = self.clone();
         if let Some(name) = call.read_ident() {
@@ -135,7 +125,16 @@ impl Cursor<'_> {
         if present {
             self.route_tokens(&["!!"])?;
         }
-        let mut read = self.read_path(reads, remaining, true)?;
+        let read = self.read_path(reads, remaining, true)?;
+        self.dom_tail(read, reads, present)
+    }
+
+    pub(super) fn dom_tail(
+        &mut self,
+        mut read: CallbackRead,
+        reads: &mut Reads,
+        present: bool,
+    ) -> Result<CallbackRead, String> {
         if present {
             let CallbackRead::Dom {
                 field: field @ (CallbackField::Node | CallbackField::NullableNode),
@@ -223,6 +222,7 @@ impl Cursor<'_> {
         reads: &mut Reads,
         remaining: &mut usize,
         prefix: String,
+        window: bool,
     ) -> Result<TaskInput, String> {
         let mut parts = vec![DomPart::Literal(prefix)];
         loop {
@@ -247,10 +247,15 @@ impl Cursor<'_> {
                 let grouped = self.eat('(');
                 self.skip_ws();
                 let start = self.i;
+                let expr = if window {
+                    self.window_dom_expr(env, reads, remaining)?
+                } else {
+                    self.dom_expr(env, reads, remaining)?
+                };
                 let CallbackRead::Dom {
                     mut queries,
                     mut field,
-                } = self.dom_expr(env, reads, remaining)?
+                } = expr
                 else {
                     return Err(self.err("元素任务只支持读取文本、数量或 display 判断"));
                 };
@@ -298,6 +303,7 @@ impl Cursor<'_> {
                         | CallbackField::Node
                         | CallbackField::NullableNode
                         | CallbackField::NodeList
+                        | CallbackField::NodeArray
                 ) || (!json && matches!(field, CallbackField::Rows | CallbackField::Strings))
                 {
                     return Err(self.err("元素集合不能直接传给任务"));

@@ -366,6 +366,46 @@ logged alongside a location field. The same callback can also read and log the c
 These extensions are for disk specs only. They do not enable callbacks or tasks in AI
 drafts or the HTTP bridge. Use official Cypress for general JS.
 
+V5 disk specs can convert a native `querySelectorAll` list with `Array.from` (at most
+1,000 nodes; overflow fails). Node arrays support `find`, `filter`, `some`, `every`
+with pure text predicates against a literal string (`===` or `includes`), and `map`
+of raw, trimmed or whitespace-normalized text. String arrays preserve empty entries
+and duplicates, support constant indices, length, exact membership, ordered equality
+and unordered member equality. `map(t => t.slice(0,N))` may shorten a task log while
+the original collection remains available for assertions. `each` can collect normalized
+text using an expression push. Arbitrary projections and mutable loops are unsupported.
+
+Document callbacks read the application `querySelector`, `querySelectorAll` and
+`body.innerHTML`. An explicit `node ? !!node.querySelector('CSS') : false` guards the
+same local node; an unguarded child lookup on a missing node still fails. `eq` / `not.eq`
+can compare two declared DOM scalars of the same type in one `then` observation.
+Complex document arrays cannot share a callback with location, storage or route reads;
+the V4 direct selector count and location combination retains a single page turn.
+A standalone window callback with a literal localStorage key and value is lowered to
+the existing storage command. Direct undefined properties in a static intercept response
+object are omitted according to JSON serialization; explicit null remains null.
+
+Before a Rust + Node visit, a document-start hook observes uncaught script errors and
+fails the current case before later tasks run. It reports only the exception type;
+Chrome can supplement a redacted `Script error.` event from CDP. Resource load events
+and unhandled promise rejections are outside this listener. Runtime expect failures
+carry original source lines and assertion indices. The UI opens and highlights that
+round's captured source, with line numbers kept out of copied code. See
+[the V5 acceptance record](../CYPRESS_INTEGRATION_ESTIMATE.md) for results and remaining work.
+
+V5's second batch lowers pure request history operations in source order: `filter`
+by a static scalar or `!= null`, `map` of a field, scalar `String` conversion or
+a static object projection, constant property/index reads and `list[list.length - 1]`.
+Each callback uses one captured request snapshot. Nested commands may append new
+requests, but prepared logs and checks keep their initial values until another `then`.
+Plans have at most 64 operations, 64 array entries and 1 MiB of output; object projections
+have at most 32 unique fields. Predicates and projections never execute source JS.
+Mapped undefined entries retain their identity through later reads and filters even
+though JSON array logs show null. Objects omit undefined properties. `deep.equal`
+compares projected object arrays in order; `have.members` supports scalar members
+with duplicate counts. An empty last item is undefined, and reading its fields fails.
+These disk-spec extensions do not enlarge the public API used for generated drafts.
+
 Only `link` requires page probing. Document/manual-only generation needs no opened project;
 tests require an opened project but grant no general code-reading access. Unselected stale inputs
 are removed before prompting. The read tools permit the composed Skill directories and, only

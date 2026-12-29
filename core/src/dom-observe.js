@@ -1,6 +1,19 @@
 // Embedded inside dom_script. Only deserialized operations, never callback source.
 function observe(checks, tasks, click) {
   const cache = new Map()
+  function nodeText(el, mode) {
+    const text = el.textContent || ''
+    if (mode === 'normalize') return text.replace(/\s+/g, ' ').trim()
+    return mode === 'trim' ? text.trim() : text
+  }
+  function matchesText(el, predicate) {
+    const text = nodeText(el, predicate.text)
+    return predicate.includes ? text.includes(predicate.value) : text === predicate.value
+  }
+  function bounded(items) {
+    if (items.length > 1000) throw Error('节点数组超过 1000 项')
+    return items
+  }
   function selectedFor(queries) {
     const key = JSON.stringify(queries)
     if (cache.has(key)) return cache.get(key)
@@ -11,9 +24,20 @@ function observe(checks, tasks, click) {
       const rows = selectedFor(queries.slice(0, -1))
       const [index, column] = last.selector
       if (!rows.value[index]) throw Error('未找到集合中的指定行')
-      return { items: rows.items, value: rows.value[index][column] }
+      const result = { items: rows.items, value: rows.value[index][column] }
+      cache.set(key, result)
+      return result
     }
-    for (const { op, selector: arg } of queries) {
+    // Share the original list across predicates and both operands of an expect.
+    const start = queries.findIndex(q => q.op === 'array' || q.op === 'column' || q.op === 'mapText') + 1
+    let operations = queries
+    if (start && start < queries.length) {
+      const source = selectedFor(queries.slice(0, start))
+      items = source.items
+      value = source.value
+      operations = queries.slice(start)
+    }
+    for (const [index, { op, selector: arg }] of operations.entries()) {
       switch (op) {
         case 'first': items = items.slice(0, 1); break
         case 'index': {
@@ -23,12 +47,23 @@ function observe(checks, tasks, click) {
         }
         case 'find': case 'filter': items = traverse(items, { op, sel: arg }); break
         case 'required': if (!items.length) throw Error('未找到原生节点'); break
-        case 'native': items = Array.from(items[0].querySelectorAll(arg)); break
-        case 'exactText': {
-          const item = items.find(el => (el.textContent || '').trim() === arg)
-          items = item ? [item] : []
+        case 'body': items = [document.body]; break
+        case 'native': {
+          if (!items[0]) throw Error('未找到原生节点')
+          const list = items[0].querySelectorAll(arg)
+          items = Array.from(operations[index + 1]?.op === 'array' ? bounded(list) : list)
           break
         }
+        case 'array': bounded(items); break
+        case 'select': items = items.filter(el => matchesText(el, arg)); break
+        case 'some': value = items.some(el => matchesText(el, arg)); break
+        case 'every': value = items.every(el => matchesText(el, arg)); break
+        case 'childPresent': value = !!items[0]?.querySelector(arg); break
+        case 'mapText': value = bounded(items).map(el => nodeText(el, arg)); break
+        case 'sliceTexts': value = bounded(value).map(text => text.slice(0, arg)); break
+        case 'stringAt': value = value[arg]; break
+        case 'stringCount': value = value.length; break
+        case 'hasString': value = value.includes(arg); break
         case 'attribute': value = items[0]?.getAttribute(arg) ?? undefined; break
         case 'class': value = items.some(el => el.classList.contains(arg)); break
         case 'htmlIncludes': value = (items[0]?.innerHTML || (fallback ?? items[0]?.innerHTML)).includes(arg); break
@@ -63,7 +98,7 @@ function observe(checks, tasks, click) {
     switch (field) {
       case 'length': return items.length
       case 'text': return text() || fallback || ''
-      case 'textLength': return text().length
+      case 'textLength': return value ?? text().length
       case 'trimmedText': return text().trim()
       case 'normalizedText': return text().replace(/\s+/g, ' ').trim()
       case 'html': return first?.innerHTML || (fallback ?? first?.innerHTML)

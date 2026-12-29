@@ -123,80 +123,15 @@ impl TaskInput {
 }
 
 impl Cursor<'_> {
-    // Scalars and the common history.map(q => String(q && q.field)) form.
-    // The projection stays attached to its source slot, including when the
-    // original array is also logged by another command.
+    // Keep every pure history operation attached to the original capture slot,
+    // including when another task logs the unprojected value.
     pub(super) fn request_projection(
         &mut self,
         env: &Env,
         reads: &mut Reads,
         remaining: &mut usize,
     ) -> Result<CallbackRead, String> {
-        let mut probe = self.clone();
-        let shadow = reads.contains_key("String")
-            || env.static_values.contains_key("String")
-            || env.bindings.contains_key("String")
-            || env.functions.contains_key("String")
-            || env.factories.contains_key("String");
-        if !shadow && probe.eat_ident("String") {
-            probe.route_tokens(&["("])?;
-            let mut read = probe.callback_expr(reads, remaining)?;
-            let CallbackRead::Snapshot(SnapshotRead::Request {
-                cast, map: false, ..
-            }) = &mut read
-            else {
-                return Err(self.err("String 需要请求字段"));
-            };
-            *cast = true;
-            probe.skip_ws();
-            probe.expect(')')?;
-            *self = probe;
-            return Ok(read);
-        }
-        if !shadow {
-            if let Some(name) = probe.read_ident() {
-                if let Some((
-                    CallbackRead::Snapshot(SnapshotRead::Request {
-                        slot,
-                        name: source,
-                        path,
-                        cast: false,
-                        ..
-                    }),
-                    used,
-                )) = reads.get_mut(&name)
-                {
-                    probe.skip_ws();
-                    if path.is_empty() && probe.eat('.') {
-                        probe.skip_ws();
-                        if probe.eat_ident("map") {
-                            probe.route_tokens(&["("])?;
-                            let param = probe.arrow_parameter()?;
-                            if param == "String" {
-                                return Err(self.err("map 参数不能遮蔽 String"));
-                            }
-                            probe.route_tokens(&["String", "(", &param, "&&", &param, "."])?;
-                            let key = probe
-                                .read_ident()
-                                .ok_or_else(|| probe.err("需要静态字段"))?;
-                            probe.route_tokens(&[")"])?;
-                            probe.expect(')')?;
-                            *used = true;
-                            *self = probe;
-                            return Ok(CallbackRead::Snapshot(SnapshotRead::Request {
-                                slot: *slot,
-                                name: source.clone(),
-                                path: key,
-                                guarded: true,
-                                cast: true,
-                                map: true,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-        self.callback_expr(reads, remaining)
+        self.history_read(env, reads, remaining)
     }
 }
 

@@ -15,6 +15,7 @@ pub(crate) const BASE_URL_MARK: char = '\u{3}';
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Call {
     pub method: String,
+    pub line: Option<usize>,
     // A nested cy.* starts a fresh chain even though it runs inline, before
     // the commands following its enclosing then.
     pub chain_start: bool,
@@ -23,6 +24,8 @@ pub(crate) struct Call {
     pub force: bool,
     // Preserve scalar types for network assertions; legacy commands use string args.
     pub expected_scalar: Option<Value>,
+    // A second DOM operand is observed alongside the first, never as JS source.
+    pub expected_dom: Option<Box<(Vec<CallbackQuery>, CallbackField)>>,
     pub checks: Vec<(CallbackRead, Call)>,
     pub task_input: Option<Box<TaskInput>>,
     pub route: Vec<RouteBinding>,
@@ -31,7 +34,7 @@ pub(crate) struct Call {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskInput {
     Static(Option<Value>),
-    Batch { inputs: Vec<TaskInput>, click: Option<DomClick> },
+    Batch { inputs: Vec<TaskInput>, click: Option<DomClick>, document: bool },
     Prepared,
     Page { prefix: String },
     Data { path: String, prefix: Option<String> },
@@ -62,9 +65,27 @@ pub(crate) enum CallbackRead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SnapshotRead {
     Request { slot: usize, name: String, path: String, guarded: bool, cast: bool, map: bool },
+    RequestPlan { slot: usize, name: String, ops: Vec<RequestOp> },
     BodyText { length: bool },
     Storage(String),
     DocumentCount(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestOp {
+    Read { path: String, guarded: bool, cast: bool },
+    // A sole unnamed column produces a scalar list; named columns produce objects.
+    Map(Vec<RequestColumn>),
+    Filter { path: String, expected: Value, negative: bool, nullish: bool },
+    Last,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestColumn {
+    pub key: Option<String>,
+    pub path: String,
+    pub guarded: bool,
+    pub cast: bool,
 }
 
 impl SnapshotRead {
@@ -72,6 +93,7 @@ impl SnapshotRead {
         match self {
             Self::Request { name, path, .. } if path.is_empty() => name.clone(),
             Self::Request { name, path, .. } => format!("{name}.{path}"),
+            Self::RequestPlan { name, .. } => format!("{name} (请求读取)"),
             Self::BodyText { length } => if *length { "bodyText.length" } else { "bodyText" }.into(),
             Self::Storage(_) => "localStorage.getItem".into(),
             Self::DocumentCount(_) => "document.querySelectorAll().length".into(),
@@ -82,9 +104,22 @@ impl SnapshotRead {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "op", content = "selector", rename_all = "camelCase")]
 pub(crate) enum CallbackQuery {
-    Find(String), First, Index(i32), Filter(String), Native(String), Required, ExactText(String),
+    Find(String), First, Index(i32), Filter(String), Native(String), Required, Body,
+    Array, Select(TextPredicate), Some(TextPredicate), Every(TextPredicate), ChildPresent(String),
+    MapText(NodeText), SliceTexts(u32), StringAt(u32), StringCount, HasString(String),
     Attribute(String), Class(String), Includes(String), HtmlIncludes(String), Or(String),
     Rows(Vec<Column>), Column(u32, String), TextList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum NodeText { Raw, Trim, Normalize }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct TextPredicate {
+    text: NodeText,
+    includes: bool,
+    value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -98,7 +133,7 @@ pub(crate) struct Column {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CallbackField {
     Elements, Length, Text, TrimmedText, NormalizedText, Displayed,
-    Node, NullableNode, NodeList, Present, Attribute, Html, Value, Display, Boolean,
+    Node, NullableNode, NodeList, NodeArray, Present, Attribute, Html, Value, Display, Boolean,
     Rows, Strings, TextLength, ValueOrNull, ValueOrEmpty,
 }
 
@@ -119,7 +154,7 @@ impl CallbackField {
             Self::NormalizedText => ".text().replace(/\\s+/g, ' ').trim()",
             Self::Displayed => ".length > 0 && first.css('display') !== 'none'",
             Self::Node | Self::NullableNode => " (node)",
-            Self::NodeList => " (nodes)",
+            Self::NodeList | Self::NodeArray => " (nodes)",
             Self::Present => " (present)",
             Self::Attribute => ".attr()",
             Self::Html => ".html()",
@@ -133,6 +168,17 @@ impl CallbackField {
 }
 
 impl Call {
+    pub(crate) fn at_line(&self, message: String) -> String {
+        match self.line {
+            Some(line) => format!("第 {line} 行：{message}"),
+            None => message,
+        }
+    }
+
+    pub(crate) fn expect_error(&self, index: usize, message: &str) -> String {
+        self.at_line(format!("第 {} 条 expect：{message}", index + 1))
+    }
+
     pub(crate) fn label(&self) -> String {
         if self.method == "task" {
             let mut label = format!("task {:?}", self.args[0]);
@@ -242,6 +288,7 @@ enum Mode { Design, Run, Tasks, Proposal }
 #[derive(Clone)]
 struct Env {
     mode: Mode,
+    response_literal: bool,
     nested: u8,
     route_vars: HashMap<String, routes::Variable>,
     bindings: HashMap<String, String>,
@@ -292,6 +339,7 @@ fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     };
     let mut env = Env {
         mode,
+        response_literal: false,
         nested: 0,
         route_vars: HashMap::new(),
         bindings: HashMap::new(),
@@ -991,10 +1039,17 @@ impl<'a> Cursor<'a> {
             };
             self.skip_ws();
             self.expect(':')?;
-            let value = self.parse_or_value(env)?;
-            bytes += serde_json::to_string(&key).unwrap_or_default().len() + value.to_string().len() + 2;
-            if bytes > STATIC_VALUE_BYTES { return Err(self.err("静态对象展开超过 1 MiB")); }
-            map.insert(key, value);
+            self.skip_ws();
+            // JSON serialization omits undefined object properties. Do not
+            // coerce them to null or extend this to arrays or task arguments.
+            if env.response_literal && self.eat_ident("undefined") {
+                map.remove(&key);
+            } else {
+                let value = self.parse_or_value(env)?;
+                bytes += serde_json::to_string(&key).unwrap_or_default().len() + value.to_string().len() + 2;
+                if bytes > STATIC_VALUE_BYTES { return Err(self.err("静态对象展开超过 1 MiB")); }
+                map.insert(key, value);
+            }
             self.skip_ws();
             if self.eat(',') {
                 continue;
@@ -1871,6 +1926,7 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             self.expect('.')?;
             self.skip_ws();
+            let site = self.clone();
             let method = self.read_ident().ok_or_else(|| self.err("期望命令名"))?;
             if method == "task" && env.mode == Mode::Run {
                 return Err(self.err(TASK_REQUIRES_NODE));
@@ -1911,15 +1967,15 @@ impl<'a> Cursor<'a> {
                     break;
                 }
                 if window && env.mode == Mode::Tasks {
-                    let mut clear = self.clone();
-                    if let Ok(call) = clear.window_clear() {
-                        *self = clear;
+                    let mut storage = self.clone();
+                    if let Ok(call) = storage.window_storage() {
+                        *self = storage;
                         calls.push(call);
-                        if self.continues_chain() { return Err(self.err("window 清理后不支持链式命令")); }
+                        if self.continues_chain() { return Err(self.err("window 存储操作后不支持链式命令")); }
                         break;
                     }
                     let mut check = self.assertion_callback("windowCheck", env)?;
-                    if check.method == "routeCheck" {
+                    if check.task_input.is_some() {
                         calls.push(check);
                         if self.continues_chain() { return Err(self.err("window 断言块不支持后续链式命令")); }
                         break;
@@ -1997,12 +2053,14 @@ impl<'a> Cursor<'a> {
                 crate::runner_api::check_arity(&method, parsed.args.len(), env.mode == Mode::Design)
                     .map_err(|message| self.err(&message))?;
                 calls.push(Call {
+                    line: (method == "visit").then(|| site.line()),
                     method,
                     chain_start: false,
                     args: parsed.args,
                     timeout_ms: parsed.timeout_ms,
                     force: parsed.force,
                     expected_scalar: parsed.expected_scalar,
+                    expected_dom: None,
                     route: parsed.route,
                     checks: Vec::new(),
                     task_input: None,
@@ -2063,6 +2121,8 @@ impl<'a> Cursor<'a> {
                     env.used_static_object.set(true);
                     self.i = probe.i;
                     value.clone()
+                } else if env.mode == Mode::Tasks && method == "intercept" && parsed.args.len() == 2 {
+                    self.parse_js_value(&Env { response_literal: true, ..env.clone() })?
                 } else { self.parse_js_value(env)? };
                 if method == "intercept" && parsed.args.len() == 2 {
                     parsed.args.push(value.to_string());
@@ -2205,6 +2265,7 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         let env = Env {
             mode: Mode::Design,
             nested: 0,
+            response_literal: false,
             route_vars: HashMap::new(),
             bindings: HashMap::new(),
             static_values: HashMap::new(),
@@ -2248,12 +2309,14 @@ fn chai_string(chunk: &str, name: &str) -> Option<String> {
 fn plain_call(method: &str, args: Vec<String>) -> Call {
     Call {
         route: Vec::new(),
+        line: None,
         method: method.into(),
         chain_start: false,
         args,
         timeout_ms: None,
         force: false,
         expected_scalar: None,
+        expected_dom: None,
         checks: Vec::new(),
         task_input: None,
     }
@@ -3921,6 +3984,7 @@ mod tests {
         let env = super::Env {
             mode: super::Mode::Design,
             nested: 0,
+            response_literal: false,
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
@@ -3967,6 +4031,7 @@ mod tests {
         let env = super::Env {
             mode: super::Mode::Design,
             nested: 0,
+            response_literal: false,
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),

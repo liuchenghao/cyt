@@ -170,12 +170,49 @@ fn manual_runs_return_real_results_without_persisting_round_reports() {
 #[test]
 #[ignore = "requires TTT_TASK_PROJECT with the historical login and home specs and its local app"]
 fn rust_node_login_history() {
-    let root = std::env::var("TTT_TASK_PROJECT").unwrap();
-    let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
     let mut specs = [2, 4, 6, 7, 9, 13, 14, 15, 16, 17, 18, 19, 20]
         .map(|round| format!("cypress/e2e/login-explore-r{round}.cy.js")).to_vec();
     specs.push("cypress/e2e/login-explore-r14b.cy.js".into());
     specs.extend([4, 7, 8, 10, 17, 21, 22].map(|round| format!("cypress/e2e/home-explore-r{round}.cy.js")));
+    let (result, tasks) = run_history(specs);
+    let failures: Vec<_> = result["tests"].as_array().unwrap().iter().filter(|t| t["status"] != "passed").collect();
+    // NN2 asserts an empty body at 1200 ms. The app renders a six-unit error
+    // toast for the mocked business error, so its queued log must not run.
+    assert_eq!(result["passed"], 104, "{failures:?}");
+    assert_eq!(result["failed"], 1);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["spec"], "cypress/e2e/login-explore-r18.cy.js");
+    assert!(failures[0]["name"].as_str().unwrap().contains("NN2"));
+    assert_eq!(failures[0]["error"], "第 51 行：第 2 条 expect：bodyText 长度实际为 6，期望 0");
+    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 92);
+}
+
+#[test]
+#[ignore = "requires TTT_TASK_PROJECT and the local home app with its fixed startup responses"]
+fn rust_node_v5_history() {
+    let (result, tasks) = run_history(vec!["cypress/e2e/home-explore-r9.cy.js".into(), "cypress/e2e/home-defect-evidence.cy.js".into()]);
+    let tests = result["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 18);
+    assert_eq!(result["passed"], 6);
+    assert!(tests[..6].iter().all(|t| t["status"] == "passed"));
+    let lines = [34, 55, 61, 77, 94, 113, 125, 142, 155, 170, 186, 200];
+    for (i, test) in tests[6..].iter().enumerate() {
+        assert_eq!(test["status"], "failed", "{test}");
+        assert!(test["name"].as_str().unwrap().contains(&format!("D{} ", i + 1)));
+        let error = test["error"].as_str().unwrap();
+        assert!(error.starts_with(&format!("第 {} 行：", lines[i])), "{error}");
+        match i + 1 {
+            2 => assert!(error.contains("实际为 false，期望 eq evDisabled（true）"), "{error}"),
+            3 => assert!(error.ends_with("页面未捕获异常：SyntaxError"), "{error}"),
+            _ => assert!(error.contains("第 1 条 expect"), "{error}"),
+        }
+    }
+    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 6);
+}
+
+fn run_history(specs: Vec<String>) -> (Value, Vec<Value>) {
+    let root = std::env::var("TTT_TASK_PROJECT").unwrap();
+    let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
     let request = serde_json::from_value(json!({"project":root,"specs":specs,"engine":"rust-node",
         "browser":browser.path,"headless":true,"manual":true})).unwrap();
     let state = state();
@@ -187,14 +224,5 @@ fn rust_node_login_history() {
         let mut output = std::fs::File::create_new(file).unwrap();
         serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks})).unwrap();
     }
-    let failures: Vec<_> = result["tests"].as_array().unwrap().iter().filter(|t| t["status"] != "passed").collect();
-    // NN2 asserts an empty body at 1200 ms. The app renders a six-unit error
-    // toast for the mocked business error, so its queued log must not run.
-    assert_eq!(result["passed"], 104, "{failures:?}");
-    assert_eq!(result["failed"], 1);
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0]["spec"], "cypress/e2e/login-explore-r18.cy.js");
-    assert!(failures[0]["name"].as_str().unwrap().contains("NN2"));
-    assert_eq!(failures[0]["error"], "第 2 条 expect：bodyText 长度实际为 6，期望 0");
-    assert_eq!(tasks.iter().filter(|event| event["status"] == "passed").count(), 92);
+    (result, tasks)
 }

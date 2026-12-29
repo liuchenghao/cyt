@@ -20,8 +20,8 @@ pub(super) fn assert_callback(
             let third = check.args.get(2).map(|s| expand_base(s, base_url));
             match judge(index, read, name, &expected, third.as_deref()) {
                 Attempt::Done => (),
-                Attempt::Retry(e) => return Attempt::Retry(format!("第 {} 条 expect：{e}", index + 1)),
-                Attempt::Fail(e) => return Attempt::Fail(format!("第 {} 条 expect：{e}", index + 1)),
+                Attempt::Retry(e) => return Attempt::Retry(check.expect_error(index, &e)),
+                Attempt::Fail(e) => return Attempt::Fail(check.expect_error(index, &e)),
             }
         }
         Attempt::Done
@@ -34,7 +34,7 @@ pub(super) fn assert_callback(
                     .then(|| expand_base(&check.args[1], base_url))
             });
             let element = Subject::Element(locator);
-            poll(stop, budget, || session.query_group(&element, &call.checks, &[], None).map_err(classify), |(states, _, _)| {
+            poll(stop, budget, || session.query_group(Some(&element), &call.checks, &[], None).map_err(classify), |(states, _, _)| {
                 if states.len() != call.checks.len() {
                     return Attempt::Fail("整组查询结果数量不符".into());
                 }
@@ -63,10 +63,10 @@ pub(super) fn assert_callback(
             for (index, (read, check)) in call.checks.iter().enumerate() {
                 let CallbackRead::Path(path) = read else { return Err(StepError::Failed("该对象不支持元素回调查询".into())); };
                 let selected = if path.is_empty() { subject.clone() } else {
-                    subject.callback_property(path).map_err(|error| StepError::Failed(format!("第 {} 条 expect：{error}", index + 1)))?
+                    subject.callback_property(path).map_err(|error| StepError::Failed(check.expect_error(index, &error)))?
                 };
                 assert_should(session, selected, check, stop, base_url, budget).map_err(|err| match err {
-                    StepError::Failed(e) => StepError::Failed(format!("第 {} 条 expect：{e}", index + 1)),
+                    StepError::Failed(e) => StepError::Failed(check.expect_error(index, &e)),
                     other => other,
                 })?;
             }
@@ -140,7 +140,7 @@ pub(super) fn judge_element_field(
                 Attempt::Retry(format!("集合不满足 {name}"))
             }
         }
-        CallbackField::NodeList | CallbackField::ValueOrNull | CallbackField::ValueOrEmpty => {
+        CallbackField::NodeArray | CallbackField::NodeList | CallbackField::ValueOrNull | CallbackField::ValueOrEmpty => {
             Attempt::Fail("不支持该元素类型".into())
         }
         CallbackField::Displayed => match state.displayed {

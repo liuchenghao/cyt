@@ -1,5 +1,22 @@
 // Installed at document start and updated in place when routes change.
-function installNetwork(routes) {
+function installNetwork(config) {
+  let routes = config.routes ?? config
+  if (config.watchErrors && !window.__tttPageErrors) {
+    let first = null
+    // Observe only uncaught script errors, never resource load events. Avoid
+    // copying page data (e.g. a malformed storage value) into the report.
+    const record = event => {
+      if (event instanceof ErrorEvent && first === null) {
+        const name = event.error?.name
+        first = typeof name === 'string' && /^[A-Za-z]{1,48}Error$/.test(name) ? name : 'Error'
+      }
+    }
+    window.addEventListener('error', record)
+    window.__tttPageErrors = {
+      take() { const result = first; first = null; return result },
+      stop() { window.removeEventListener('error', record); delete window.__tttPageErrors },
+    }
+  } else if (!config.watchErrors) window.__tttPageErrors?.stop()
   if (window.__tttNetwork) return window.__tttNetwork.update(routes)
   if (!routes.length) return
   const limit = 1024 * 1024

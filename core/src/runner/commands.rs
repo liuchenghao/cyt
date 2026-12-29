@@ -70,7 +70,7 @@ pub(super) fn exec_chain(
         // run before the tail of the enclosing batch, including on failure/stop.
         let mut detail = String::new();
         let result = match call.task_input.as_deref() {
-            Some(crate::spec::TaskInput::Batch { inputs, click }) => {
+            Some(crate::spec::TaskInput::Batch { inputs, click, .. }) => {
                 snapshots::prepare(session, subject.as_ref(), call, inputs, click.as_ref(), base_url)
                     .map(|(values, outcome)| {
                         detail = outcome;
@@ -83,7 +83,10 @@ pub(super) fn exec_chain(
             }
             _ => apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, context),
         };
-        match result {
+        match result.and_then(|_| session.check_page_error().map_err(|e| match classify(e) {
+            StepError::Failed(message) => StepError::Failed(call.at_line(message)),
+            other => other,
+        })) {
             Ok(()) => emit(report, event(id, "command", "passed", spec, title, &label, &detail)),
             Err(StepError::Stopped) => {
                 emit(report, event(id, "command", "failed", spec, title, &label, "已停止"));
@@ -170,6 +173,7 @@ pub(super) fn apply_call(
             let target = expand_base(&call.args[0], base_url);
             let url = resolve_url(base_url, &target).map_err(StepError::Failed)?;
             session.flush_bindings().map_err(classify)?;
+            if context.tasks.is_some() { session.watch_page_errors().map_err(classify)?; }
             session.navigate(&url).map_err(classify)?;
             *subject = None;
             Ok(())

@@ -40,6 +40,22 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 
 磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')` 或 `const n=w.document.querySelectorAll('静态 CSS').length`。多个任务可共享同次页面读取，断言只能引用已读取的来源。任务参数可拼接正文长度（location 后追加静态前缀与 `t.length`）、存在性 `(v !== null)` 或元素数量 `n`。窗口任务也可拼接两个 location 字段（如 pathname 与 hash）。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
 
+V5 增加磁盘规格的只读节点数组。`Array.from(w.document.querySelectorAll('静态 CSS'))` 和 `Array.from(c[0].querySelectorAll('静态 CSS'))` 最多 1000 项，超限报错，不截断。原生 NodeList 可读数量和固定下标，必须经 `Array.from` 才可调用数组方法。`find` / `filter` / `some` / `every` 的单参数谓词仅比较节点 `textContent` 与静态字符串，支持 `===` 或 `.includes('文字')`；文本可为 `(n.textContent || '')`、`.trim()` 或 `.replace(/\s+/g,' ').trim()`。`find` 取首项，未命中是 undefined，`filter` 保留原顺序，`some` / `every` 返回布尔值。空数组 `some` 为 false，`every` 为 true。`map(n=>(n.textContent||'').trim())` 得到字符串数组，保留空值和重复项；不支持任意谓词、对象投影或副作用。
+
+字符串数组可读 `.length`、固定下标和 `.includes('完整成员')`，用 `deep.equal` 或 `have.members` 核验；`map(t=>t.slice(0,N))` 可截取任务日志，原数组仍可断言全文。逐项 `each((i,n)=>cells.push((n.textContent||'').replace(/\s+/g,' ').trim()))` 也保留每项。`have.members` 忽略顺序但保留重复次数。不要把数组成员判断与字符串子串判断混淆。
+
+窗口文档可读 `querySelector`、`querySelectorAll` 和 `body.innerHTML`，均指被测页。支持 `const active=card ? !!card.querySelector('button.is-disabled') : false`，条件必须引用同一已声明节点，缺失回退必须为 false。直接读取不存在节点的子项仍会失败。`expect(a).to.eq(b)` / `.not.eq(b)` 可比较本次元素或文档 `then` 内已声明的同类型数量、布尔值或文本，两边共用一次页面观测。不能比较任意对象、节点或跨回调变量。元素日志与这些断言可混用；复杂文档集合与 location、storage 或网络采集需分成独立的 `then`，旧的直接选择器数量与 location 日志仍可共享快照。
+
+磁盘脚本可将单独的 `cy.window().then(w=>{w.localStorage.setItem('静态键','静态文本')})` 转为现有存储步骤。仅允许这条完整语句，不支持动态写入值、混合副作用或任意存储回调。静态 `intercept` 响应对象的直接 undefined 字段按 JSON 序列化省略，显式 null 保留；task、wrap、响应数组仍不可含 undefined。
+
+Rust + Node 在 visit 前监听页面未捕获脚本异常，异常会使当前用例失败并停止后续任务，报告只保留异常类型。Chrome 对 `Script error.` 还可从调试协议补充异常类型。未处理的 Promise 拒绝和资源加载事件不由此监听器判失败，仍须断言最终业务状态。运行时 `expect` 报告包含原始源码行和同组断言序号；定位后的源码版本必须与该轮报告一致。以上磁盘扩展不改变生成草案的 `runnerApi` 支持范围。
+
+V5 第二批增加请求采集数组的只读计算。`cy.then(()=>{...})` 可将同一已绑定的请求历史依次 `filter`、`map`、读固定下标或 `list[list.length - 1]`。`filter(r=>r.kind==='A')` / `!==` 仅比较参数本身或其静态字段与字符串、安全整数、布尔值或 null；`r.field != null` 同时排除缺失和 null，不等同于 `!== null`。禁止动态谓词、函数调用和副作用。最多 64 步读取，数组最多 64 项，结果最多 1 MiB。不同数组的长度不能作为末项下标；空数组末项是 undefined，继续读字段会失败。
+
+请求 `map` 可返回自身参数、静态字段、`String(r.field)`、`String(r && r.field)`，或带最多 32 个唯一字段的静态对象，例如 `seen.map(r=>({id:r.id,kind:String(r.kind)}))`；仅支持表达式箭头回调。字段缺失在对象结果中省略；映射数组中的 undefined 在 JSON 日志中序列化为 null，按下标断言仍是 undefined。后续筛选和再次 String 转换也保留这种区别。字符串、整数、布尔值和 null 使用实际类型比较，不能只比较日志文本。
+
+对象数组用 `deep.equal` 按顺序比较；`have.members` 仅允许标量数组，忽略顺序并保留重复次数。数组 `include/contain` 比较完整成员，不查对象字段或文本子串。`const selected=seen.filter(...).map(...)`、日志和同步断言共享回调开始时的同一请求快照，嵌套命令触发的新请求不会改变本块已准备值，后续独立 `then` 才能读取新历史。所有同步断言通过后才执行排队任务。上述读取仍只用于磁盘规格，生成草案使用静态公共 API。
+
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 
 命令的 `note` 中有按参数变化的返回值，优先于默认 `yields`。例如 `its('length')` 返回 `number`；`invoke('text')`、`invoke('val')` 和 `invoke('attr', name)` 读值，`invoke('val', value)` 写值后保留元素。`should` 和 `and` 只传属性名时，`have.attr` 返回文本，`not.have.attr` 返回 `undefined`；附加期望值（包括 `''`）时保留元素。按 `assertionAliases` 归一化断言名后再查对应对象的断言表。

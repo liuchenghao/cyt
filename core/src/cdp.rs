@@ -239,6 +239,7 @@ pub(crate) struct ChromeSession {
     id: u64,
     stop: Arc<AtomicBool>,
     routes: Vec<Route>,
+    watch_errors: bool,
     preload: Option<String>,
     native_stubs: Option<NativeStubs>,
     inbox: Vec<Value>,
@@ -344,6 +345,7 @@ impl ChromeSession {
                     id: 2,
                     stop,
                     routes: Vec::new(),
+                    watch_errors: false,
                     preload: None,
                     native_stubs: None,
                     inbox: Vec::new(),
@@ -386,6 +388,7 @@ impl ChromeSession {
             id: 0,
             stop,
             routes: Vec::new(),
+            watch_errors: false,
             preload: None,
             native_stubs: None,
             inbox: Vec::new(),
@@ -401,7 +404,8 @@ impl ChromeSession {
     }
 
     pub(crate) fn reset_routes(&mut self) -> Result<(), String> {
-        if self.routes.is_empty() && self.preload.is_none() && self.native_stubs.is_none() { return Ok(()); }
+        if !self.watch_errors && self.routes.is_empty() && self.preload.is_none() && self.native_stubs.is_none() { return Ok(()); }
+        self.watch_errors = false;
         self.routes.clear();
         self.publish_script_routes()?;
         match self.native_stubs.take() {
@@ -537,16 +541,27 @@ impl ChromeSession {
     }
 
     pub(crate) fn query_group(
-        &mut self, subject: &Subject, checks: &[(crate::spec::CallbackRead, crate::spec::Call)],
+        &mut self, subject: Option<&Subject>, checks: &[(crate::spec::CallbackRead, crate::spec::Call)],
         parts: &[&[crate::spec::DomPart]], click: Option<&crate::spec::DomClick>,
     ) -> Result<(Vec<QueryState>, Vec<String>, Option<ClickOutcome>), String> {
         use crate::spec::{CallbackField, CallbackRead};
-        let queries: Vec<_> = checks.iter().map(|(read, _)| match read {
-            CallbackRead::Dom { queries, field } => (queries.as_slice(), *field),
-            _ => (&[][..], CallbackField::Elements),
-        }).collect();
+        let mut queries = Vec::with_capacity(checks.len());
+        for (read, check) in checks {
+            queries.push(match read {
+                CallbackRead::Dom { queries, field } => (queries.as_slice(), *field),
+                _ => (&[][..], CallbackField::Elements),
+            });
+            if let Some((path, field)) = check.expected_dom.as_deref() {
+                queries.push((path.as_slice(), *field));
+            }
+        }
         let body = format!("{}\nreturn observe({}, {}, {})", include_str!("dom-observe.js"), json!(queries), json!(parts), json!(click));
-        let value = self.eval(&dom_script(subject, &body)?)?;
+        let script = match subject {
+            Some(subject) => dom_script(subject, &body)?,
+            None if click.is_none() => format!("(function() {{\n{}\nconst nodes = [document];\n{body}\n}})()", include_str!("dom-query.js")),
+            None => return Err("文档查询不允许原生点击".into()),
+        };
+        let value = self.eval(&script)?;
         serde_json::from_value(value).map_err(|_| "无法确认整组查询结果".into())
     }
 
@@ -819,6 +834,38 @@ impl ChromeSession {
         Ok(())
     }
 
+    // Share the document-start hook with interception so even synchronous
+    // startup exceptions are observable before the first DOM assertion.
+    pub(crate) fn watch_page_errors(&mut self) -> Result<(), String> {
+        if !self.watch_errors {
+            self.watch_errors = true;
+            self.publish_script_routes()?;
+            self.inbox.retain(|e| e["method"] != "Runtime.exceptionThrown");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_page_error(&mut self) -> Result<(), String> {
+        if self.watch_errors {
+            let error = self.eval_retry("window.__tttPageErrors?.take() ?? null")?;
+            if let Some(mut kind) = error.as_str() {
+                // Some bundled scripts emit only "Script error." with a null
+                // ErrorEvent.error. CDP still supplies the exception class.
+                if kind == "Error" {
+                    kind = self.inbox.iter().rev()
+                        .filter(|e| e["method"] == "Runtime.exceptionThrown")
+                        .filter_map(|e| e.pointer("/params/exceptionDetails"))
+                        .find(|d| d["text"] == "Uncaught")
+                        .and_then(|d| d["exception"]["className"].as_str())
+                        .filter(|name| name.len() <= 53 && name.ends_with("Error") && name.bytes().all(|b| b.is_ascii_alphabetic()))
+                        .unwrap_or(kind);
+                }
+                return Err(format!("页面未捕获异常：{kind}"));
+            }
+        }
+        Ok(())
+    }
+
     fn publish_script_routes(&mut self) -> Result<(), String> {
         let payload = serde_json::to_string(
             &self
@@ -850,6 +897,7 @@ impl ChromeSession {
                 .collect::<Vec<_>>(),
         )
         .map_err(|err| err.to_string())?;
+        let payload = if self.watch_errors { format!(r#"{{"watchErrors":true,"routes":{payload}}}"#) } else { payload };
         if self.script.is_some() {
             self.eval(&format!("\u{1}{payload}"))?;
             return Ok(());
@@ -863,7 +911,7 @@ impl ChromeSession {
         }
         self.preload = None;
         let source = network_hook(&payload);
-        if !self.routes.is_empty() {
+        if self.watch_errors || !self.routes.is_empty() {
             let id = if let Some(context) = self.context.clone() {
                 self.call("script.addPreloadScript", json!({
                     "functionDeclaration":format!("() => {{ {source} }}"), "contexts":[context]
