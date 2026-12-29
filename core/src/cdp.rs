@@ -208,6 +208,7 @@ pub(crate) struct QueryState {
     pub visible: bool,
     pub text: String,
     pub collection_text: String,
+    pub displayed: Option<bool>,
     pub value: String,
     pub disabled: bool,
     pub checked: bool,
@@ -531,28 +532,17 @@ impl ChromeSession {
     }
 
     pub(crate) fn query_group(
-        &mut self, subject: &Subject, queries: &[&[crate::spec::CallbackQuery]],
-    ) -> Result<Vec<QueryState>, String> {
-        let queries = serde_json::to_string(queries).map_err(|err| err.to_string())?;
-        let body = format!("return {queries}.map(ops => readState(ops.reduce((selected, op) => (\
-            op.op === 'first' ? selected.slice(0, 1) : traverse(selected, {{op: 'find', sel: op.selector}})\
-        ), nodes), spec.attr))");
+        &mut self, subject: &Subject, checks: &[(crate::spec::CallbackRead, crate::spec::Call)],
+        parts: &[crate::spec::DomPart],
+    ) -> Result<(Vec<QueryState>, String), String> {
+        use crate::spec::{CallbackField, CallbackRead};
+        let queries: Vec<_> = checks.iter().map(|(read, _)| match read {
+            CallbackRead::Dom { queries, field } => (queries.as_slice(), *field),
+            _ => (&[][..], CallbackField::Elements),
+        }).collect();
+        let body = format!("{}\nreturn observe({}, {})", include_str!("dom-observe.js"), json!(queries), json!(parts));
         let value = self.eval(&dom_script(subject, &body)?)?;
-        serde_json::from_value(value).map_err(|err| format!("无法确认整组查询结果：{err}"))
-    }
-
-    pub(crate) fn task_text(&mut self, subject:&Subject, queries:&[crate::spec::CallbackQuery], normalize:bool, limit:Option<u32>) -> Result<(String,String),String> {
-        let queries = serde_json::to_string(queries).map_err(|err|err.to_string())?;
-        let limit = limit.map_or_else(|| "undefined".into(), |n| n.to_string());
-        let body = format!(r#"
-            const selected = {queries}.reduce((nodes, op) => op.op === 'first'
-              ? nodes.slice(0,1) : traverse(nodes, {{op:'find',sel:op.selector}}), nodes)
-            const raw = readState(selected, spec.attr).collectionText
-            const text = {normalize} ? raw.replace(/\s+/g, ' ').trim() : raw
-            return [text, JSON.stringify(text.slice(0,{limit}))]
-        "#);
-        let value=self.eval(&dom_script(subject,&body)?)?;
-        serde_json::from_value(value).map_err(|_|"无法读取元素文本".into())
+        serde_json::from_value(value).map_err(|_| "无法确认整组查询结果".into())
     }
 
     pub(crate) fn act(

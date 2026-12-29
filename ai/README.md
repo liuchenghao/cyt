@@ -325,9 +325,11 @@ omit it; return JSON (up to 1 MiB), including explicit `null` for no result. The
 `timeout` overrides `taskTimeout` (default 60 s). A timeout or stop closes the process;
 the transport never resends a task. Plugin output goes to stderr, outside the result stream.
 The parser also recognizes a single queued task using a string prefix plus one or two
-location fields or cookie presence. A DOM `then` can read a `.text()` local, optionally
-normalize whitespace with `.replace(/\s+/g,' ').trim()`, and log `JSON.stringify(t)` or
-`JSON.stringify(t.slice(0,N))`. Synchronous checks use the full text from the same read.
+location fields or cookie presence. An element `then` can combine collection lengths,
+text, `.trim()`, `.replace(/\s+/g,' ').trim()` and the first element's display check
+(`m.length > 0 && m.css('display') !== 'none'`) in a single task. Single-parameter
+read-only helpers may use local `const` bindings and one return. Synchronous checks
+use the same observation and full text even when logging `JSON.stringify(t.slice(0,N))`.
 Restricted `intercept` handlers can reply by ordered `if` / `else if` branches with a
 default response, or set a local with a query ternary immediately before `req.reply`.
 Each condition compares a query field or its `String` conversion with a string using
@@ -346,7 +348,8 @@ the read. A single callback can check fields and constant indices of one capture
 pass a prefixed `JSON.stringify` result to a task. `window().then` also supports a
 local derived from `document.body.innerText.trim()` (the application document) or
 `win.localStorage.getItem('key')`. Only UTF-16 text length or storage presence may be
-logged alongside a location field. Failed synchronous checks cancel the queued task.
+logged alongside a location field. A separate snapshot can read and log the count from
+`win.document.querySelectorAll('static CSS').length`. Failed synchronous checks cancel the queued task.
 These extensions are for disk specs only. They do not enable callbacks or tasks in AI
 drafts or the HTTP bridge. Use official Cypress for general JS.
 

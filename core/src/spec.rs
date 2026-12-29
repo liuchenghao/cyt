@@ -28,7 +28,7 @@ pub(crate) struct Call {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskInput {
     Static(Option<Value>),
-    DomText { queries: Vec<CallbackQuery>, normalize: bool, limit: Option<u32>, prefix: String },
+    Dom(Vec<DomPart>),
     Locations { first: String, second: String, prefix: String, separator: String },
     Location { prefix: String, field: String },
     Route { slot: usize, name: String, flag: bool, prefix: String, suffix: String, field: Option<String> },
@@ -49,6 +49,7 @@ pub(crate) enum SnapshotRead {
     Request { slot: usize, name: String, path: String, guarded: bool },
     BodyText { length: bool },
     Storage(String),
+    DocumentCount(String),
 }
 
 impl SnapshotRead {
@@ -58,6 +59,7 @@ impl SnapshotRead {
             Self::Request { name, path, .. } => format!("{name}.{path}"),
             Self::BodyText { length } => if *length { "bodyText.length" } else { "bodyText" }.into(),
             Self::Storage(_) => "localStorage.getItem".into(),
+            Self::DocumentCount(_) => "document.querySelectorAll().length".into(),
         }
     }
 }
@@ -66,8 +68,29 @@ impl SnapshotRead {
 #[serde(tag = "op", content = "selector", rename_all = "camelCase")]
 pub(crate) enum CallbackQuery { Find(String), First }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallbackField { Elements, Length, Text, NormalizedText }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CallbackField { Elements, Length, Text, TrimmedText, NormalizedText, Displayed }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum DomPart {
+    Literal(String),
+    Read { queries: Vec<CallbackQuery>, field: CallbackField, json: bool, limit: Option<u32> },
+}
+
+impl CallbackField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Elements => "",
+            Self::Length => ".length",
+            Self::Text => ".text()",
+            Self::TrimmedText => ".text().trim()",
+            Self::NormalizedText => ".text().replace(/\\s+/g, ' ').trim()",
+            Self::Displayed => ".length > 0 && first.css('display') !== 'none'",
+        }
+    }
+}
 
 impl Call {
     pub(crate) fn label(&self) -> String {
@@ -76,7 +99,7 @@ impl Call {
             for (read, check) in &self.checks {
                 if let CallbackRead::Path(path) | CallbackRead::Counter(path) = read { label.push_str(&format!("; {path} {}", check.label())); }
                 if let CallbackRead::Snapshot(value) = read { label.push_str(&format!("; {} {}", value.label(), check.label())); }
-                if let CallbackRead::Dom { .. } = read { label.push_str(&format!("; text() {}", check.label())); }
+                if let CallbackRead::Dom { field, .. } = read { label.push_str(&format!("; subject{} {}", field.label(), check.label())); }
             }
             return label;
         }
@@ -94,12 +117,7 @@ impl Call {
                                 CallbackQuery::First => path.push_str(".first()"),
                             }
                         }
-                        path.push_str(match field {
-                            CallbackField::Elements => "",
-                            CallbackField::Length => ".length",
-                            CallbackField::Text => ".text()",
-                            CallbackField::NormalizedText => ".text().replace(/\\s+/g, ' ').trim()",
-                        });
+                        path.push_str(field.label());
                         path
                     }
                 };
@@ -863,6 +881,12 @@ impl<'a> Cursor<'a> {
         }
         if self.peek() == Some('-') || self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             let raw = self.parse_number()?;
+            if env.mode == Mode::Tasks && self.eat('.') {
+                let start = self.i;
+                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) { self.bump(); }
+                return serde_json::from_str(&format!("{raw}.{}", &self.src[start..self.i]))
+                    .map_err(|_| self.err("需要有限的十进制小数"));
+            }
             let number = raw.parse::<i64>().map_err(|_| self.err("期望数字"))?;
             return Ok(Value::from(number));
         }

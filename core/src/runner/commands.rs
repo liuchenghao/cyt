@@ -119,13 +119,25 @@ pub(super) fn apply_call(
             use crate::spec::TaskInput;
             let arg = match call.task_input.as_deref() {
                 Some(TaskInput::Static(arg)) => arg.clone(),
-                Some(TaskInput::DomText {queries,normalize,limit,prefix}) => {
-                    let (text, excerpt) = session.task_text(&require_subject(subject)?, queries, *normalize, *limit).map_err(classify)?;
-                    for (i, (_, check)) in call.checks.iter().enumerate() {
-                        check_task_text(i, check, base_url, "元素文本", &text)?;
+                Some(TaskInput::Dom(parts)) => {
+                    use crate::spec::{CallbackField, CallbackRead};
+                    let (states, argument) = session.query_group(&require_subject(subject)?, &call.checks, parts).map_err(classify)?;
+                    if states.len() != call.checks.len() { return Err(StepError::Failed("整组查询结果数量不符".into())); }
+                    for (i, ((read, check), state)) in call.checks.iter().zip(&states).enumerate() {
+                        let CallbackRead::Dom { field, .. } = read else { return Err(StepError::Failed("缺少元素读取".into())); };
+                        let name = crate::runner_api::assertion_name(&check.args[0]);
+                        let expected = expand_base(check.args.get(1).map_or("", String::as_str), base_url);
+                        if !matches!(judge_element_field(*field, state, name, &expected, None), Attempt::Done) {
+                            let reason = match field {
+                                CallbackField::Length => format!("元素数量为 {}，期望 {name} {expected}", state.length),
+                                CallbackField::Displayed => format!("display 状态不满足 {name} {expected}"),
+                                _ => format!("元素文本不满足 {name}"),
+                            };
+                            return Err(StepError::Failed(format!("第 {} 条 expect：{reason}", i+1)));
+                        }
                     }
-                    if prefix.len() + excerpt.len() > 1024 * 1024 { return Err(StepError::Failed("task 参数超过 1 MiB".into())); }
-                    Some(json!(format!("{prefix}{excerpt}")))
+                    if argument.len() > 1024 * 1024 { return Err(StepError::Failed("task 参数超过 1 MiB".into())); }
+                    Some(json!(argument))
                 }
                 Some(TaskInput::Locations {first,second,prefix,separator}) => {
                     let values = session.page_eval(&format!("[location[{}],location[{}]]", json!(first), json!(second))).map_err(classify)?;

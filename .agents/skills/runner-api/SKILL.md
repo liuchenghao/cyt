@@ -30,9 +30,9 @@ description: 查询 ttt Rust 运行器可执行的静态命令、参数、断言
 - 计数或标志：`let n=0` 配 `n++`/`n+=1` 或 `let seen=false` 配 `seen=true`。用 `cy.then(()=>{expect(n).to.eq(1)})` 读取一次，也可在同一块用 `cy.task('log','次数='+n)`，或在 `window().then` 中继续拼接静态文本和一个 location 字段。
 - 请求采集：`let q=null` 配 `q=req.query` 或 `q=req.body`；`const seen=[]` 配 `seen.push(req.query)` 或 `seen.push(req.body)`。按发起顺序保留，`wait` 不消费采集结果；历史最多 64 条、合计 1 MiB。请求体限可同步读取的文本或 JSON。`cy.then` 可检查同一变量的字段与固定下标，例如 `expect(seen[0].page).to.eq('1')`；允许同根短路 `q && q.name`，任务可拼接 `JSON.stringify(q)` 或该变量的字段。未命中时直接取 `q.name` 会失败，不能据此断言字段缺失。
 
-磁盘规格的元素 `then` 可取 `const t=el.find('tbody').first().text()`，可追加 `.replace(/\s+/g,' ').trim()`，再用 `cy.task('log','摘要='+JSON.stringify(t.slice(0,80)))`。截取只用于任务，`expect(t)` 检查同次读取的完整文本。窗口任务可用静态文本拼接两个 location 字段（如 pathname 与 hash）。
+磁盘规格的元素 `then` 支持只读局部集合、`.length`、`.text()`，文本可追加 `.trim()` 或 `.replace(/\s+/g,' ').trim()`。支持 `m.length > 0 && m.css('display') !== 'none'`，仅检查首个匹配项的 display，不等于 `:visible`。可用单参数函数封装只读集合查询、局部 `const` 和一次 `return`，不可嵌套调用或写入。一次任务可拼接静态文字、数量、布尔结果和文本，例如 `cy.task('log','行数='+rows.length+' 摘要='+JSON.stringify(t.slice(0,80)))`，最多 64 段。截取只用于任务，`expect(t)` 检查同次读取的完整文本。在带任务的元素回调里还可用 `be.lte` / `be.gte` 比较集合数量、`have.length.above` 比较文本的 UTF-16 长度，均需一个整数。
 
-磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')`。每次只读一种来源和可选的一个 location 字段。任务仅可拼接正文长度（location 后追加静态前缀与 `t.length`）或存在性 `(v !== null)`。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
+磁盘规格的 `cy.window().then(w=>{...})` 支持 `const t=w.document.body.innerText.trim()`（或 `document.body.innerText.trim()`，均指被测页）、`const v=w.localStorage.getItem('静态键')` 或 `const n=w.document.querySelectorAll('静态 CSS').length`。一次快照只读一种来源。任务参数可拼接正文长度（location 后追加静态前缀与 `t.length`）、存在性 `(v !== null)` 或元素数量 `n`。窗口任务也可拼接两个 location 字段（如 pathname 与 hash）。同步断言失败不调任务。不要在生成草案中使用回调式拦截、`task` 或 `window`，次数断言使用 `get('@别名.all')`。
 
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 

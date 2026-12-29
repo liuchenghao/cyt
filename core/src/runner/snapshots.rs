@@ -24,6 +24,9 @@ impl Snapshot {
             }
             SnapshotRead::BodyText { .. } => "document.body.innerText.trim()".to_string(),
             SnapshotRead::Storage(key) => format!("window.localStorage.getItem({})", json!(key)),
+            SnapshotRead::DocumentCount(selector) => {
+                format!("document.querySelectorAll({}).length", json!(selector))
+            }
         };
         let location = field
             .map(|key| format!("location[{}]", json!(key)))
@@ -36,7 +39,12 @@ impl Snapshot {
             .ok_or_else(|| StepError::Failed("无法读取页面快照".into()))?
             .to_owned();
         let root = snapshot[0].take();
-        if !root.is_string() && !(matches!(read, SnapshotRead::Storage(_)) && root.is_null()) {
+        let valid = match read {
+            SnapshotRead::DocumentCount(_) => root.is_u64(),
+            SnapshotRead::Storage(_) => root.is_null() || root.is_string(),
+            _ => root.is_string(),
+        };
+        if !valid {
             return Err(StepError::Failed("页面快照类型错误".into()));
         }
         Ok(Self { root, location })
@@ -127,6 +135,7 @@ impl Snapshot {
             SnapshotRead::Storage(_) => {
                 format!("{prefix}{}{suffix}{}", !self.root.is_null(), self.location)
             }
+            SnapshotRead::DocumentCount(_) => format!("{prefix}{}", self.root),
             SnapshotRead::BodyText { length: true } => {
                 format!("{prefix}{}{suffix}{}", self.location, self.text_length()?)
             }

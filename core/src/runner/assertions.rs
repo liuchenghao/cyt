@@ -34,20 +34,15 @@ pub(super) fn assert_callback(
                     .then(|| expand_base(&check.args[1], base_url))
             });
             let element = Subject::Element(locator);
-            let queries: Vec<&[_]> = call.checks.iter().map(|(read, _)| match read {
-                CallbackRead::Dom { queries, .. } => queries.as_slice(),
-                CallbackRead::Path(_) | CallbackRead::Counter(_) | CallbackRead::Snapshot(_) => &[],
-            }).collect();
-            poll(stop, budget, || session.query_group(&element, &queries).map_err(classify), |states| {
-                if states.len() != queries.len() {
+            poll(stop, budget, || session.query_group(&element, &call.checks, &[]).map_err(classify), |(states, _)| {
+                if states.len() != call.checks.len() {
                     return Attempt::Fail("整组查询结果数量不符".into());
                 }
                 group(&mut |index, read, name, expected, third| {
                     let state = &states[index];
                     match read {
                         CallbackRead::Path(path) if path == "length" => judge_dom_value(DomField::Length, state, name, expected),
-                        CallbackRead::Dom { field: CallbackField::Length, .. } => judge_dom_value(DomField::Length, state, name, expected),
-                        CallbackRead::Dom { field: CallbackField::Text, .. } => judge_text(name, expected, &state.collection_text),
+                        CallbackRead::Dom { field, .. } => judge_element_field(*field, state, name, expected, third),
                         _ => judge(name, expected, third, state),
                     }
                 })
@@ -77,6 +72,23 @@ pub(super) fn assert_callback(
             }
             Ok(())
         }
+    }
+}
+
+pub(super) fn judge_element_field(field: CallbackField, state: &QueryState, name: &str, expected: &str, third: Option<&str>) -> Attempt {
+    match field {
+        CallbackField::Elements => judge(name, expected, third, state),
+        CallbackField::Length => judge_dom_value(DomField::Length, state, name, expected),
+        CallbackField::Displayed => match state.displayed {
+            Some(value) => judge_text(name, expected, if value { "true" } else { "false" }),
+            None => Attempt::Fail("未取得 display 状态".into()),
+        },
+        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText if name == "have.length.above" => {
+            let length = state.collection_text.encode_utf16().count() as i64;
+            if expected.parse::<i64>().is_ok_and(|n| length > n) { Attempt::Done }
+            else { Attempt::Retry(format!("文本长度为 {length}，期望超过 {expected}")) }
+        }
+        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText => judge_text(name, expected, &state.collection_text),
     }
 }
 
@@ -203,6 +215,8 @@ fn judge_dom_value(field: DomField, state: &QueryState, chainer: &str, expected:
             "not.eq" => state.length != n,
             "be.lessThan" => state.length < n,
             "be.greaterThan" => state.length > n,
+            "be.lte" => state.length <= n,
+            "be.gte" => state.length >= n,
             _ => return Attempt::Fail(format!("数量不支持断言 {chainer}")),
         };
         return if ok { Attempt::Done } else { Attempt::Retry(format!("数量是 {}，期望 {chainer} {n}", state.length)) };

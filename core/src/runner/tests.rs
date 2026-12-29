@@ -356,6 +356,56 @@ impl super::TaskRunner for Echo {
 }
 
 #[test]
+fn dom_tasks_keep_typed_checks_and_log_the_same_observation() {
+    run_fixture(r#"<!doctype html><meta charset="utf-8">
+        <section><span>  A😀    Z  </span><i style="display:none"></i><i></i></section>
+        <section><i style="opacity:0"></i></section><section></section>"#, r#"
+        function hasMask(card) {
+            const mask = card.find('i')
+            return mask.length > 0 && mask.css('display') !== 'none'
+        }
+        it('keeps raw text, trimmed text, UTF-16 slices and counts distinct',()=>{
+            cy.visit('/')
+            cy.get('section').first().then(card=>{
+                const title=card.find('span').text()
+                const normalized=card.find('span').text().replace(/\s+/g,' ').trim()
+                const n=card.find('i').length
+                cy.task('echo','n='+n+' first='+JSON.stringify(normalized.slice(0,3))+' all='+title.trim())
+                expect(n).to.be.lte(2)
+                expect(n).to.be.gte(2)
+                expect(title).to.eq('  A😀    Z  ')
+                expect(title.trim()).to.eq('A😀    Z')
+                expect(normalized).to.have.length.above(4)
+                expect(normalized).to.eq('A😀 Z')
+            }).should('eq','n=2 first="A😀" all=A😀    Z')
+            cy.window().then(w=>{
+                const count=w.document.querySelectorAll('section i').length
+                cy.task('echo','count='+count)
+                expect(count).to.eq(3)
+            }).should('eq','count=3')
+        })
+        it('checks display of the first match, including hidden and empty collections',()=>{
+            cy.visit('/')
+            cy.get('section').first().then(c=>{
+                cy.task('echo','shown='+hasMask(c))
+                expect(hasMask(c)).to.eq(false)
+            }).should('eq','shown=false')
+            cy.get('section').eq(1).then(c=>{expect(hasMask(c)).to.eq(true)})
+            cy.get('section').eq(2).then(c=>{expect(hasMask(c)).to.eq(false)})
+        })
+        it('a failed second check cancels the whole task',()=>{
+            cy.visit('/')
+            cy.get('section').first().then(c=>{
+                const rows=c.find('i')
+                cy.task('never','n='+rows.length)
+                expect(rows.length).to.eq(2)
+                expect(rows.length).to.be.lte(1)
+            })
+        })
+    "#, 2, &["第 2 条 expect：元素数量为 2"], Some(&Echo));
+}
+
+#[test]
 fn dynamic_replies_and_queued_tasks_in_browsers() {
     run_fixture(include_str!("../../tests/fixtures/network.html"), r#"
         const Row=(id,key,label='01')=>({id,key,label,kind:'4'})

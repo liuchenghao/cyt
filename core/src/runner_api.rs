@@ -184,6 +184,30 @@ fn property_type(subject: &str, path: &str) -> Result<&'static str, String> {
     }
 }
 
+fn dom_kind(field: CallbackField, check: &Call) -> Result<&'static str, String> {
+    let op = assertion_name(&check.args[0]);
+    match field {
+        CallbackField::Elements => Ok("element"),
+        CallbackField::Length => {
+            if !check.expected_scalar.as_ref().is_some_and(Value::is_i64) { return Err("数量断言需要整数".into()); }
+            Ok("number")
+        }
+        CallbackField::Displayed => {
+            if !matches!(op, "eq" | "not.eq") || !check.expected_scalar.as_ref().is_some_and(Value::is_boolean) {
+                return Err("display 判断需要布尔值等式断言".into());
+            }
+            Ok("json")
+        }
+        CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText => {
+            if check.expected_scalar.is_some() { return Err("文本断言请使用字符串期望值".into()); }
+            if !matches!(op, "eq" | "not.eq" | "contain" | "include" | "not.contain" | "not.include" | "be.empty" | "not.be.empty" | "match") {
+                return Err("元素 text() 不支持此断言".into());
+            }
+            Ok("text")
+        }
+    }
+}
+
 fn next_subject(
     subject: &'static str,
     call: &Call,
@@ -197,11 +221,28 @@ fn next_subject(
             "task" | "routeCheck" => {
                 let required = match call.task_input.as_deref() {
                     Some(crate::spec::TaskInput::CookiePresent { .. }) => "cookie",
-                    Some(crate::spec::TaskInput::DomText { .. }) => "element",
+                    Some(crate::spec::TaskInput::Dom(_)) => "element",
                     _ => "none",
                 };
                 if subject != required { return Err(format!("task 需要 {required}，当前为 {subject}")); }
                 for (read, check) in &call.checks {
+                    if let CallbackRead::Dom { field, .. } = read {
+                        if required != "element" || *field == CallbackField::Elements {return Err("元素任务断言需要文本、数量或 display 判断".into());}
+                        if matches!((field, check.args[0].as_str()),
+                            (CallbackField::Length, "be.lte" | "be.gte") |
+                            (CallbackField::Text | CallbackField::TrimmedText | CallbackField::NormalizedText, "have.length.above")) {
+                            if check.args.len() != 2 || !check.expected_scalar.as_ref().is_some_and(Value::is_i64) {
+                                return Err("长度比较需要一个整数".into());
+                            }
+                            continue;
+                        }
+                        next_subject(dom_kind(*field, check)?, check, false)?;
+                        continue;
+                    }
+                    if matches!(read, CallbackRead::Snapshot(crate::spec::SnapshotRead::DocumentCount(_))) {
+                        next_subject(dom_kind(CallbackField::Length, check)?, check, false)?;
+                        continue;
+                    }
                     if matches!(read, CallbackRead::Snapshot(_)) {
                         next_subject("json", check, false)?;
                         continue;
@@ -247,18 +288,7 @@ fn next_subject(
                 CallbackRead::Path(path) if path.is_empty() => subject,
                 CallbackRead::Path(path) => property_type(subject, path)?,
                 CallbackRead::Counter(_) | CallbackRead::Snapshot(_) => return Err("动态读取只能用于独立 then".into()),
-                CallbackRead::Dom { field, .. } if subject == "element" => match field {
-                    CallbackField::Elements => "element",
-                    CallbackField::Length => "number",
-                    CallbackField::NormalizedText => return Err("规范化文本只用于元素日志回调".into()),
-                    CallbackField::Text => {
-                        if !matches!(assertion_name(&check.args[0]), "eq" | "not.eq" | "contain" | "include"
-                            | "not.contain" | "not.include" | "be.empty" | "not.be.empty" | "match") {
-                            return Err("元素 text() 不支持此断言".into());
-                        }
-                        "text"
-                    }
-                },
+                CallbackRead::Dom { field, .. } if subject == "element" => dom_kind(*field, check)?,
                 CallbackRead::Dom { .. } => return Err("find/first/text 回调方法只支持元素集合".into()),
             };
             if kind == "exchange" { return Err("请在 expect 中指定 request 或 response 字段".into()); }

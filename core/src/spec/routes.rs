@@ -265,7 +265,7 @@ mod tests {
         ] {
             assert!(parse_with_tasks(&src.replace(from, to)).is_err(), "{from} -> {to}");
         }
-        for expr in ["v.location.pathname", "JSON.stringify(v)", "v.text()"] {
+        for expr in ["v.location.pathname", "JSON.stringify(v)", "v.text('mutate')"] {
             let src = format!("it('x',()=>{{cy.get('p').then(v=>{{cy.task('log','text='+{expr})}})}})");
             assert!(parse_with_tasks(&src).is_err(), "{expr}");
         }

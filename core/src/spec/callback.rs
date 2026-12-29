@@ -1,5 +1,7 @@
 use super::*;
 
+mod dom;
+
 pub(super) fn invalid_name(name: &str) -> bool {
     matches!(
         name,
@@ -207,7 +209,9 @@ impl Cursor<'_> {
         self.skip_ws();
         self.expect('+')?;
         self.skip_ws();
-        let input = if kind == "cookieTask" {
+        let input = if kind == "domTask" {
+            self.dom_parts(env, reads, remaining, prefix)?
+        } else if kind == "cookieTask" {
             self.expect('(')?;
             self.skip_ws();
             if self.callback_read(reads, remaining)? != CallbackRead::Path(String::new()) {
@@ -230,41 +234,6 @@ impl Cursor<'_> {
                 return Err(self.err("JSON 不能被遮蔽"));
             }
             self.route_tokens(&[".", "stringify", "("])?;
-            if kind == "domTask" {
-                let local = self.read_ident().ok_or_else(|| self.err("需要文本变量"))?;
-                let Some((CallbackRead::Dom { queries, field }, used)) = reads.get_mut(&local)
-                else {
-                    return Err(self.err("元素日志仅支持只读 text() 变量"));
-                };
-                if !matches!(field, CallbackField::Text | CallbackField::NormalizedText) {
-                    return Err(self.err("需要元素文本"));
-                }
-                *used = true;
-                self.skip_ws();
-                let limit = if self.eat('.') {
-                    self.route_tokens(&["slice", "(", "0", ","])?;
-                    let limit = self
-                        .parse_number()?
-                        .parse::<u32>()
-                        .map_err(|_| self.err("slice 需要非负整数"))?;
-                    self.skip_ws();
-                    self.expect(')')?;
-                    Some(limit)
-                } else {
-                    None
-                };
-                self.route_tokens(&[")"])?;
-                self.expect(')')?;
-                return Ok((
-                    name,
-                    TaskInput::DomText {
-                        queries: queries.clone(),
-                        normalize: *field == CallbackField::NormalizedText,
-                        limit,
-                        prefix,
-                    },
-                ));
-            }
             let CallbackRead::Snapshot(read @ SnapshotRead::Request { .. }) =
                 self.callback_expr(reads, remaining)?
             else {
@@ -278,10 +247,6 @@ impl Cursor<'_> {
                 suffix: String::new(),
                 field: None,
             }
-        } else if kind == "domTask" {
-            return Err(
-                self.err("元素任务仅支持静态前缀拼接 JSON.stringify(文本变量)，可选 slice(0, N)")
-            );
         } else if kind == "windowTask" && self.eat('(') {
             self.skip_ws();
             let CallbackRead::Snapshot(read @ SnapshotRead::Storage(_)) =
@@ -299,7 +264,14 @@ impl Cursor<'_> {
             }
         } else {
             let read = self.callback_read(reads, remaining)?;
-            if let CallbackRead::Counter(path) = read {
+            if let CallbackRead::Snapshot(read @ SnapshotRead::DocumentCount(_)) = read {
+                TaskInput::Snapshot {
+                    read,
+                    prefix,
+                    suffix: String::new(),
+                    field: None,
+                }
+            } else if let CallbackRead::Counter(path) = read {
                 let var = env
                     .route_vars
                     .get(&path)
@@ -410,11 +382,13 @@ impl Cursor<'_> {
                 let mark = self.i;
                 self.skip_ws();
                 if self.eat('(') {
-                    if name == "replace"
+                    if matches!(name.as_str(), "replace" | "trim" | "slice")
                         && matches!(
                             read,
                             CallbackRead::Dom {
-                                field: CallbackField::Text,
+                                field: CallbackField::Text
+                                    | CallbackField::TrimmedText
+                                    | CallbackField::NormalizedText,
                                 ..
                             }
                         )
@@ -495,7 +469,9 @@ impl Cursor<'_> {
             CallbackRead::Snapshot(SnapshotRead::Request { name, path, .. }) => {
                 name.len() + path.len()
             }
-            CallbackRead::Snapshot(SnapshotRead::Storage(key)) => key.len(),
+            CallbackRead::Snapshot(
+                SnapshotRead::Storage(key) | SnapshotRead::DocumentCount(key),
+            ) => key.len(),
             CallbackRead::Snapshot(SnapshotRead::BodyText { .. }) => 16,
             CallbackRead::Dom { queries, .. } => queries
                 .iter()
@@ -610,13 +586,24 @@ impl Cursor<'_> {
             {
                 return Err(self.err("document 不能被遮蔽"));
             }
-            probe
-                .route_tokens(&[".", "body", ".", "innerText", ".", "trim", "("])
-                .map_err(|_| {
-                    self.err("document 仅读取 body.innerText.trim()，其他 DOM 操作需要官方 Cypress")
-                })?;
-            probe.expect(')')?;
-            SnapshotRead::BodyText { length: false }
+            probe.route_tokens(&["."])?;
+            if probe.eat_ident("querySelectorAll") {
+                probe.route_tokens(&["("])?;
+                let selector = probe.parse_quoted_static()?;
+                if selector.trim().is_empty() || selector.contains(BASE_URL_MARK) {
+                    return Err(probe.err("querySelectorAll 需要非空静态选择器"));
+                }
+                probe.route_tokens(&[")", "."])?;
+                if !probe.eat_ident("length") {
+                    return Err(probe.err("querySelectorAll 只支持读取 length"));
+                }
+                SnapshotRead::DocumentCount(selector)
+            } else {
+                probe.route_tokens(&["body", ".", "innerText", ".", "trim", "("])
+                    .map_err(|_| self.err("document 只支持 body.innerText.trim() 或 querySelectorAll(静态选择器).length"))?;
+                probe.expect(')')?;
+                SnapshotRead::BodyText { length: false }
+            }
         } else {
             return Ok(None);
         };
@@ -651,7 +638,15 @@ impl Cursor<'_> {
             if env.route_vars.contains_key(&parameter) {
                 return Err(self.err("回调参数不能遮蔽拦截变量"));
             }
-            reads.insert(parameter, (CallbackRead::Path(String::new()), false));
+            let subject = if method == "domTask" {
+                CallbackRead::Dom {
+                    queries: vec![],
+                    field: CallbackField::Elements,
+                }
+            } else {
+                CallbackRead::Path(String::new())
+            };
+            reads.insert(parameter, (subject, false));
         }
         if matches!(method, "windowTask" | "countTask" | "routeCheck") {
             for (name, var) in &env.route_vars {
@@ -720,31 +715,13 @@ impl Cursor<'_> {
                 } else {
                     None
                 };
-                let mut read = match window_read {
+                let read = match window_read {
                     Some(read) => read,
+                    None if env.mode == Mode::Tasks && matches!(method, "domTask" | "then") => {
+                        self.dom_expr(env, &mut reads, &mut remaining)?
+                    }
                     None => self.callback_read(&mut reads, &mut remaining)?,
                 };
-                if method == "domTask" {
-                    let mut probe = self.clone();
-                    probe.skip_ws();
-                    if probe.eat('.') {
-                        let CallbackRead::Dom {
-                            field: field @ CallbackField::Text,
-                            ..
-                        } = &mut read
-                        else {
-                            return Err(self.err("需要元素文本"));
-                        };
-                        probe.route_tokens(&["replace", "(", r"/\s+/g", ","])?;
-                        if probe.parse_quoted_static()? != " " {
-                            return Err(self.err("只支持将连续空白替换为一个空格"));
-                        }
-                        probe.route_tokens(&[")", ".", "trim", "("])?;
-                        probe.expect(')')?;
-                        *field = CallbackField::NormalizedText;
-                        *self = probe;
-                    }
-                }
                 reads.insert(name, (read, false));
                 self.callback_separator()?;
                 continue;
@@ -762,7 +739,16 @@ impl Cursor<'_> {
             self.skip_ws();
             self.expect('(')?;
             self.skip_ws();
-            let read = self.callback_expr(&mut reads, &mut remaining)?;
+            let read = if env.mode == Mode::Tasks && matches!(method, "domTask" | "then") {
+                self.dom_expr(env, &mut reads, &mut remaining)?
+            } else if matches!(method, "windowTask" | "windowCheck") {
+                match self.window_read(&mut reads, env)? {
+                    Some(read) => read,
+                    None => self.callback_expr(&mut reads, &mut remaining)?,
+                }
+            } else {
+                self.callback_expr(&mut reads, &mut remaining)?
+            };
             self.skip_ws();
             if self.eat(',') {
                 self.skip_ws();
@@ -890,7 +876,7 @@ impl Cursor<'_> {
                 .as_deref()
                 .ok_or_else(|| self.err("缺少 cy.task"))?;
             if call.checks.iter().any(|(read, _)| match input {
-                TaskInput::DomText {queries,normalize,..} => !matches!(read, CallbackRead::Dom{queries:q,field} if q==queries && *field==if *normalize {CallbackField::NormalizedText} else {CallbackField::Text}),
+                TaskInput::Dom(_) => !matches!(read, CallbackRead::Dom { .. }),
                 TaskInput::Locations {first,second,..} => !matches!(read, CallbackRead::Path(p) if location(p).is_some_and(|v|v==*first || v==*second)),
                 TaskInput::Location { field, .. } => {
                     *read != CallbackRead::Path(format!("location.{field}"))
