@@ -17,7 +17,7 @@ fn analyze(project: &Value) -> Result<(Vec<Value>, Value), String> {
     Ok((design,json!({"ok":true,"files":checks})))
 }
 
-pub(super) fn prepare_project(state: &AppState, project_id: &str) -> Result<Value, String> {
+pub(super) fn prepare_project(state: &AppState, project_id: &str, refresh_documents: bool) -> Result<Value, String> {
     let project = state.ai.request(state,"ai_project_get",json!({"projectId":project_id}))?;
     // A direct prepare request must not turn a documentation-only parse into approval to save.
     for file in project["files"].as_array().ok_or("项目未包含文件")? {
@@ -28,7 +28,7 @@ pub(super) fn prepare_project(state: &AppState, project_id: &str) -> Result<Valu
         }
     }
     let (design, validation) = analyze(&project)?;
-    let mut result = if project["artifacts"].as_array().is_some_and(|files|files.len()==4) { project }
+    let mut result = if !refresh_documents && project["artifacts"].as_array().is_some_and(|files|files.len()==4) { project }
         else { state.ai.request(state,"ai_project_build",json!({"projectId":project_id,"design":design}))? };
     result["validation"] = validation;
     Ok(result)

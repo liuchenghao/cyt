@@ -240,6 +240,14 @@ still opens only on the AI-adjust button; selecting a case can navigate while th
 Loading locks rerun/project switching/resume controls, and a case without an href only selects its
 editor. `npm run test:navigation` verifies real navigation and pause safety with a temporary local site.
 
+System WebView `cy.visit()` creates a fresh document even when revisiting the same hash URL
+or changing only its fragment. It first replaces a matching document with `about:blank`,
+then loads the target, retaining cookies/storage and installed network hooks. Otherwise a
+same-document fragment navigation can leave the old navigation marker in place and falsely
+time out after 15 seconds despite a complete DOM. `npm run test:visit` checks repeated and
+changed hash visits plus reload against a temporary local site. Navigation timeout messages
+distinguish waiting for document readiness, script-context recovery, and navigation movement.
+
 The five generation sources are independent checkboxes. At least one must be selected:
 
 | UI source | API source | Evidence and adapter Skill |
@@ -452,7 +460,7 @@ tests require an opened project but grant no general code-reading access. Unsele
 are removed before prompting. The read tools permit the composed Skill directories and, only
 when `project` is selected, the source project. Generation produces reviewable drafts, without
 running tests. All modes use the same saved model, streaming, cancellation and continuation.
-Drafts have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,designSkills,files,artifacts?}`. Model
+Drafts have `{projectId,projectName,summary,baseUrl,source,sourceProject,pageUrl,designSkills,files,documentation?,documentationRevision,artifacts?}`. Model
 specifications are `{path,content}` under `cypress/e2e/` with a `.cy.js/.jsx/.ts/.tsx` suffix. The host
 also emits reporting helpers and generates `cypress.config.js` so the requested URL and spec discovery pattern stay consistent. The host sets
 `e2e.supportFile: false` because these standalone batches do not emit a support file; official
@@ -507,18 +515,43 @@ bytes; this command does not archive the uploaded original file.
 After native parser validation, batches include an `artifacts` array with MIME/encoding/content.
 The host generates these fixed files (the model must not supply auxiliary code or binary files):
 
-- `docs/测试用例.md`: cases, setup/cleanup, commands and assertions, explicitly not yet executed.
-- `docs/项目流程.md`: Mermaid overview and full per-case ordered operations.
-- `docs/项目流程.png`: real raster overview by spec, with bounded representative labels.
-- `docs/业务流程与测试点.xmind`: two right-oriented sheets, including three case branches
-  (preconditions/steps/expected results); both JSON and XML are validated.
+- `docs/测试用例.md`: plain-language case descriptions, preconditions, ordered operations,
+  expected results and cleanup. Raw command evidence stays in a separate expandable section.
+  Expectations paraphrase actual assertions; missing assertions and undecoded callbacks remain
+  explicitly unverified. These documents are not execution results.
+- `docs/项目流程.md`: a Mermaid graph of tested pages and their related cases, with the
+  explicit per-case preparation/action/assertion/cleanup sequence and business operation outline.
+- `docs/项目流程.png`: tested page nodes linked to case flows. Ordered step nodes preserve
+  assertion positions and explicit multi-page visits. Dashed links mean page association; solid
+  arrows mean order within one case. Cases remain independent; numbering is not an execution
+  dependency or a promise of scheduler order. Implicit navigation/dynamic callbacks need review.
+  Full contents wrap and grow; the PNG no longer contains the tool's internal engine architecture.
+- `docs/业务流程与测试点.xmind`: two right-oriented sheets. Operations use current scope,
+  list/create/edit, decision table, state transitions, submissions, details, lifecycle and review.
+  Cases use module → feature → ID/title (P0/P1/P2 labels when supplied) → exactly three branches:
+  preconditions, steps, expected results. Preconditions include sourced environment/data; expected
+  results separate rule source/judgment, code behavior, assertions, pending static review and
+  unexecuted status. Evidence stays in topic notes. Both JSON and XML share this structure.
+
+Generation requests also ask for optional `documentation` (maximum 256 KiB):
+`{operations:{"新建":[{text,source}]},pages:[{url,title,source}],cases:[{specPath,title,module,feature,
+priority,source,description,preconditions,ruleSource,ruleExpected,codeBehavior}]}`. Case titles match
+complete parser titles (suite segments joined by ` / `); paths must belong to the proposal. Rules
+require independent sources; metadata is a reviewable proposal, never proof of successful review
+or execution. Missing operation sections remain explicitly unknown; legacy specs can supply
+category-labeled operations, visits and hooks without inventing business rules. Mismatched case
+metadata is reported as ignored. Source revisions bind this metadata to the specs; manual edits
+clear it, and saved-project backfill ignores stale metadata after disk edits. Old projects still
+render from current parser evidence with unknown rules/priorities marked for completion.
 
 `core::describe_spec` uses the execution parser and preserves command-chain boundaries and supported
 force/timeout options. Internal baseUrl markers are translated to readable placeholders. These
-artifacts recover tests, not the entire product's independently verified business process. Editing a
-spec clears old artifacts; generating/preparing/saving rebuilds them for the new revision. Save writes
+artifacts recover tests plus sourced design proposals, not independently verified product behavior. Editing a
+spec clears old artifacts and design metadata; generating/preparing/saving rebuilds them for the new revision. Save writes
 binary contents correctly and lists paths rather than embedding payloads in the manifest. The review
-page previews Markdown/PNG and provides “生成 / 刷新项目文档”.
+page previews Markdown/PNG and provides “生成 / 刷新项目文档”, which explicitly rebuilds
+all four artifacts even when an earlier set exists. Oversized full diagrams fail with a
+split-by-module message rather than silently dropping steps.
 
 PNG and XMind rendering use trusted Node modules (`@resvg/resvg-js` for SVG-to-PNG and `fflate` for XMind ZIP), and a CJK font
 (STHeiti/PingFang on macOS; Microsoft YaHei/Noto Sans CJK on other systems). There is no model-driven

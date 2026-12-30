@@ -15,6 +15,9 @@ use crate::spec::{CaptureSource, QueryFilter, RouteBinding};
 
 mod capture;
 
+#[cfg(test)]
+mod navigation_tests;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Locator {
@@ -461,6 +464,17 @@ impl ChromeSession {
 
     pub(crate) fn navigate(&mut self, url: &str) -> Result<(), String> {
         if self.script.is_some() {
+            let before = self.eval_retry("location.href")?;
+            if before.as_str().is_some_and(|current| {
+                current != "about:blank"
+                    && current.split('#').next() == url.split('#').next()
+                    && (current.contains('#') || url.contains('#'))
+            }) {
+                // Fragment navigation keeps the old document (and tauriNav),
+                // even for an identical URL. visit must create a fresh document,
+                // so leave it first without clearing cookies/storage or stubs.
+                self.leave("location.replace(\"about:blank\")", true)?;
+            }
             let literal = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
             return self.leave(&format!("location.replace({literal})"), url == "about:blank");
         }
@@ -647,7 +661,7 @@ impl ChromeSession {
                 return Err("已停止".into());
             }
             if Instant::now() > deadline {
-                return Err("页面没有加载完".into());
+                return Err("页面没有加载完：等待 document.readyState 就绪超过 15 秒".into());
             }
             match self.eval("document.readyState") {
                 Ok(value) => {
@@ -683,7 +697,7 @@ impl ChromeSession {
                 return Err("已停止".into());
             }
             if Instant::now() > deadline {
-                return Err("页面没有加载完".into());
+                return Err("页面没有加载完：等待页面脚本执行环境恢复超过 15 秒".into());
             }
             match self.eval(expression) {
                 Ok(value) => return Ok(value),
@@ -695,12 +709,13 @@ impl ChromeSession {
 
     fn wait_motion(&mut self, before: &str, blank: bool) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last_status = "尚未取得导航状态".to_string();
         loop {
             if self.stopped() {
                 return Err("已停止".into());
             }
             if Instant::now() > deadline {
-                return Err("页面没有加载完".into());
+                return Err(format!("页面没有加载完：等待导航超过 15 秒；{last_status}"));
             }
             let flag = match self.eval("document.documentElement ? (document.documentElement.dataset.tauriNav || '') : ''") {
                 Ok(value) => value.as_str().unwrap_or("").to_string(),
@@ -728,6 +743,9 @@ impl ChromeSession {
             };
             let moved = href != before || flag != "1";
             let ready = state == "complete" || state == "interactive";
+            last_status = format!("文档{}就绪，{}，{}", if ready { "已" } else { "未" },
+                if moved { "已检测到导航变化" } else { "未检测到新文档或地址变化" },
+                if (href == "about:blank") == blank { "页面类型符合预期" } else { "页面类型尚不符合预期" });
             if moved && ready && (href == "about:blank") == blank {
                 thread::sleep(Duration::from_millis(40));
                 return Ok(());

@@ -1,8 +1,9 @@
 import { buildXmind, renderFlowPng } from './render-project-artifacts.mjs'
-const phases = { before: '规格前置', beforeEach: '用例前置', test: '测试步骤', afterEach: '用例清理', after: '规格清理' }
+import { businessDocumentModel, businessMermaid, topic } from './business-document-model.mjs'
+import { validateDocumentation } from './project-documentation.mjs'
 const md = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/[|`]/g, '\\$&').replace(/\r?\n/g, ' ')
-const topic = (title, children = []) => ({ title, children })
-const displayedSteps = phase => phase.chains?.length ? phase.chains.flatMap((chain,index)=>chain.map(step=>`[执行链 ${index+1}] ${step}`)) : phase.steps
+const numbered = values => values.map((value,index)=>`${index+1}. ${md(value)}`)
+const outline = (nodes,depth=0) => nodes.flatMap(node=>[`${'  '.repeat(depth)}- ${md(node.title)}${node.note?`（${md(node.note)}）`:''}`,...outline(node.children||[],depth+1)])
 
 export function buildProjectArtifacts(project, design, secret = '') {
   if (!Array.isArray(design) || !design.length || design.length > 50 || JSON.stringify(design).length > 2 * 1024 * 1024) throw new Error('项目文档设计数据为空或超过限制')
@@ -18,42 +19,31 @@ export function buildProjectArtifacts(project, design, secret = '') {
   })
   const title = clean(project.projectName || '自动化测试项目')
   const count = specs.reduce((total, spec) => total + spec.cases.length, 0)
-  const notice = '本文件由最终 Cypress 规格静态解析生成，尚未执行。语法检查通过不等于业务正确；执行链内共享定位主体，不同链重置主体；动态地址以 baseUrl 配置占位表示。未提供独立需求规则时，只记录规格行为和断言。'
+  const notice = '本文件依据最终 Cypress 规格与带来源的设计说明生成，尚未执行；设计说明及来源仍待评审。用例以文字说明操作与断言；不同执行链重置定位主体。动态地址以 baseUrl 配置占位表示。未提供独立需求规则时，预期仅转述规格断言；无法解读的行为标注待确认，原始命令保留供核对。'
   const cases = [`# ${md(title)} · 测试用例文档`, '', notice, '', `- 规格数：${specs.length}`, `- 用例数：${count}`, `- 来源：${md(clean(project.source || '未记录'))}`, `- 页面：${md(clean(project.baseUrl || '未指定'))}`, '', '## 提案摘要（仅供参考）', '', md(clean(project.summary)), '']
-  const flow = [`# ${md(title)} · 项目流程`, '', notice, '', '## 规格流程概览', '', '分支展示规格及代表步骤，不表示规格之间存在业务依赖。完整步骤见测试用例文档。', '', '![项目流程图](项目流程.png)', '', '```mermaid', 'flowchart LR', '  entry["项目入口"]']
-  const diagram = { title: title.slice(0, 100), nodes: [] }
-  const flowTopics = []
-  const flowDetails = []
-  const testTopics = []
-  let number = 0
-  for (const [index, spec] of specs.entries()) {
-    flow.push(`  entry --> s${index}["${md(spec.path).replaceAll('"', '&quot;')} · ${spec.cases.length} 个用例"]`)
-    const representative = spec.cases[0].phases.flatMap(displayedSteps).slice(0, 3).map(step => step.slice(0, 180)).join(' → ')
-    diagram.nodes.push(`${index + 1}. ${spec.path.slice(0, 250)}（${spec.cases.length} 个用例）\n代表步骤（节选）：${representative}`)
-    const caseFlows=spec.cases.map(test=>{
-      const phaseFlows=test.phases.map(phase=>{
-        const children=phase.chains?.length ? phase.chains.map((chain,n)=>topic(`执行链 ${n+1}`,chain.map(step=>topic(step)))) : phase.steps.map(step=>topic(step))
-        return topic(phases[phase.name] || phase.name,children)
-      })
-      return topic(test.title,phaseFlows)
-    })
-    flowTopics.push(topic(spec.path,caseFlows))
-    const topics = []
-    for (const test of spec.cases) {
-      const id = `TC-${String(++number).padStart(3, '0')}`
-      flowDetails.push(`### ${id} · ${md(test.title)}`, '')
-      for(const phase of test.phases)flowDetails.push(`**${phases[phase.name] || phase.name}**`, ...displayedSteps(phase).map((step,n)=>`${n+1}. ${md(step)}`), '')
-      const before = test.phases.filter(phase => ['before', 'beforeEach'].includes(phase.name)).flatMap(displayedSteps)
-      const steps = test.phases.filter(phase => !['before', 'beforeEach'].includes(phase.name)).flatMap(phase => displayedSteps(phase).map(step => `[${phases[phase.name] || phase.name}] ${step}`))
-      const assertions = test.phases.flatMap(phase => phase.steps).filter(step => /^(should|and)\b/.test(step))
-      const expected = assertions.length ? assertions : ['没有显式断言；不能据此确认业务结果。']
-      cases.push(`## ${id} · ${md(test.title)}`, '', `- 规格：${md(spec.path)}`, '- 执行状态：未执行', '- 规则来源：未单独提供；以下预期来自规格断言', '', '### 前置条件', '', ...(before.length ? before : ['无显式前置命令']).map((step, n) => `${n + 1}. ${md(step)}`), '', '### 测试步骤及清理', '', ...steps.map((step, n) => `${n + 1}. ${md(step)}`), '', '### 预期结果', '', ...expected.map(step => `- ${md(step)}`), '')
-      topics.push(topic(`${id} ${test.title}`, [topic('前置条件', (before.length ? before : ['无显式前置命令']).map(step => topic(step))), topic('测试步骤', steps.map(step => topic(step))), topic('预期结果', expected.map(step => topic(step)))]))
-    }
-    testTopics.push(topic(spec.path, topics))
+  const documentation=JSON.parse(clean(JSON.stringify(validateDocumentation(project.documentation,project.files)||{})))
+  const model=businessDocumentModel({...project,baseUrl:clean(project.baseUrl||'')},specs,Object.keys(documentation).length?documentation:undefined)
+  const flow = [`# ${md(title)} · 项目流程`, '', notice, '', '## 页面与用例执行流程', '',
+    '页面连线表示用例关联；用例内部按最终规格中的前置、操作、断言、清理顺序展开。编号用于文档定位，跨用例独立执行，不表示业务依赖或运行器实际调度顺序。只有显式 visit 能确立页面切换；点击后的隐式跳转、条件分支和动态回调未能确认时需核验。', '',
+    '![页面与用例执行流程](项目流程.png)', '', '```mermaid', businessMermaid(model), '```', '', '## 操作流程设计', '']
+  for(const section of model.operations) {
+    flow.push(`### ${md(section.title)}`,'',...outline(section.children),'')
   }
-  flow.push('```', '', '## 操作流程', '', ...flowDetails, '## 完整流程依据', '', '用例的前置、操作、断言及清理均由运行器解析；跳过或 only 过滤的用例不在当前可执行清单内。', '[完整测试用例文档](测试用例.md)', '')
-  const tree = { sheets: [{ title: '操作流程', root: topic(title, [topic('当前范围', [topic(clean(project.baseUrl || '未指定页面')), topic(notice)]), ...flowTopics]) }, { title: '测试用例', root: topic(title, testTopics) }] }
+  for(const record of model.records) {
+    const n=record.narrative
+    cases.push(`## ${record.id} · ${md(record.title)}`, '',
+      `- 模块：${md(record.module)}`,`- 功能点：${md(record.feature)}`,`- 优先级：${record.priority||'待评定'}`,`- 规格：${md(record.specPath)}`,`- 设计来源（待评审）：${md(record.source)}`, '- 执行状态：未执行', '',
+      '### 用例说明','',md(n.description),'','### 前置条件','',...numbered([...record.preconditions,...n.before]),'',
+      '### 测试步骤','',...numbered(n.steps),'','### 预期结果','',
+      `- 规则来源：${md(record.ruleSource)}`,`- 规则判定：${md(record.ruleExpected)}`,`- 代码行为：${md(record.codeBehavior)}`,'- 结论（静态审核）：待评审','',...numbered(n.expected),'',
+      ...(n.cleanup.length?['### 清理操作','',...numbered(n.cleanup),'']:[]),
+      '<details><summary>原始解析依据（供核对执行链、参数与断言）</summary>','',...n.evidence.map(step=>`- ${md(step)}`),'','</details>','')
+    flow.push(`## ${record.id} · ${md(record.title)}`,'',`用例说明：${md(n.description)}`,'',`页面路径：${record.pages.map(page=>md(page.title)).join(' → ')}`,'',
+      '**执行顺序（包含断言与清理）**','',...numbered(record.sequence.map(event=>event.text.replace(/^\d+\. /,''))), '','**预期结果**','',...numbered(n.expected),'')
+  }
+  flow.push('[完整测试用例文档](测试用例.md)','')
+  const tree={sheets:[{title:'操作流程',root:topic(title,model.operations)},{title:'测试用例',root:topic(`${title} · 全量测试用例`,model.testTopics)}]}
+  const diagram={title,business:true,pages:model.pages,records:model.records}
   const png = renderFlowPng(diagram)
   const xmind = buildXmind(tree)
   if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || xmind.subarray(0, 2).toString() !== 'PK') throw new Error('流程图或 XMind 产物格式无效')

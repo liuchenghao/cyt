@@ -172,7 +172,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
     }
     if command == "ai_project_prepare" {
         let id=args["projectId"].as_str().ok_or("缺少项目提案 ID")?;
-        let result=prepare_project(state,id)?;
+        let result=prepare_project(state,id,true)?;
         state.ai.validated.lock().map_err(|e|e.to_string())?.insert(id.to_owned());
         return Ok(result);
     }
@@ -188,7 +188,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         if !state.ai.validated.lock().map_err(|e| e.to_string())?.contains(id) {
             return Err("项目规格未通过运行器语法检查，不能保存".into());
         }
-        prepare_project(state,id)?;
+        prepare_project(state,id,false)?;
     }
     if command == "ai_adjust" {
         ensure_editable(state)?;
@@ -239,7 +239,7 @@ pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> R
         if ok {
             if let Some(id) = result["projectId"].as_str().map(str::to_owned) {
                 state.ai.validated.lock().map_err(|e| e.to_string())?.insert(id.clone());
-                match prepare_project(state,&id) { Ok(enriched)=>result=enriched, Err(error)=>result["artifactError"]=json!(error) }
+                match prepare_project(state,&id,false) { Ok(enriched)=>result=enriched, Err(error)=>result["artifactError"]=json!(error) }
             }
         }
     }

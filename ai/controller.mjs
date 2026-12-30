@@ -414,14 +414,14 @@ export class AiController {
     const options = {project,skillPath:skill.path,skillPaths:composed.map(item => item.path),includeProject:evidence.sources.includes('project'),projectMode:true,test:'项目生成'}
     return this.runGeneration('ai_project_generate',id,settings,options,async (job,event,prompt,continuing) => {
       const signal = job.controller.signal
-      await prompt(continuing ? '继续原任务。沿用原始要求、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 项目提案 {projectName,summary,files}，不要只输出剩余片段。不得删除断言或跳过用例；证据不足在 summary 中说明。' + layoutGuidance
+      await prompt(continuing ? '继续原任务。沿用原始要求、已读取证据和未完成提案，不再调用工具或重新读取项目。输出一份完整 JSON 项目提案 {projectName,summary,files,documentation}，保留有来源的结构化设计说明，不要只输出剩余片段。不得删除断言或跳过用例；证据不足在 summary 中说明。' + layoutGuidance
         : projectPrompt({ ...args, outputLayout, url, sources: evidence.sources, requirementsText: evidence.requirements, manualText: evidence.manual, automationTests: evidence.tests, repairIssues }, composed, settings))
       signal.throwIfAborted()
       const checkFinal = () => modelResponse(job.session, event)
       if (checkFinal()?.stopReason === 'toolUse') {
         event({ type: 'finalizing', text: '已结束读取，正在整理项目文件…' })
         job.session.setActiveToolsByName([])
-        await prompt('读取结束。禁止调用工具，只返回完整 JSON 项目提案 {projectName,summary,files}；files 至少包含一个 cypress/e2e/*.cy.js 规格。依据已确认的页面和代码设计断言，未确认点写入 summary。' + layoutGuidance)
+        await prompt('读取结束。禁止调用工具，只返回完整 JSON 项目提案 {projectName,summary,files,documentation}；保留原要求中有来源的结构化设计说明。files 至少包含一个 cypress/e2e/*.cy.js 规格。依据已确认的页面和代码设计断言，未确认点写入 summary。' + layoutGuidance)
         signal.throwIfAborted()
         checkFinal()
       }
@@ -432,7 +432,7 @@ export class AiController {
         if (error instanceof UnsupportedTestPoints) throw error
         event({ type: 'repairing', text: '项目提案不完整，正在请求可保存版本…' })
         job.session.setActiveToolsByName?.([])
-        await prompt(`上次提案格式或输出结构错误：${error.message}。只返回唯一 JSON 项目提案 {projectName,summary,files}。files 必须包含至少一个完整的 cypress/e2e/*.cy.js 文件；不要解释，不要 Markdown，不要调用工具。` + layoutGuidance)
+        await prompt(`上次提案格式或输出结构错误：${error.message}。只返回唯一 JSON 项目提案 {projectName,summary,files,documentation}，保留有来源的结构化设计说明。files 必须包含至少一个完整的 cypress/e2e/*.cy.js 文件；不要解释，不要 Markdown，不要调用工具。` + layoutGuidance)
         signal.throwIfAborted()
         checkFinal()
         try { result = this.projects.add(job.session.getLastAssistantText(), metadata) }

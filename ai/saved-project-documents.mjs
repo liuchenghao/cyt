@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { projectRoot, readSpec } from './files.mjs'
 import { artifactBytes, buildProjectArtifacts } from './project-artifacts.mjs'
 import { outputDirectory, writeNewOutput } from './output-files.mjs'
+import { documentationRevision, validateDocumentation } from './project-documentation.mjs'
 
 export function loadSavedProject(project) {
   const root = projectRoot(project)
@@ -25,7 +26,8 @@ export function loadSavedProject(project) {
   if(configStat.isSymbolicLink()||!configStat.isFile()||configStat.size>1024*1024)throw new Error('项目配置文件无效')
   const configuration=fs.readFileSync(configPath,'utf8')
   const revision=createHash('sha256').update(JSON.stringify({files,configuration,manifest})).digest('hex')
-  return {project:root,projectName:manifest.projectName || path.basename(root),summary:manifest.summary || '',source:manifest.source || '',baseUrl:manifest.baseUrl || '',files,revision}
+  const documentation=manifest.documentationRevision===documentationRevision(files)?validateDocumentation(manifest.documentation,files):undefined
+  return {project:root,projectName:manifest.projectName || path.basename(root),summary:manifest.summary || '',source:manifest.source || '',baseUrl:manifest.baseUrl || '',files,revision,documentation}
 }
 
 export function buildSavedDocuments({project,revision,design},secret) {

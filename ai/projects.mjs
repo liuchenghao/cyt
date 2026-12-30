@@ -5,6 +5,7 @@ import { artifactBytes, buildProjectArtifacts } from './project-artifacts.mjs'
 import { fileURLToPath } from 'node:url'
 import { projectOutputLayout, validateProjectLayout } from './project-layout.mjs'
 import { checkAutomationScope } from './generation-skills.mjs'
+import { validateDocumentation, documentationRevision } from './project-documentation.mjs'
 
 function reportingFiles() {
   return [['ttt-report.mjs','reporting.mjs'],['report-format.mjs','report-format.mjs'],['output-files.mjs','output-files.mjs']]
@@ -61,6 +62,7 @@ export class GeneratedProjectStore {
     const data = {
       projectId, projectName: typeof parsed.projectName === 'string' ? parsed.projectName.trim() : '', summary: parsed.summary,
       baseUrl: url, source, sourceProject, pageUrl: pageContext?.url || url, outputLayout, designSkills,
+      documentation: validateDocumentation(parsed.documentation,specs), documentationRevision: documentationRevision(specs),
       files: [{ path: 'cypress.config.js', content: `import { attachReports } from './ttt/reporting.mjs'\nexport default { experimentalInteractiveRunEvents: true, e2e: { ${url ? `baseUrl: ${JSON.stringify(url)}, ` : ''}supportFile: false, specPattern: 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}', setupNodeEvents(on, config) { attachReports(on, config); return config } } }\n` }, ...specs, ...reportingFiles()],
     }
     this.projects.set(projectId, data)
@@ -102,7 +104,7 @@ export class GeneratedProjectStore {
     }
     validateProjectLayout(updatedFiles.filter(file => specPath.test(file.path)), project.outputLayout)
     // A new ID cannot inherit the old revision's parser approval or be saved through a stale client.
-    const updated = { ...project, projectId: randomUUID(), files: updatedFiles, artifacts: [] }
+    const updated = { ...project, projectId: randomUUID(), files: updatedFiles, artifacts: [], documentation: undefined, documentationRevision: documentationRevision(updatedFiles) }
     this.projects.delete(projectId)
     this.projects.set(updated.projectId, updated)
     return updated
