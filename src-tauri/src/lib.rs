@@ -16,6 +16,7 @@ mod navigation;
 mod artifacts;
 use artifacts::*;
 mod reporting;
+mod provenance;
 mod official_cypress;
 mod project_tasks;
 use reporting::*;
@@ -197,6 +198,7 @@ fn execute_run(
     let root = std::fs::canonicalize(&request.project).map_err(|e| e.to_string())?;
     let official = request.engine == RunEngine::Cypress;
     let info = if official { inspect_project(&root)? } else { load_project(&root)? };
+    let provenance = (!request.manual).then(|| provenance::capture(&root, info.config_file.as_deref(), &request.browser));
     let tasks = if request.engine == RunEngine::RustNode {
         report_request["browser"] = json!(format!("Rust + Node · {}", request.browser));
         Some(project_tasks::Tasks::new(app, &root, &info, &request)?)
@@ -215,7 +217,9 @@ fn execute_run(
         if let Some(content) = content {
             if evidence_bytes + content.len() <= 8 * 1024 * 1024 {
                 evidence_bytes += content.len();
-                evidence_specs.push(json!({"path":spec,"content":content,"overridden":request.overrides.contains_key(spec)}));
+                use sha2::{Digest, Sha256};
+                let source_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+                evidence_specs.push(json!({"path":spec,"content":content,"sha256":source_hash,"overridden":request.overrides.contains_key(spec)}));
             } else { evidence_truncated = true; }
         } else { evidence_truncated = true; }
     }
@@ -328,8 +332,9 @@ fn execute_run(
     report_request["summary"]=json!(&summary);
     report_request["durationMs"]=json!(started.elapsed().as_millis() as u64);
     let capture = evidence_events.into_inner().map_err(|e|e.to_string())?;
+    let source_stability=provenance::stability(&root,provenance.as_ref().unwrap_or(&Value::Null),&evidence_specs,evidence_truncated);
     report_request["evidence"]=json!({"request":evidence_request,"specs":evidence_specs,"events":capture.0,
-        "truncated":evidence_truncated || capture.2,"testIsolation":isolated,"retries":info.retries,"runtime":env!("CARGO_PKG_VERSION"),"cwd":root,"initialFixture":null,"finalState":null});
+        "truncated":evidence_truncated || capture.2,"testIsolation":isolated,"retries":info.retries,"runtime":env!("CARGO_PKG_VERSION"),"cwd":root,"provenance":provenance,"sourceStability":source_stability,"initialFixture":null,"finalState":null});
     if official {
         report_request["evidence"]["cypress"] = json!(official_evidence);
         report_request["evidence"]["testIsolation"] = Value::Null;

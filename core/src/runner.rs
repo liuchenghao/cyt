@@ -255,6 +255,7 @@ pub fn run_project_with_tasks(mut options: RunOptions, report: &dyn Fn(RunEvent)
     if project.test_isolation {
         if let Some(held) = &options.hold { held.clear(); }
     }
+    let launch_viewport = options.viewport;
     let mut session = if let Some(mut existing) = options.hold.as_ref().and_then(|hold| hold.take_for(&browser, options.ignore_certificate_errors)) {
         match existing.prepare_reuse() {
             Ok(()) => existing,
@@ -279,6 +280,7 @@ pub fn run_project_with_tasks(mut options: RunOptions, report: &dyn Fn(RunEvent)
         },
     };
     let mut next_id = 1u64;
+    let mut first_spec = true;
     for spec in &specs {
         if options.stop.load(Ordering::Relaxed) {
             summary.cancelled = true;
@@ -289,6 +291,36 @@ pub fn run_project_with_tasks(mut options: RunOptions, report: &dyn Fn(RunEvent)
                 continue;
             }
         }
+        // Firefox can retain large document/compiled-script heaps across many
+        // Vue navigations. An isolated spec must not inherit any prior spec's
+        // browser resources. Do not restart a non-isolated project or retry a
+        // failed case; those would change its declared state/order semantics.
+        if !first_spec && policy.isolate && session.uses_bidi() {
+            // Releasing resources must not change the viewport used for the
+            // first launch (including an explicitly supplied RunOptions value).
+            options.viewport = launch_viewport;
+            drop(session);
+            session = match open_session(&mut options) {
+                Ok(session) => session,
+                Err(message) => {
+                    if options.stop.load(Ordering::Relaxed) {
+                        summary.cancelled = true;
+                    } else {
+                        let message = format!("重建 Firefox 隔离浏览器失败：{message}");
+                        emit(report, event(bump(&mut next_id), "test", "failed", spec, "运行中断", "", &message));
+                        record(&mut summary, vec![TestResult {
+                            spec: spec.clone(), name: "运行中断".into(), status: "failed".into(),
+                            error: Some(message), ..Default::default()
+                        }]);
+                    }
+                    // Keep completed cases if a later browser cannot start.
+                    // Returning here also avoids retaining a dead live session.
+                    return Ok(summary);
+                }
+            };
+            emit(report,event(bump(&mut next_id),"session","info",spec,"","browser isolation","Firefox：隔离规格使用新浏览器进程"));
+        }
+        first_spec=false;
         match run_spec(
             &mut session,
             policy,

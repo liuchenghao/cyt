@@ -251,3 +251,53 @@ fn suite_hook_failures_are_terminal() {
         assert_eq!(result.status, "failed");
     }
 }
+
+#[test]
+fn v7_firefox_isolated_specs_release_processes_without_changing_shared_state_mode() {
+    let Some(browser)=browsers().into_iter().find(|b|b.name=="firefox") else { eprintln!("V7 Firefox 验收跳过：未安装 Firefox"); return; };
+    for isolated in [true,false] {
+        let project=TempProject::new();
+        fs::write(project.0.join("index.html"),"<!doctype html><h1>ready</h1><output id='viewport'></output><script>document.querySelector('output').textContent=innerWidth</script>").unwrap();
+        fs::write(project.0.join("cypress.config.js"),format!("module.exports={{viewportWidth:1300,viewportHeight:900,e2e:{{testIsolation:{isolated}}}}}")).unwrap();
+        fs::write(project.0.join("cypress/e2e/a.cy.js"),"it('writes',()=>{cy.visit('/');cy.setLocalStorage('state','kept');cy.get('h1').should('have.text','ready');cy.get('#viewport').should('have.text','1000')})").unwrap();
+        let assertion=if isolated {"should('be.null')"} else {"should('eq','kept')"};
+        fs::write(project.0.join("cypress/e2e/b.cy.js"),format!("it('checks isolation',()=>{{cy.visit('/');cy.getLocalStorage('state').{assertion};cy.get('#viewport').should('have.text','1000')}})")).unwrap();
+        let sessions=Mutex::new(Vec::new());
+        let result=run_project(RunOptions {
+            mode:super::RunMode::Run,project:project.0.clone(),specs:vec![],overrides:Default::default(),browser:PathBuf::from(&browser.path),
+            headless:true,ignore_certificate_errors:false,viewport:Some((1000,800)),base_url:None,
+            stop:Arc::new(AtomicBool::new(false)),pid:Arc::new(Mutex::new(None)),page:None,until:None,hold:None,
+        },&|e|{if e.phase=="session"{sessions.lock().unwrap().push(e);}}).unwrap();
+        assert_eq!(result.passed,2,"{isolated}: {result:?}");assert_eq!(result.failed,0);
+        assert_eq!(sessions.lock().unwrap().len(),usize::from(isolated));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn v7_failed_firefox_restart_keeps_completed_cases_and_the_original_failure() {
+    let Some(browser)=browsers().into_iter().find(|b|b.name=="firefox") else { eprintln!("V7 Firefox 验收跳过：未安装 Firefox"); return; };
+    let project=TempProject::new();
+    fs::write(project.0.join("cypress.config.js"),"module.exports={e2e:{testIsolation:true}}").unwrap();
+    fs::write(project.0.join("index.html"),"<!doctype html><h1>ready</h1>").unwrap();
+    for name in ["a","b"] {
+        fs::write(project.0.join(format!("cypress/e2e/{name}.cy.js")),format!("it('{name}',()=>{{cy.visit('/');cy.get('h1').should('have.text','ready')}})")).unwrap();
+    }
+    let launcher=project.0.join("firefox");
+    // Launch the installed application through an owned wrapper. A symlink
+    // changes Firefox's bundle discovery on macOS and would test that instead.
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(&launcher,format!("#!/bin/sh\nexec '{}' \"$@\"\n",browser.path.replace('\'',"'\\''"))).unwrap();
+    fs::set_permissions(&launcher,fs::Permissions::from_mode(0o700)).unwrap();
+    let pid=Arc::new(Mutex::new(None));
+    let result=run_project(RunOptions {
+        mode:super::RunMode::Run,project:project.0.clone(),specs:vec![],overrides:Default::default(),browser:launcher.clone(),
+        headless:true,ignore_certificate_errors:false,viewport:None,base_url:None,
+        stop:Arc::new(AtomicBool::new(false)),pid:Arc::clone(&pid),page:None,until:None,hold:None,
+    },&|e|{if e.phase=="test" && e.status=="passed" {fs::remove_file(&launcher).unwrap();}}).unwrap();
+    assert_eq!(result.passed,1,"{result:?}");assert_eq!(result.failed,1);assert!(!result.cancelled);
+    assert_eq!(result.tests[0].name,"a");assert_eq!(result.tests[1].spec,"cypress/e2e/b.cy.js");
+    assert_eq!(result.tests[1].name,"运行中断");
+    assert!(result.tests[1].error.as_ref().unwrap().contains("重建 Firefox 隔离浏览器失败：找不到浏览器"));
+    assert!(pid.lock().unwrap().is_none());
+}

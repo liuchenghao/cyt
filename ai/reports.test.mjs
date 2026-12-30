@@ -227,7 +227,7 @@ test('normal rounds defer QA until aggregation and each original evidence file s
   const firstPath=first.files.find(file=>file.path.endsWith('/evidence.json')).path
   const before=fs.readFileSync(firstPath,'utf8')
   assert.equal(first.postReview,null)
-  assert.equal(first.files.length,3)
+  assert.equal(first.files.length,4)
   const second=store.write({project,summary:{passed:0,failed:1,cancelled:false,tests:[result('failed','actual failure')]},round:2,deferPostReview:true})
   const aggregate=store.batch({project,reportIds:[first.reportId,second.reportId],requestedRounds:2})
   assert.equal(fs.readFileSync(firstPath,'utf8'),before)

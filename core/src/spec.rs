@@ -2176,6 +2176,29 @@ impl<'a> Cursor<'a> {
                 self.expect(')')?;
                 crate::runner_api::check_arity(&method, parsed.args.len(), env.mode == Mode::Design)
                     .map_err(|message| self.err(&message))?;
+                // Trusted disk compatibility: a length comparison retains the
+                // element subject. Lower to a retryable read, never its('length')
+                // (which would incorrectly change subsequent chain semantics).
+                if env.mode == Mode::Tasks && matches!(method.as_str(), "should" | "and") {
+                    let comparison = match parsed.args.first().map(String::as_str) {
+                        Some("have.length.greaterThan" | "have.length.above") => Some("be.greaterThan"),
+                        Some("have.length.lessThan" | "have.length.below") => Some("be.lessThan"),
+                        _ => None,
+                    };
+                    if let Some(comparison) = comparison {
+                        if parsed.args.len()!=2 || !parsed.expected_scalar.as_ref().is_some_and(Value::is_i64) {
+                            return Err(site.err("元素长度区间断言需要一个整数"));
+                        }
+                        let mut check=plain_call("should",vec![comparison.into(),parsed.args[1].clone()]);
+                        check.line=Some(site.line());check.expected_scalar=parsed.expected_scalar;
+                        let mut call=plain_call(&method,Vec::new());call.line=Some(site.line());
+                        call.timeout_ms=parsed.timeout_ms;
+                        call.checks.push((CallbackRead::Dom{queries:Vec::new(),field:CallbackField::Length},check));
+                        calls.push(call);
+                        if !self.continues_chain(){break;}
+                        continue;
+                    }
+                }
                 calls.push(Call {
                     line: (method == "visit").then(|| site.line()),
                     method,
@@ -3607,6 +3630,43 @@ mod tests {
             }
         }
         println!("Run preflight: {passed}/{} specs, {cases} cases", files.len());
+    }
+
+    #[test]
+    #[ignore = "requires TTT_V7_PROJECTS JSON array and a new TTT_V7_INVENTORY output file; parses originals without execution"]
+    fn v7_multi_project_inventory() {
+        let roots: Vec<String> = serde_json::from_str(&std::env::var("TTT_V7_PROJECTS").unwrap()).unwrap();
+        assert!(!roots.is_empty());
+        let mut records = Vec::new();
+        for root in roots {
+            let info = crate::load_project(std::path::Path::new(&root)).unwrap();
+            assert!(!info.specs.is_empty(), "{root}");
+            for spec in &info.specs {
+                let source = std::fs::read_to_string(std::path::Path::new(&root).join(spec)).unwrap();
+                let result = |parsed: Result<Vec<super::TestCase>, String>| match parsed {
+                    Ok(cases) => serde_json::json!({"status":"parsed","cases":cases.iter().map(|t|t.title()).collect::<Vec<_>>()}),
+                    Err(error) => serde_json::json!({"status":"blocked","error":error}),
+                };
+                records.push(serde_json::json!({"project":root,"spec":spec,"source":source,
+                    "rust":result(super::parse_run(&source)),"rustNode":result(super::parse_with_tasks(&source))}));
+            }
+        }
+        let output = std::fs::File::create_new(std::env::var("TTT_V7_INVENTORY").unwrap()).unwrap();
+        serde_json::to_writer_pretty(output, &records).unwrap();
+        println!("V7 multi-project inventory: {} specs (structure only)", records.len());
+    }
+
+    #[test]
+    fn v7_disk_length_ranges_preserve_element_subject_and_generation_boundary() {
+        let source="it('length',()=>{cy.get('li').should('have.length.greaterThan',1).and('have.length.below',4).first().should('have.text','one')})";
+        let tests=super::parse_with_tasks(source).unwrap();
+        assert_eq!(tests[0].commands[0][1].checks[0].1.args[0],"be.greaterThan");
+        assert_eq!(tests[0].commands[0][2].checks[0].1.args[0],"be.lessThan");
+        assert!(super::parse_run(source).is_err());
+        assert!(super::parse_proposal(source).is_err());
+        for invalid in [source.replace(",1)",",'1')"),source.replace(",1)",",1.2)"),source.replace("cy.get('li')","cy.wrap([1,2])")] {
+            assert!(super::parse_with_tasks(&invalid).is_err(),"{invalid}");
+        }
     }
 
     #[test]

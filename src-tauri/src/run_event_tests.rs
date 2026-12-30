@@ -275,7 +275,16 @@ fn rust_node_v6_selected_history() {
 
 fn run_history(specs: Vec<String>) -> (Value, Vec<Value>) {
     let root = std::env::var("TTT_TASK_PROJECT").unwrap();
-    let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
+    let browser_name = std::env::var("TTT_HISTORY_BROWSER").unwrap_or_else(|_| "chrome".into());
+    let browser = browsers().into_iter().find(|b| b.name == browser_name).expect("requested history browser is not installed");
+    let project_root=std::fs::canonicalize(&root).unwrap();
+    let info=load_project(&project_root).unwrap();
+    let provenance=provenance::capture(&project_root,info.config_file.as_deref(),&browser.path);
+    let sources:Vec<_>=specs.iter().map(|spec|{
+        use sha2::{Digest,Sha256};
+        let content=std::fs::read_to_string(project_root.join(spec)).unwrap();
+        json!({"path":spec,"sha256":format!("{:x}",Sha256::digest(content.as_bytes())),"content":content,"overridden":false})
+    }).collect();
     let request = serde_json::from_value(json!({"project":root,"specs":specs,"engine":"rust-node",
         "browser":browser.path,"headless":true,"manual":true})).unwrap();
     let state = state();
@@ -286,7 +295,9 @@ fn run_history(specs: Vec<String>) -> (Value, Vec<Value>) {
         .filter(|event| event["command"].as_str().is_some_and(|s| s.starts_with("task "))).cloned().collect();
     if let Some(file) = std::env::var_os("TTT_TASK_RESULT") {
         let mut output = std::fs::File::create_new(file).unwrap();
-        serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks,"events":events})).unwrap();
+        let stability=provenance::stability(&project_root,&provenance,&sources,false);
+        serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks,"events":events,
+            "context":{"provenance":provenance,"specs":sources,"sourceStability":stability,"manual":true}})).unwrap();
     }
     (result, tasks)
 }

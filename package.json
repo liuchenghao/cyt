@@ -25,7 +25,9 @@
     "test:project-edit": "node src/tests/project-edit-desktop.mjs",
     "test:rounds": "node src/tests/runner-rounds-desktop.mjs",
     "test:deliverables": "node src/tests/official-deliverables.mjs",
-    "tauri": "tauri"
+    "verify:replay": "node scripts/verify-replay.mjs",
+    "tauri": "tauri",
+    "test:v7": "node src/tests/v7-replay-desktop.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.9.0",

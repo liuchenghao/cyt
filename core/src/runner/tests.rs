@@ -1795,3 +1795,24 @@ fn v6_explicit_exception_capture_is_typed_and_case_local() {
     assert!(details.iter().any(|d|d.contains("忽略页面异常：SyntaxError")));
     assert!(details.iter().all(|d|!d.contains("private-marker")));
 }
+
+#[test]
+fn v7_disk_length_ranges_retry_and_keep_element_subject_in_browsers() {
+    struct Echo;
+    impl super::TaskRunner for Echo {
+        fn execute(&self,_:&str,value:Option<serde_json::Value>,_:Option<u64>,_:&mut dyn FnMut()->Result<(),String>)->Result<serde_json::Value,String>{Ok(value.unwrap_or_default())}
+    }
+    run_fixture(r#"<!doctype html><ul><li>one</li><li>two</li></ul><script>setTimeout(()=>document.querySelector('ul').insertAdjacentHTML('beforeend','<li>three</li>'),300)</script>"#,r#"
+        it('range assertion retries late elements and retains the collection',()=>{
+            cy.visit('/')
+            cy.get('li').should('have.length.greaterThan',2).and('have.length.below',4).first().should('have.text','one')
+            cy.get('li').should('have.length.above',1).last().should('have.text','three')
+            cy.get('missing').should('have.length.lessThan',1).should('have.length',0)
+        })
+        it('range failure stops later queued tasks',()=>{
+            cy.visit('/')
+            cy.get('li').should('have.length.greaterThan',10)
+            cy.task('never','called')
+        })
+    "#,1,&["期望 be.greaterThan 10"],Some(&Echo));
+}

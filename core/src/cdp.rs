@@ -261,7 +261,20 @@ pub(crate) struct ChromeSession {
     script: Option<Box<dyn FnMut(&str) -> Result<Value, String> + Send>>,
 }
 
+fn protocol_error(value: &Value) -> Option<String> {
+    let error=value.get("error")?;
+    if let Some(code)=error.as_str() {
+        let memory=value["message"].as_str().is_some_and(|s|s.to_ascii_lowercase().contains("out of memory"));
+        // BiDi puts its message next to the error code. Do not expose arbitrary
+        // page text/URLs in reports, but retain a useful resource-failure class.
+        return Some(format!("Firefox 协议错误：{code}{}",if memory {"（浏览器内存不足）"} else {""}));
+    }
+    Some(error.to_string())
+}
+
 impl ChromeSession {
+    pub(crate) fn uses_bidi(&self) -> bool { self.context.is_some() }
+
     pub(crate) fn launch(
         browser: &Path,
         headless: bool,
@@ -787,8 +800,8 @@ impl ChromeSession {
                 value.get("id").and_then(|item| item.as_u64()) == Some(id)
             }) {
                 let value = self.inbox.remove(index);
-                if let Some(err) = value.get("error") {
-                    return Err(err.to_string());
+                if let Some(error) = protocol_error(&value) {
+                    return Err(error);
                 }
                 return Ok(value);
             }
@@ -822,8 +835,8 @@ impl ChromeSession {
                 continue;
             }
             if value.get("id").and_then(|item| item.as_u64()) == Some(id) {
-                if let Some(err) = value.get("error") {
-                    return Err(err.to_string());
+                if let Some(error) = protocol_error(&value) {
+                    return Err(error);
                 }
                 return Ok(value);
             }
@@ -1898,6 +1911,15 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod v6_error_tests {
     use super::*;
+    #[test]
+    fn v7_bidi_resource_errors_keep_the_class_without_copying_browser_messages() {
+        let error = json!({"error":"unknown error","message":"out of memory at https://private.example/?token=secret"});
+        assert_eq!(protocol_error(&error).as_deref(), Some("Firefox 协议错误：unknown error（浏览器内存不足）"));
+        assert_eq!(protocol_error(&json!({"error":"no such frame","message":"private-page-title"})).as_deref(), Some("Firefox 协议错误：no such frame"));
+        assert_eq!(protocol_error(&json!({"result":{}})), None);
+        let cdp = json!({"code":-32000,"message":"original CDP error"});
+        assert_eq!(protocol_error(&json!({"error":cdp})), Some(cdp.to_string()));
+    }
     fn session(capture:bool)->ChromeSession {
         let mut session=ChromeSession::from_script(Box::new(move |_| Ok(if capture {
             json!({"name":"Error","message":"Script error."})

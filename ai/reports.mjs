@@ -5,6 +5,7 @@ import { projectRoot } from './files.mjs'
 import { outputDirectory, writeNewOutput } from './output-files.mjs'
 import { formatReport, statusLabels, redactReportText } from './report-format.mjs'
 import { evidenceFile, finalStateRecords, postRoundReview } from './post-round-review.mjs'
+import { replayProvenance } from './replay-audit.mjs'
 
 function validateSummary(summary) {
   if (!summary || !Number.isInteger(summary.passed) || summary.passed < 0 || !Number.isInteger(summary.failed) || summary.failed < 0
@@ -54,7 +55,8 @@ export class ReportStore {
     const clean = JSON.parse(raw.bytes.toString())
     const post = options.deferPostReview ? null : postRoundReview({...clean,incomplete:Boolean(options.incomplete || options.summary.cancelled)})
     const reviewFiles = post?.files || []
-    const outputFiles = [{name:'report.md',bytes:Buffer.from(markdown)},{name:'report.html',bytes:Buffer.from(document)},raw,...reviewFiles]
+    const provenance = {name:'replay-provenance.json',bytes:Buffer.from(JSON.stringify(replayProvenance(clean,raw.bytes),null,2)+'\n')}
+    const outputFiles = [{name:'report.md',bytes:Buffer.from(markdown)},{name:'report.html',bytes:Buffer.from(document)},raw,provenance,...reviewFiles]
     const directory = writeNewOutput(outputDirectory(root,'reports'),name,outputFiles)
     this.records.set(reportId,{project:root,kind,summary:snapshot,directory,incomplete:Boolean(options.incomplete),
       interruption:typeof clean.interruption==='string' ? clean.interruption.slice(0,16000) : null,

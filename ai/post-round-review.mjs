@@ -59,7 +59,7 @@ export function postRoundReview({ summary, runId, round, evidence, sourceReports
       redaction: '已遮罩凭据；保留脱敏后的原始结构，不以模型摘要代替原始事件。',
       missing: ['初始夹具恢复证明', '逐条终态实际值', '截图与完整请求响应（未采集时）'] },
     exploration: { status: '未执行', records: [], requiredFields: ['observationCommand', 'observed', 'hypothesis', 'nextCommand', 'evidenceRef'] },
-    replay: { status: '待核验', verified: false, reason: '重复运行不能证明相同身份、数据与初始状态；未自动重放副作用操作。' },
+    replay: { status: '待核验', verified: false, provenance: 'replay-provenance.json', reason: '重复运行不能证明相同身份、数据与初始状态；可用 verify:replay 比较两份原始报告的指纹和轨迹，未自动重放副作用操作。' },
     finalStates, unstable, findings: failures, newPaths: [], rereview: '新增或修订用例需评审后再纳入用户请求的下一轮',
   }
   const markdown = ['# 测试轮次后复盘（setup-test-qa）', '',
@@ -69,6 +69,7 @@ export function postRoundReview({ summary, runId, round, evidence, sourceReports
     `- 证据截断：${review.evidence.truncated ? '是；覆盖不完整' : '否'}`,
     '- 探索记录：未执行，保留 observationCommand / observed / hypothesis / nextCommand / evidenceRef。',
     '- 准确重放：待核验；未证明初始状态恢复，不能把重复运行当作准确重放。',
+    '- 重放比较：replay-provenance.json 保存脱敏归档、源码和环境指纹；npm run verify:replay -- 基线报告目录 重放报告目录。MATCHED 仅表示已记录执行一致。',
     `- ${review.rereview}`, '', '## 逐条最终状态验证', '',
     '运行器通过数保留原样。没有实际值的项目标记 UNVERIFIED，不能等同于业务规则通过。', '',
     '| 轮次 | 规格 / 用例 | 预期断言 | 实际值 | 判定 | 证据 |', '| --- | --- | --- | --- | --- | --- |',

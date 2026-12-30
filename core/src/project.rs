@@ -109,7 +109,7 @@ fn bundle_version(executable: &Path) -> String {
         return String::new();
     };
     let text = String::from_utf8(output.stdout).unwrap_or_default();
-    text.split(['.', ' ']).next().unwrap_or("").trim().to_string()
+    text.trim().to_string()
 }
 
 pub fn example_project() -> Result<PathBuf, String> {
