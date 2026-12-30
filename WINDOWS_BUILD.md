@@ -12,6 +12,24 @@ npm run build:windows
 npm run test:windows
 ```
 
+### 准备资源时报缺少 `node_modules/lie`
+
+此错误发生在复制 Node 运行依赖时，尚未开始 Rust 编译。`lie` 是
+`mammoth → jszip → lie → immediate` 文档解析依赖链的一部分，Windows 也需要，不能跳过。
+日志说明本地安装目录与锁文件不完整对应；仅凭该日志无法区分未重装依赖、安装中断或安装布局变化。
+同步源码后，在当前 Windows 项目根目录执行：
+
+```powershell
+npm ci --include=dev --include=optional
+npm ls mammoth jszip lie immediate
+npm run build:windows
+```
+
+`npm ci` 按现有 `package-lock.json` 重建 `node_modules`；保留锁文件，不必将 `lie` 单独加为直接依赖。
+若安装命令失败，先处理 npm 返回的下载、权限或文件占用错误，再重新构建。
+不要从 macOS 或其他平台复制 `node_modules`，PNG 渲染等依赖包含平台原生模块。
+准备脚本会在替换暂存资源前汇总所有缺失或损坏的运行依赖；其他平台未安装的可选依赖仍可跳过。
+
 安装包输出：
 
 ```text

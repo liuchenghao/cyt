@@ -55,6 +55,24 @@ export function verifyNodeFeatures(node,directory,env={}) {
 export function prepareRuntimeSources() {
   const lock=JSON.parse(fs.readFileSync(path.join(projectRoot,'package-lock.json'),'utf8'))
   const metadata=JSON.parse(fs.readFileSync(path.join(projectRoot,'package.json'),'utf8'))
+  // Check the entire installation before replacing a previous staging tree.
+  // A partial npm install must not become a partially bundled application.
+  const sources=[],missing=[]
+  for(const relative of runtimePackages(lock).sort((a,b)=>a.length-b.length)) {
+    const source=path.join(projectRoot,relative)
+    if(!fs.existsSync(source)) {
+      if(!lock.packages[relative].optional)missing.push(`${relative}（目录缺失）`)
+      continue
+    }
+    try {
+      const pkg=JSON.parse(fs.readFileSync(path.join(source,'package.json'),'utf8'))
+      if(!pkg || typeof pkg.name!=='string' || typeof pkg.version!=='string')throw new Error('invalid metadata')
+      sources.push({relative,pkg})
+    } catch {
+      missing.push(`${relative}（package.json 缺失、不可读或无效）`)
+    }
+  }
+  if(missing.length)throw new Error(`运行依赖安装不完整：\n${missing.map(name=>`  - ${name}`).join('\n')}\n请在项目根目录运行 npm ci --include=dev --include=optional，成功后重新执行打包；请勿从其他系统复制 node_modules。`)
   fs.rmSync(runtimeDirectory,{recursive:true,force:true});fs.mkdirSync(runtimeDirectory,{recursive:true})
   const copy=(source,target)=>fs.cpSync(path.join(projectRoot,source),path.join(runtimeDirectory,target || source),{recursive:true,verbatimSymlinks:true})
   for(const folder of ['ai','src']) {
@@ -67,13 +85,10 @@ export function prepareRuntimeSources() {
   copy('.agents/skills');copy('examples/kitchen')
   fs.writeFileSync(path.join(runtimeDirectory,'package.json'),JSON.stringify({name:'ttt-runtime',version:metadata.version,type:'module',dependencies:metadata.dependencies},null,2))
   const packages=[],copied=[]
-  for(const relative of runtimePackages(lock).sort((a,b)=>a.length-b.length)) {
-    const source=path.join(projectRoot,relative)
-    if(!fs.existsSync(source)) {if(lock.packages[relative].optional)continue;throw new Error(`缺少运行依赖：${relative}，请运行 npm ci`)}
+  for(const {relative,pkg} of sources) {
     // npm ships bundled dependencies, including nested .bin directories. Copy its
     // tree once; copying the same nested tree again can fail on existing symlinks.
     if(!copied.some(parent=>relative.startsWith(parent+'/'))) {copy(relative);copied.push(relative)}
-    const pkg=JSON.parse(fs.readFileSync(path.join(source,'package.json'),'utf8'))
     packages.push({name:pkg.name,version:pkg.version,license:pkg.license || 'See package license files'})
   }
   fs.mkdirSync(path.join(runtimeDirectory,'bin'))
