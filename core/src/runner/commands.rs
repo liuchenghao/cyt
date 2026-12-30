@@ -380,7 +380,11 @@ pub(super) fn apply_call(
             assert_callback(session, require_subject(subject)?, call, stop, base_url, budget)
         }
         "should" | "and" => {
-            assert_should(session, require_subject(subject)?, call, stop, base_url, budget)?;
+            assert_should(session, require_subject(subject)?, call, stop, base_url, budget)
+                .map_err(|error| match error {
+                    StepError::Failed(message) => StepError::Failed(call.at_line(message)),
+                    other => other,
+                })?;
             if crate::runner_api::yields_attribute(&call.args) {
                 if let Some(Subject::Element(mut locator)) = subject.take() {
                     locator.attr = Some(expand_base(&call.args[1], base_url));

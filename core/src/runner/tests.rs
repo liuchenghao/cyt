@@ -45,6 +45,19 @@ fn project_tasks_wait_for_synchronous_checks_and_yield_typed_results() {
 }
 
 #[test]
+fn chain_variables_in_real_browsers() {
+    struct NoTasks;
+    impl super::TaskRunner for NoTasks {
+        fn execute(&self,_:&str,_:Option<serde_json::Value>,_:Option<u64>,_:&mut dyn FnMut()->Result<(),String>)->Result<serde_json::Value,String>{
+            panic!("失败断言之后不得派发任务")
+        }
+    }
+    run_fixture(include_str!("../../tests/fixtures/chain-variables.html"),
+        include_str!("../../tests/fixtures/chain-variables.cy.js"),6,
+        &["第 54 行", "第 59 行"],Some(&NoTasks));
+}
+
+#[test]
 fn stopping_at_a_command_boundary_prevents_dispatch() {
     use std::sync::atomic::Ordering;
     let stop = Arc::new(AtomicBool::new(false));

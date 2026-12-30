@@ -1,4 +1,5 @@
 mod callback;
+mod chain_variables;
 mod plan;
 mod routes;
 pub(crate) use routes::{RouteBinding, CaptureSource, QueryFilter};
@@ -303,6 +304,7 @@ struct Env {
     state_sequence: Rc<Cell<usize>>,
     plan_callbacks: HashMap<String, PlanCallback>,
     command_params: HashMap<String, (Vec<Call>, Rc<Cell<bool>>)>,
+    command_variables: HashMap<String, chain_variables::Variable>,
     nested: u8,
     route_vars: HashMap<String, routes::Variable>,
     bindings: HashMap<String, String>,
@@ -353,7 +355,7 @@ fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     };
     let mut env = Env {
         mode,
-        plan_callbacks: Default::default(), command_params: Default::default(),
+        plan_callbacks: Default::default(), command_params: Default::default(), command_variables: Default::default(),
         queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
         nested: 0,
         route_vars: HashMap::new(),
@@ -1356,6 +1358,7 @@ impl<'a> Cursor<'a> {
                 self.skip_statement()?;
                 return Ok(spawned);
             };
+            if env.command_variables.contains_key(&name) { return Err(self.err("不能重定义命令链变量")); }
             self.skip_ws();
             if !self.eat('=') {
                 if env.mode == Mode::Proposal { return Err(self.err("const 必须以静态值初始化")); }
@@ -1393,6 +1396,7 @@ impl<'a> Cursor<'a> {
                 let mark = self.i;
                 if let Some(rhs) = self.read_ident() {
                     self.skip_ws();
+                    if env.command_variables.contains_key(&rhs) { return Err(self.err("命令链变量仅支持直接继续调用，不支持复制或传值")); }
                     if rhs == "encodeURIComponent" && self.peek() == Some('(') {
                         if name == rhs { return Err(self.err("不支持被遮蔽的 encodeURIComponent")); }
                         let value = self.parse_encode_component(env)?;
@@ -1618,6 +1622,7 @@ impl<'a> Cursor<'a> {
     fn parse_function(&mut self, env: &mut Env) -> Result<(), String> {
         self.skip_ws();
         let name = self.read_ident().ok_or_else(|| self.err("期望函数名"))?;
+        if env.command_variables.contains_key(&name) { return Err(self.err("不能重定义命令链变量")); }
         self.skip_ws();
         let params = self.parse_params(false)?;
         self.skip_ws();
@@ -1781,6 +1786,7 @@ fn parse_commands_with_return(
     env: &mut Env,
 ) -> Result<(Vec<Vec<Call>>, bool), String> {
     env.route_vars.clear();
+    env.command_variables.clear();
     parse_command_block(src,start,end,env)
 }
 
@@ -1803,14 +1809,23 @@ fn parse_command_block(src: &str,start:usize,end:usize,env:&mut Env)->Result<(Ve
             "let" | "var" | "function" if env.mode == Mode::Proposal => {
                 return Err(cursor.err("自动化草案只允许静态 const 与直接命令链"));
             }
+            "const" if env.mode == Mode::Tasks && cursor.starts_command_variable() => {
+                chains.push(cursor.command_variable(env)?);
+            },
             "let" | "const" if env.mode == Mode::Tasks && cursor.starts_route_variable(&ident) => {
                 let prior:std::collections::HashSet<_>=env.route_vars.keys().cloned().collect();
                 cursor.route_variable(env,&ident)?;
+                if env.route_vars.keys().any(|name|!prior.contains(name)) { chain_variables::seal(env); }
                 for (name,var) in &env.route_vars {if !prior.contains(name){chains.push(vec![plain_call("initState",vec![var.slot.to_string(),var.initial.to_string()])])}}
             },
-            "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
+            "const" | "let" | "var" => {
+                let spawned=cursor.parse_binding(env)?;
+                if !spawned.is_empty() { chain_variables::seal(env); }
+                chains.extend(spawned);
+            },
             "function" => cursor.parse_function(env)?,
             "return" => {
+                chain_variables::seal(env);
                 let after_return = cursor.i;
                 cursor.skip_ws();
                 let mut helper = cursor.clone();
@@ -1847,7 +1862,7 @@ fn parse_command_block(src: &str,start:usize,end:usize,env:&mut Env)->Result<(Ve
             "for" if env.mode == Mode::Tasks => {
                 cursor.route_tokens(&["(", "const"])?;
                 let name = cursor.read_ident().ok_or_else(||cursor.err("静态循环需要变量名"))?;
-                if callback::invalid_name(&name) || env.static_values.contains_key(&name) || env.route_vars.contains_key(&name) { return Err(cursor.err("循环变量不能遮蔽声明")); }
+                if callback::invalid_name(&name) || env.static_values.contains_key(&name) || env.route_vars.contains_key(&name) || env.command_variables.contains_key(&name) { return Err(cursor.err("循环变量不能遮蔽声明")); }
                 cursor.route_tokens(&["of"])?;
                 let values = cursor.parse_js_value(env)?;
                 let values = values.as_array().filter(|v|v.len()<=64).ok_or_else(||cursor.err("静态循环最多 64 项"))?;
@@ -1857,17 +1872,26 @@ fn parse_command_block(src: &str,start:usize,end:usize,env:&mut Env)->Result<(Ve
                 for value in values {
                     if value.is_array() || value.is_object() { return Err(cursor.err("循环项需要静态标量")); }
                     let mut local = env.clone(); local.nested += 1;
+                    // Outer chain references cannot be captured by an unrolled block.
+                    local.command_variables.clear();
                     local.static_values.insert(name.clone(), value.clone());
                     local.bindings.insert(name.clone(), value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string()));
                     chains.extend(parse_command_block(src,body_start,body_end,&mut local)?.0);
                     if chains.iter().map(Vec::len).sum::<usize>() > 4096 { return Err(cursor.err("静态循环展开超过 4096 条命令")); }
                 }
+                if !values.is_empty() { chain_variables::seal(env); }
             }
-            "cy" => chains.push(cursor.parse_chain(env)?),
+            "cy" => { chain_variables::seal(env); chains.push(cursor.parse_chain(env)?); },
+            _ if env.mode==Mode::Tasks && env.command_variables.contains_key(&ident) => {
+                let tail=cursor.continue_command_variable(&ident,env)?;
+                chains.last_mut().ok_or_else(||cursor.err("命令链变量缺少连续的初始化链"))?.extend(tail);
+            },
             _ if env.mode==Mode::Tasks && env.command_params.contains_key(&ident) => {
+                chain_variables::seal(env);
                 let (prefix,used)=&env.command_params[&ident];if used.replace(true){return Err(cursor.err("命令参数只能使用一次"))}chains.push(cursor.parse_chain_from(env,prefix.clone())?);
             },
             _ => {
+                chain_variables::seal(env);
                 if !env.functions.contains_key(&ident) {
                     if env.mode != Mode::Design { return Err(cursor.err(&format!("不支持的语句 {ident}"))); }
                     env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象只支持声明和命令参数，不支持修改或其他 JavaScript 语句"));
@@ -2200,7 +2224,7 @@ impl<'a> Cursor<'a> {
                     }
                 }
                 calls.push(Call {
-                    line: (method == "visit").then(|| site.line()),
+                    line: (method == "visit" || !env.command_variables.is_empty()).then(|| site.line()),
                     method,
                     chain_start: false,
                     args: parsed.args,
@@ -2412,7 +2436,7 @@ fn storage_from_then(body: &str) -> Vec<Call> {
         let env = Env {
             mode: Mode::Design,
             nested: 0,
-            plan_callbacks: Default::default(), command_params: Default::default(),
+            plan_callbacks: Default::default(), command_params: Default::default(), command_variables: Default::default(),
         queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
             route_vars: HashMap::new(),
             bindings: HashMap::new(),
@@ -4229,7 +4253,7 @@ mod tests {
         let env = super::Env {
             mode: super::Mode::Design,
             nested: 0,
-            plan_callbacks: Default::default(), command_params: Default::default(),
+            plan_callbacks: Default::default(), command_params: Default::default(), command_variables: Default::default(),
         queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
@@ -4277,7 +4301,7 @@ mod tests {
         let env = super::Env {
             mode: super::Mode::Design,
             nested: 0,
-            plan_callbacks: Default::default(), command_params: Default::default(),
+            plan_callbacks: Default::default(), command_params: Default::default(), command_variables: Default::default(),
         queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),

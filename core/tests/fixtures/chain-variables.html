@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8">
+<a id="quote" class="quote" href="/quote">Quote</a>
+<a id="other" href="/other">Other</a>
+<button id="count">Count</button><output>0</output><p id="status">pending</p>
+<script>
+document.querySelector('#count').onclick=()=>{
+  const output=document.querySelector('output');
+  output.textContent=String(Number(output.textContent)+1);
+  document.querySelector('#count').setAttribute('data-count',output.textContent);
+};
+setTimeout(()=>document.querySelector('#status').textContent='ready',700);
+</script>

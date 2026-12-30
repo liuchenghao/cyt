@@ -566,7 +566,7 @@ pub(crate) fn check_case(test: &TestCase, proposal: bool) -> Result<(), String> 
                     _ => (),
                 }
                 subject = next_subject(subject, call, proposal)
-                    .map_err(|e| format!("{}：{}", test.title(), e))?;
+                    .map_err(|e| format!("{}：{}", test.title(), call.at_line(e)))?;
             }
         }
     }

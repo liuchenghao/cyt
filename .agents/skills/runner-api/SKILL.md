@@ -90,7 +90,11 @@ V6 对当前首页/登录 50 份、378 条原始样本完成整份预检；这�
 
 缺少等价 API 时，在摘要保留「待支持：测试点、原预期、缺少的 API 或浏览器能力」，与缺少业务证据的「待确认」分开。不要把 mock、页面打开或脚本可解析当作业务验证。
 
-V7 增加可信磁盘 Rust + Node 的元素数量区间断言：`should/and('have.length.greaterThan'|'have.length.above'|'have.length.lessThan'|'have.length.below', 整数)`。按查询的元素数量重试，成功后保留元素集合，允许继续 `first/last/find`；不能用于 JSON、字符串或请求命中对象，数字字符串也会拒绝。默认 Rust 和生成草案仍以原 `api.json` 为准，不生成这些磁盘扩展。命令链赋给局部变量后调用（如 `const link=cy.get(...);link.should(...)`）尚不兼容，不得改写原规格来伪称预检通过。
+V7 增加可信磁盘 Rust + Node 的元素数量区间断言：`should/and('have.length.greaterThan'|'have.length.above'|'have.length.lessThan'|'have.length.below', 整数)`。按查询的元素数量重试，成功后保留元素集合，允许继续 `first/last/find`；不能用于 JSON、字符串或请求命中对象，数字字符串也会拒绝。默认 Rust 和生成草案仍以原 `api.json` 为准，不生成这些磁盘扩展。
+
+V8 第一批增加可信磁盘 Rust + Node 的局部命令链变量：在用例、钩子或命令辅助函数内独立声明 `const link=cy.get('a')`（也可从 contains 开始），随后连续调用 `link.should(...)`、已支持的元素查询、invoke/its/as 或静态动作。编译时接到同一条命令链，初始化和动作不会因引用而重新排队；沿用查询超时、空集合断言和失败取消。变量与普通别名可同名，但不支持变量复制、传参、返回、重赋值、遮蔽、回调捕获或跨用例共享。辅助函数和静态循环可声明各自的局部变量。新命令链、其他辅助调用、非空循环或运行时状态声明会结束旧变量的连续调用范围，之后再引用明确拒绝；本批不模拟 Cypress 的交错链关联。回调断言、then、数量区间扩展等尚不用于这些变量。每个变量累计最多 4096 条命令。默认 Rust、会话覆盖、生成草案及公共 api.json 均不扩展。
+
+变量方法限 get/contains/find/first/last/eq/filter/children/closest、参数式 should/and、invoke/its/as、click/type/clear/check/uncheck/select/trigger，各方法仍受原前置与参数限制。变量延续上一次返回的对象，不自动恢复初始化元素。例如 `link.should('have.attr','href')` 后是文本，随后再 `link.invoke('attr','href')` 会被预检按错误前置拒绝；官方 Cypress 16.3.0 的独立夹具也在该形态报错。原始 `hangqing-submenu.cy.js` 的阻塞因此由第 11 行语法不支持推进到第 13 行对象不匹配，仍不能计作通过，不得自动改写原稿或预期。带第三参数的 `have.attr` 保留元素；这只是语义说明，修订原测试须单独评审。
 
 原始轮次报告新增 `replay-provenance.json`，与 `evidence.json` 一起保留。使用 `npm run verify:replay -- 基线报告目录 重放报告目录` 对比源码/覆盖、活动配置、二进制、完整浏览器安装版本、运行参数、顺序、观测和逐次终态；源码/配置运行前后变化或证据缺失时为 INCOMPLETE。一致为 MATCHED，仅表明已记录执行一致，`exactReplay` 仍为 UNVERIFIED；身份、初始夹具和服务端数据需独立恢复及取证。工具不执行动作、不新增轮次，不将失败改成通过。
 

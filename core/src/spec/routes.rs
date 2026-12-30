@@ -132,7 +132,7 @@ impl Cursor<'_> {
             let name = self
                 .read_ident()
                 .ok_or_else(|| self.err("需要拦截变量名"))?;
-            if taken(env, &name) {
+            if taken(env, &name) || env.command_variables.contains_key(&name) {
                 return Err(self.err("拦截变量不能重名或遮蔽外层声明"));
             }
             self.skip_ws();
