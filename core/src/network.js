@@ -1,6 +1,7 @@
 // Installed at document start and updated in place when routes change.
 function installNetwork(config) {
   let routes = config.routes ?? config
+  window.__tttCaptureErrors=!!config.captureErrors
   if (config.watchErrors && !window.__tttPageErrors) {
     let first = null
     // Observe only uncaught script errors, never resource load events. Avoid
@@ -8,7 +9,8 @@ function installNetwork(config) {
     const record = event => {
       if (event instanceof ErrorEvent && first === null) {
         const name = event.error?.name
-        first = typeof name === 'string' && /^[A-Za-z]{1,48}Error$/.test(name) ? name : 'Error'
+        const kind=typeof name === 'string' && /^[A-Za-z]{1,48}Error$/.test(name) ? name : 'Error'
+        first=window.__tttCaptureErrors?{name:kind,message:typeof event.error?.message==='string'?event.error.message:String(event.message||kind)}:kind
       }
     }
     window.addEventListener('error', record)
@@ -47,6 +49,7 @@ function installNetwork(config) {
     for (let i = routes.length - 1; i >= 0; i--) {
       const route = routes[i]
       if (route.method !== method || !matches(route.pattern, url)) continue
+      if(route.plan?.native)return
       const id = route.id
       // Capture before any delayed reply. Completion and cy.wait have their own queue.
       const event = { id, started: true }

@@ -312,15 +312,17 @@ fn next_subject(
     // Internal steps lowered from legacy callbacks are never public cy commands.
     if !proposal {
         match method {
+            "ignorePageException" if args.len()<=1 && subject == "none" => return Ok("none"),
+            "initState" if args.len()==2 && subject=="none" => return Ok("none"),
             "task" if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::Static(_) | crate::spec::TaskInput::Prepared)) => {
                 if subject != "none" {return Err("task 需要从 cy 开始".into());}
                 return Ok("json");
             }
             "then" if matches!(call.task_input.as_deref(), Some(crate::spec::TaskInput::Plan(_))) => {
                 let Some(crate::spec::TaskInput::Plan(program)) = call.task_input.as_deref() else { unreachable!() };
-                let required = match program["kind"].as_str() { Some("domTask") => "element", Some("dataTask") => "json", Some("pageTask") => "page", Some("windowTask" | "countTask") => "none", _ => return Err("V5 不支持此回调对象".into()) };
-                if required != "none" && subject != required { return Err(format!("V5 then 需要 {required}，当前为 {subject}")); }
-                if program["body"].as_array().is_some_and(|a|a.iter().any(|s|s["op"]=="return")) { return Ok("json"); }
+                let required = match program["kind"].as_str() { Some("domTask") => "element", Some("dataTask") => "json", Some("pageTask") => "page", Some("cookieTask") => "cookie", Some("windowTask" | "countTask") => "none", _ => return Err("V5 不支持此回调对象".into()) };
+                if required != "none" && subject != required && !(required == "json" && matches!(subject,"text"|"number"|"boolean"|"undefined")) { return Err(format!("V5 then 需要 {required}，当前为 {subject}")); }
+                if crate::spec::plan_returns_value(program) { return Ok("json"); }
                 return Ok(subject);
             }
             "routeCheck" | "then" if call.task_input.is_some() => {

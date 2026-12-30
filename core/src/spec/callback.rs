@@ -166,16 +166,9 @@ impl Cursor<'_> {
                 let Value::String(value) = &mut arg else {
                     return Err(self.err("task 拼接需要字符串前缀"));
                 };
-                if self.at_string() {
-                    value.push_str(&self.parse_quoted_static()?);
-                } else {
-                    let var = self
-                        .read_ident()
-                        .and_then(|name| env.route_vars.get(&name))
-                        .filter(|var| var.bound.get() && !var.capture)
-                        .ok_or_else(|| self.err("task 只可拼接拦截计数或标志初值"))?;
-                    value.push_str(if var.flag { "false" } else { "0" });
-                }
+                let piece = self.parse_js_value(env)?;
+                if piece.is_object() || piece.is_array() { return Err(self.err("task 拼接需要静态标量或 JSON.stringify")); }
+                value.push_str(piece.as_str().map(str::to_owned).unwrap_or_else(||piece.to_string()).as_str());
                 self.skip_ws();
             }
             if arg.to_string().len() > STATIC_VALUE_BYTES {
@@ -435,6 +428,9 @@ impl Cursor<'_> {
         let (source, used) = reads
             .get_mut(&root)
             .ok_or_else(|| self.err("只能读取本次回调参数或已声明的局部变量"))?;
+        if matches!(source, CallbackRead::Path(path) if path == "#inert-null") {
+            return Err(self.err("Cypress.dom 空值探针只允许未使用的局部声明"));
+        }
         *used = true;
         let source = source.clone();
         self.path_tail(source, reads, remaining, extended)
@@ -610,27 +606,49 @@ impl Cursor<'_> {
         Ok(parameter)
     }
 
-    pub(super) fn window_storage(&mut self) -> Result<Call, String> {
+    pub(super) fn window_storage(&mut self, env: &Env) -> Result<Call, String> {
+        let line = self.line();
         self.expect('(')?;
         let parameter = self.arrow_parameter()?;
+        let mut scope = env.clone();
+        scope.queue_initials = false;
+        scope.static_values.remove(&parameter);
+        scope.bindings.remove(&parameter);
+        scope.functions.remove(&parameter);
+        scope.factories.remove(&parameter);
         let block = self.eat('{');
         self.skip_ws();
         if !self.eat_ident(&parameter) {
             return Err(self.err("需要 window 回调参数"));
         }
         self.route_tokens(&["."])?;
-        let call = if self.eat_ident("localStorage") {
-            self.route_tokens(&[".", "setItem", "("])?;
-            let key = self.parse_quoted_static()?;
-            self.route_tokens(&[","])?;
-            let value = self.parse_quoted_static()?;
-            self.skip_ws();
-            self.expect(')')?;
-            plain_call("setLocalStorage", vec![key, value])
-        } else {
-            self.route_tokens(&["sessionStorage", ".", "clear", "(", ")"])?;
-            plain_call("clearSessionStorage", vec![])
+        let store = if self.eat_ident("localStorage") { "LocalStorage" } else {
+            if !self.eat_ident("sessionStorage") { return Err(self.err("只支持 localStorage 或 sessionStorage")); }
+            "SessionStorage"
         };
+        self.route_tokens(&["."])?;
+        let operation = self.read_ident().ok_or_else(|| self.err("需要存储操作"))?;
+        self.route_tokens(&["("])?;
+        let mut args = Vec::new();
+        if operation != "clear" {
+            let key = self.parse_js_value(&scope)?;
+            args.push(key.as_str().ok_or_else(|| self.err("存储键需要静态文本"))?.to_owned());
+            if operation == "setItem" {
+                self.route_tokens(&[","])?;
+                // Resolve only compile-time text (including helper arguments and
+                // JSON.stringify of static JSON). Never execute a page expression.
+                let value = self.parse_js_value(&scope)?;
+                args.push(value.as_str().ok_or_else(|| self.err("存储值需要静态文本或 JSON.stringify"))?.to_owned());
+            }
+        }
+        self.skip_ws();
+        self.expect(')')?;
+        let prefix = match operation.as_str() {
+            "setItem" => "set", "removeItem" | "clear" => "clear",
+            _ => return Err(self.err("独立存储回调只支持 setItem、removeItem、clear")),
+        };
+        let mut call = plain_call(&format!("{prefix}{store}"), args);
+        call.line = Some(line);
         self.skip_ws();
         if block {
             self.eat(';');
@@ -639,6 +657,48 @@ impl Cursor<'_> {
             self.skip_ws();
         }
         self.expect(')')?;
+        Ok(call)
+    }
+
+    pub(super) fn ignore_page_exception(&mut self, env:&Env) -> Result<Call, String> {
+        let line = self.line();
+        self.expect('(')?;
+        self.skip_ws();
+        if self.parse_quoted_static()? != "uncaught:exception" {
+            return Err(self.err("仅支持 uncaught:exception 的显式 return false 策略"));
+        }
+        self.route_tokens(&[","])?;
+        let mut empty = self.clone();
+        let no_parameter = empty.route_tokens(&["(", ")", "=>"]).is_ok();
+        let parameter=if no_parameter { *self = empty;None } else {Some(self.arrow_parameter()?)};
+        let mut capture=None;
+        self.skip_ws();
+        let block = self.eat('{');
+        if block {
+            self.skip_ws();
+            let mut assignment=self.clone();
+            if let Some((_,var))=assignment.read_ident().and_then(|name|env.route_vars.get(&name).map(|v|(name,v))) {
+                if !var.mutable || !var.initial.is_null() || var.bound.get() {
+                    return Err(self.err("异常捕获需要独立、未绑定的 let 变量，初值为 null"));
+                }
+                assignment.route_tokens(&["="])?;
+                if parameter.as_deref()!=assignment.read_ident().as_deref(){return Err(self.err("异常捕获只能赋值回调参数"))}
+                assignment.callback_separator()?;
+                capture=Some(var.slot);var.bound.set(true);*self=assignment;
+            }
+            if !self.eat_ident("return") { return Err(self.err("异常策略只能捕获参数并 return false")); }
+            let return_line = self.line();
+            self.skip_ws();
+            if self.line() != return_line { return Err(self.err("false 必须与 return 同行")); }
+        }
+        self.skip_ws();
+        if !self.eat_ident("false") { return Err(self.err("异常策略必须无条件返回 false，不执行用户回调")); }
+        self.skip_ws();
+        if block { self.eat(';'); self.skip_ws(); self.expect('}')?; }
+        self.skip_ws();
+        self.expect(')')?;
+        let mut call = plain_call("ignorePageException", capture.into_iter().map(|slot|slot.to_string()).collect());
+        call.line = Some(line);
         Ok(call)
     }
 
@@ -705,6 +765,7 @@ impl Cursor<'_> {
         self.expect('(')?;
         self.skip_ws();
         let mut reads = Reads::new();
+        let mut parameter_name = None;
         if (method == "windowTask" && empty) || matches!(method, "countTask" | "routeCheck") {
             if !empty {
                 return Err(self.err("cy.then 拦截变量回调不能带参数"));
@@ -728,6 +789,7 @@ impl Cursor<'_> {
             } else {
                 CallbackRead::Path(String::new())
             };
+            parameter_name = Some(parameter.clone());
             reads.insert(parameter, (subject, false));
         }
         if matches!(method, "windowTask" | "countTask" | "routeCheck") {
@@ -828,6 +890,17 @@ impl Cursor<'_> {
                 self.skip_ws();
                 self.expect('=')?;
                 self.skip_ws();
+                if queued && env.mode == Mode::Tasks {
+                    let mut inert = self.clone();
+                    if inert.route_tokens(&["Cypress", ".", "dom", "?", "null", ":"]).is_ok() && inert.eat_ident("null")
+                        && !env.static_values.contains_key("Cypress") && !env.functions.contains_key("Cypress") {
+                        inert.callback_separator()?; *self = inert;
+                        // Both branches are null; this unused host-presence probe has no effect.
+                        // Retain the name so any later read is rejected rather than fabricated.
+                        reads.insert(name,(CallbackRead::Path("#inert-null".into()),true));
+                        continue;
+                    }
+                }
                 let start = self.i;
                 let window_read = if matches!(method, "windowTask" | "windowCheck") {
                     self.window_read(&mut reads, env, &mut remaining)?
@@ -993,7 +1066,7 @@ impl Cursor<'_> {
             }
             self.callback_separator()?;
         }
-        if reads.values().any(|(_, used)| !used) {
+        if reads.iter().any(|(name,(_,used))| !used && !(queued && !commands.is_empty() && parameter_name.as_ref()==Some(name))) {
             return Err(self.err("每个只读变量都必须用于断言"));
         }
         if matches!(method, "windowCheck" | "routeCheck")

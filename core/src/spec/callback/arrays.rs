@@ -150,6 +150,7 @@ mod tests {
             ("!!found", "!!cards"),
             ("cards.some(e=>e.textContent==='foo')", "w.location.pathname"),
             (": false", ": true"),
+            ("eq(has)", "eq(has); found.click()"),
 ] { parse_with_tasks(&source.replace(from,to)).unwrap_or_else(|e|panic!("{from} -> {to}: {e}")); }
         for (from, to) in [
             ("cards.some(e=>e.textContent==='foo')", "cards.length"),
@@ -158,7 +159,7 @@ mod tests {
             ("e.textContent==='foo'", "e.remove()"),
             ("e.textContent==='foo'", "other.textContent==='foo'"),
             ("eq(has)", "eq(has, false)"),
-            ("eq(has)", "eq(has); found.click()"),
+
         ] {
             assert!(parse_with_tasks(&source.replace(from, to)).is_err(), "{to}");
         }

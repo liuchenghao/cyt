@@ -50,6 +50,7 @@ pub(crate) enum Subject {
     Hits(String),
     Exchange(Exchange),
     Data { path: String, value: Option<Value> },
+    PlanReference(Value),
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -247,6 +248,10 @@ pub(crate) struct ChromeSession {
     stop: Arc<AtomicBool>,
     routes: Vec<Route>,
     watch_errors: bool,
+    ignore_page_exception: bool,
+    error_capture: Option<usize>,
+    plan_values: std::collections::HashMap<usize,Value>,
+    plan_references: bool,
     preload: Option<String>,
     native_stubs: Option<NativeStubs>,
     deferred: Vec<DeferredResponse>,
@@ -354,6 +359,7 @@ impl ChromeSession {
                     stop,
                     routes: Vec::new(),
                     watch_errors: false,
+                    ignore_page_exception: false, error_capture: None, plan_values: Default::default(), plan_references: false,
                     preload: None,
                     native_stubs: None,
                     deferred: Vec::new(),
@@ -398,6 +404,7 @@ impl ChromeSession {
             stop,
             routes: Vec::new(),
             watch_errors: false,
+            ignore_page_exception: false, error_capture: None, plan_values: Default::default(), plan_references: false,
             preload: None,
             native_stubs: None,
                     deferred: Vec::new(),
@@ -414,6 +421,13 @@ impl ChromeSession {
     }
 
     pub(crate) fn reset_routes(&mut self) -> Result<(), String> {
+        self.ignore_page_exception = false;
+        self.error_capture=None;
+        self.plan_values.clear();
+        if self.plan_references {
+            self.eval_retry("(delete window.__tttV6References, null)")?;
+            self.plan_references = false;
+        }
         if !self.watch_errors && self.routes.is_empty() && self.preload.is_none() && self.native_stubs.is_none() { return Ok(()); }
         self.watch_errors = false;
         self.routes.clear();
@@ -559,12 +573,20 @@ impl ChromeSession {
             let root = match subject {
                 Some(Subject::Data { value, .. }) => value.clone().unwrap_or(Value::Null),
                 Some(Subject::Page(key)) => json!(self.read_page(key)?),
+                Some(Subject::Cookie(name)) => self.cookie(name)?.map(|v|json!({"name":name,"value":v})).unwrap_or(Value::Null),
+                Some(Subject::Text(text)) => json!(text),
+                Some(Subject::DomValue(locator,field))=>{let state=self.query(&Subject::Element(locator.clone()))?;match field{DomField::Text=>json!(state.text),DomField::Value=>json!(state.value),_=>return Err("V6 不支持此回调值".into())}},
                 _ => Value::Null,
             };
-            let root = if matches!(subject, Some(Subject::Data { value: None, .. })) { "undefined".into() } else { root.to_string() };
-            format!("(function(){{{interpreter}\nreturn runV5({program}, {root}, {captures})}})()")
+            let root = if let Some(Subject::PlanReference(reference))=subject {
+                format!("(()=>{{const r=window.__tttV6References;if(!r||r.key!=={}||!r.values[{}])throw Error('V6 组件引用已失效');return r.values[{}]}})()",reference["key"],reference["id"],reference["id"])
+            } else if matches!(subject, Some(Subject::Data { value: None, .. })) { "undefined".into() } else { root.to_string() };
+            let vue_root=matches!(subject,Some(Subject::PlanReference(_)));
+            format!("(function(){{{interpreter}\nreturn runV5({program}, {root}, {captures},{vue_root})}})()")
         };
-        self.page_eval(&script)
+        let output = self.page_eval(&script)?;
+        if !output["reference"].is_null() { self.plan_references = true; }
+        Ok(output)
     }
 
     pub(crate) fn query_group(
@@ -821,6 +843,7 @@ impl ChromeSession {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let plan = raw.and_then(|s| s.strip_prefix('\u{8}')).map(serde_json::from_str::<Value>).transpose().map_err(|e|e.to_string())?;
+        if self.script.is_some() && plan.as_ref().is_some_and(|p|p["native"]==true) {return Err("V6 状态化响应需要 Chrome 或 Firefox 的原生网络拦截；系统 WebView 不支持此规格".into());}
         let (status, body, delay, branches) = split_stub_branches(if plan.is_some() { "{}" } else { raw.unwrap_or_default() })?;
         self.routes.push(Route {
             id: NEXT.fetch_add(1, Ordering::Relaxed), mock: raw.is_some(),
@@ -874,25 +897,56 @@ impl ChromeSession {
         Ok(())
     }
 
-    pub(crate) fn check_page_error(&mut self) -> Result<(), String> {
+    pub(crate) fn init_plan_value(&mut self,slot:usize,value:Value){self.plan_values.insert(slot,value);}
+    pub(crate) fn ignore_page_exception(&mut self,slot:Option<usize>) -> Result<(), String> {
+        self.error_capture=slot;
+        self.watch_page_errors()?;
+        self.ignore_page_exception = true;
+        self.publish_script_routes()
+    }
+
+    pub(crate) fn check_page_error(&mut self) -> Result<Option<String>, String> {
         if self.watch_errors {
             let error = self.eval_retry("window.__tttPageErrors?.take() ?? null")?;
-            if let Some(mut kind) = error.as_str() {
+            if let Some(mut kind) = error.as_str().or_else(||error["name"].as_str()) {
                 // Some bundled scripts emit only "Script error." with a null
                 // ErrorEvent.error. CDP still supplies the exception class.
-                if kind == "Error" {
-                    kind = self.inbox.iter().rev()
+                let native = self.inbox.iter()
                         .filter(|e| e["method"] == "Runtime.exceptionThrown")
                         .filter_map(|e| e.pointer("/params/exceptionDetails"))
                         .find(|d| d["text"] == "Uncaught")
-                        .and_then(|d| d["exception"]["className"].as_str())
+                        .map(|d| &d["exception"]);
+                if kind == "Error" {
+                    kind = native.and_then(|e| e["className"].as_str())
                         .filter(|name| name.len() <= 53 && name.ends_with("Error") && name.bytes().all(|b| b.is_ascii_alphabetic()))
                         .unwrap_or(kind);
+                }
+                let kind = kind.to_owned();
+                if let Some(slot)=self.error_capture {
+                    let mut message=error["message"].as_str().unwrap_or(&kind);
+                    // Cross-origin/eval bundles may expose only "Script error."
+                    // through ErrorEvent. Preserve the actual CDP message when
+                    // the original spec explicitly captures the error object.
+                    if message == "Script error." || message == "Script error" || message == kind {
+                        if let Some(description)=native.filter(|e| e["className"] == kind)
+                            .and_then(|e| e["description"].as_str()) {
+                            let first=description.lines().next().unwrap_or(description);
+                            message=first.strip_prefix(&format!("{kind}: ")).unwrap_or(first);
+                        }
+                    }
+                    if message.len()>1024*1024{return Err("异常消息超过 1 MiB".into())}
+                    self.plan_values.insert(slot,json!({"name":kind,"message":message}));
+                }
+                // An ignored exception must not supply a stale type for a later
+                // generic ErrorEvent in this same test.
+                self.inbox.retain(|e| e["method"] != "Runtime.exceptionThrown");
+                if self.ignore_page_exception {
+                    return Ok(Some(format!("按脚本 uncaught:exception 返回 false，忽略页面异常：{kind}")));
                 }
                 return Err(format!("页面未捕获异常：{kind}"));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn publish_script_routes(&mut self) -> Result<(), String> {
@@ -927,7 +981,7 @@ impl ChromeSession {
                 .collect::<Vec<_>>(),
         )
         .map_err(|err| err.to_string())?;
-        let payload = if self.watch_errors { format!(r#"{{"watchErrors":true,"routes":{payload}}}"#) } else { payload };
+        let payload = if self.watch_errors { format!(r#"{{"watchErrors":true,"captureErrors":{},"routes":{payload}}}"#,self.error_capture.is_some()) } else { payload };
         if self.script.is_some() {
             self.eval(&format!("\u{1}{payload}"))?;
             return Ok(());
@@ -1135,7 +1189,10 @@ impl ChromeSession {
         route.started(Some(&url), request_body.as_deref());
         let posted=request_body.as_deref().or_else(||matches!(method.as_str(),"GET"|"HEAD").then_some(""));
         if route.plan.is_some() && posted.is_none(){return Err("原生资源拦截无法同步读取此请求体".into())}
-        let (status, body, delay) = resolve_route_body(route, &url, posted)?;
+        let (status, body, delay) = if let Some(plan)=route.plan.as_ref().filter(|p|p["native"]==true){
+            let reply=crate::v5::stateful_response(plan,capture::query(Some(&url))?,posted.map(|s|serde_json::from_str(s).unwrap_or_else(|_|json!(s))).unwrap_or(Value::Null),&mut self.plan_values)?;
+            crate::v5::check_reply(&reply)?;split_stub(&reply.to_string())
+        } else {resolve_route_body(route, &url, posted)?};
         let encoded = b64(body.as_bytes());
         let exchange=Exchange {
             method, url, status,
@@ -1836,4 +1893,39 @@ fn base64(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod v6_error_tests {
+    use super::*;
+    fn session(capture:bool)->ChromeSession {
+        let mut session=ChromeSession::from_script(Box::new(move |_| Ok(if capture {
+            json!({"name":"Error","message":"Script error."})
+        }else{json!("Error")})),Arc::new(AtomicBool::new(false)),Arc::new(Mutex::new(None)));
+        session.watch_errors=true;
+        session.ignore_page_exception=true;
+        session.error_capture=capture.then_some(0);
+        session.inbox=vec![
+            json!({"method":"Runtime.exceptionThrown","params":{"exceptionDetails":{"text":"Uncaught (in promise)","exception":{"className":"TypeError","description":"TypeError: unrelated rejection"}}}}),
+            json!({"method":"Runtime.exceptionThrown","params":{"exceptionDetails":{"text":"Uncaught","exception":{"className":"SyntaxError","description":"SyntaxError: invalid JSON private-marker\n    at example.js:2"}}}}),
+            json!({"method":"Runtime.exceptionThrown","params":{"exceptionDetails":{"text":"Uncaught","exception":{"className":"RangeError","description":"RangeError: later error"}}}}),
+        ];
+        session
+    }
+    #[test]
+    fn v6_explicit_error_capture_recovers_the_first_native_message_without_stack_or_stale_errors() {
+        let mut session=session(true);
+        let detail=session.check_page_error().unwrap().unwrap();
+        assert!(detail.ends_with("SyntaxError"),"{detail}");
+        assert!(!detail.contains("private-marker"));
+        assert_eq!(session.plan_values[&0],json!({"name":"SyntaxError","message":"invalid JSON private-marker"}));
+        assert!(session.inbox.is_empty());
+    }
+    #[test]
+    fn v6_default_error_reports_never_copy_native_messages() {
+        let mut session=session(false);
+        session.ignore_page_exception=false;
+        assert_eq!(session.check_page_error().unwrap_err(),"页面未捕获异常：SyntaxError");
+        assert!(session.plan_values.is_empty());
+    }
 }

@@ -380,6 +380,7 @@ mod tests {
         assert!(parse_proposal(src).is_err());
         for (from,to) in [
             ("m.css", "c.css"),
+            ("'section').then", "'section').its('length').then"),
 ] { parse_with_tasks(&src.replace(from,to)).unwrap(); }
         for (from, to) in [
             (".eq(false)", ".eq('false')"),
@@ -390,7 +391,7 @@ mod tests {
             ("'display'", "'display','none'"),
             ("'display'", "'visibility'"),
             (".lte(8)", ".lte(8,9)"),
-            ("'section').then", "'section').its('length').then"),
+
             ("rows.length+' shown='", "rows.text('x')+' shown='"),
         ] {
             assert!(

@@ -37,6 +37,7 @@ pub(crate) enum TaskInput {
     Static(Option<Value>),
     Batch { inputs: Vec<TaskInput>, click: Option<DomClick>, document: bool },
     Prepared,
+    PreparedCookie,
     Plan(Value),
     Page { prefix: String },
     Data { path: String, prefix: Option<String> },
@@ -183,6 +184,9 @@ impl Call {
     }
 
     pub(crate) fn label(&self) -> String {
+        if self.method == "initState" { return "声明测试状态".into(); }
+        if self.task_input.as_deref().is_some_and(|i| matches!(i,TaskInput::PreparedCookie)) {return format!("setCookie {:?} <运行时值>", self.args[0]);}
+        if self.method == "ignorePageException" { return "on \"uncaught:exception\" => false".into(); }
         if self.method == "task" {
             let mut label = format!("task {:?}", self.args[0]);
             for (read, check) in &self.checks {
@@ -294,6 +298,9 @@ struct PlanCallback { params: Vec<String>, start: usize, end: usize, static_valu
 struct Env {
     mode: Mode,
     response_literal: bool,
+    queue_initials: bool,
+    helper_result: Rc<RefCell<Option<routes::Variable>>>,
+    state_sequence: Rc<Cell<usize>>,
     plan_callbacks: HashMap<String, PlanCallback>,
     command_params: HashMap<String, (Vec<Call>, Rc<Cell<bool>>)>,
     nested: u8,
@@ -347,7 +354,7 @@ fn parse(source: &str, mode: Mode) -> Result<Vec<TestCase>, String> {
     let mut env = Env {
         mode,
         plan_callbacks: Default::default(), command_params: Default::default(),
-        response_literal: false,
+        queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
         nested: 0,
         route_vars: HashMap::new(),
         bindings: HashMap::new(),
@@ -967,13 +974,16 @@ impl<'a> Cursor<'a> {
             self.skip_ws();
             self.expect('.')?;
             self.skip_ws();
-            self.expect_str("stringify")?;
+            let operation = self.read_ident().ok_or_else(||self.err("需要 JSON 操作"))?;
+            if operation != "stringify" && !(operation == "parse" && env.mode == Mode::Tasks) { return Err(self.err("仅支持受限 JSON.parse/stringify")); }
             self.skip_ws();
             self.expect('(')?;
             let inner = self.parse_js_value(env)?;
             self.skip_ws();
             self.expect(')')?;
-            return Ok(Value::String(inner.to_string()));
+            return if operation == "stringify" { Ok(Value::String(inner.to_string())) } else {
+                serde_json::from_str(inner.as_str().ok_or_else(||self.err("JSON.parse 需要静态文本"))?).map_err(|_|self.err("静态 JSON 文本无效"))
+            };
         }
         if self.peek() == Some('{') {
             return self.parse_js_object(env);
@@ -993,6 +1003,7 @@ impl<'a> Cursor<'a> {
             return Ok(Value::from(number));
         }
         if let Some(name) = self.read_ident() {
+            if env.mode == Mode::Tasks && env.queue_initials { if let Some(var) = env.route_vars.get(&name) { return self.js_member(var.initial.clone(),env); } }
             if let Some(value) = env.static_values.get(&name) {
                 if value.is_object() || value.is_array() { env.used_static_object.set(true); }
                 return self.js_member(value.clone(), env);
@@ -1388,8 +1399,16 @@ impl<'a> Cursor<'a> {
                         env.static_values.insert(name.clone(), Value::String(value.clone()));
                         env.bindings.insert(name, value);
                     } else if self.peek() == Some('(') && env.functions.contains_key(&rhs) {
-                        self.i = mark;
                         spawned.extend(self.finish_invocation(&rhs, env)?);
+                        if let Some(var) = env.helper_result.borrow_mut().take() {
+                            env.route_vars.insert(name, var);
+                        }
+                    } else if rhs == "JSON" && env.mode == Mode::Tasks {
+                        self.i = mark;
+                        let mut queue_env = env.clone();
+                        for (key, var) in &env.route_vars { queue_env.static_values.insert(key.clone(), var.initial.clone()); }
+                        let value = self.parse_js_value(&queue_env)?;
+                        env.static_values.insert(name, value);
                     } else if rhs == "new" {
                         if env.mode != Mode::Design { return Err(self.err("不支持构造函数初始化器")); }
                         env.unsupported_static_js.borrow_mut().get_or_insert_with(|| self.err("命名静态对象不支持构造函数初始化器"));
@@ -1406,7 +1425,7 @@ impl<'a> Cursor<'a> {
                         self.skip_expression()?;
                     } else {
                         if let Some(var) = env.route_vars.get(&rhs).filter(|v| !v.capture) {
-                            let value = if var.flag { Value::Bool(false) } else { Value::from(0) };
+                            let value = var.initial.clone();
                             env.bindings.insert(name.clone(), value.to_string());
                             env.static_values.insert(name, value);
                         } else if let Some(value) = env.static_values.get(&rhs).cloned() {
@@ -1761,8 +1780,12 @@ fn parse_commands_with_return(
     end: usize,
     env: &mut Env,
 ) -> Result<(Vec<Vec<Call>>, bool), String> {
-    let mut cursor = Cursor { src, i: start, end };
     env.route_vars.clear();
+    parse_command_block(src,start,end,env)
+}
+
+fn parse_command_block(src: &str,start:usize,end:usize,env:&mut Env)->Result<(Vec<Vec<Call>>,bool),String>{
+    let mut cursor = Cursor { src, i: start, end };
     let mut chains = Vec::new();
     let mut returns_chain = false;
     loop {
@@ -1780,17 +1803,28 @@ fn parse_commands_with_return(
             "let" | "var" | "function" if env.mode == Mode::Proposal => {
                 return Err(cursor.err("自动化草案只允许静态 const 与直接命令链"));
             }
-            "let" | "const" if env.mode == Mode::Tasks && cursor.starts_route_variable(&ident) => cursor.route_variable(env, &ident)?,
+            "let" | "const" if env.mode == Mode::Tasks && cursor.starts_route_variable(&ident) => {
+                let prior:std::collections::HashSet<_>=env.route_vars.keys().cloned().collect();
+                cursor.route_variable(env,&ident)?;
+                for (name,var) in &env.route_vars {if !prior.contains(name){chains.push(vec![plain_call("initState",vec![var.slot.to_string(),var.initial.to_string()])])}}
+            },
             "const" | "let" | "var" => chains.extend(cursor.parse_binding(env)?),
             "function" => cursor.parse_function(env)?,
             "return" => {
                 let after_return = cursor.i;
                 cursor.skip_ws();
-                if cursor.rest().starts_with("cy.") {
+                let mut helper = cursor.clone();
+                let helper = if env.mode == Mode::Tasks {
+                    helper.read_ident().filter(|name| env.functions.contains_key(name))
+                } else { None };
+                if cursor.rest().starts_with("cy.") || helper.is_some() {
                     if env.mode != Mode::Design && cursor.src[after_return..cursor.i].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
                         return Err(cursor.err("返回的 cy 命令链必须和 return 同行"));
                     }
-                    chains.extend(cursor.parse_invocation(env)?);
+                    if let Some(name) = helper {
+                        cursor.read_ident();
+                        chains.extend(cursor.finish_invocation_returning(&name, env, true)?);
+                    } else { chains.extend(cursor.parse_invocation(env)?); }
                     returns_chain = true;
                     cursor.skip_ws();
                     cursor.eat(';');
@@ -1798,10 +1832,35 @@ fn parse_commands_with_return(
                     if env.mode != Mode::Design && cursor.i < cursor.end {
                         return Err(cursor.err("不支持 return 后的语句"));
                     }
+                } else if env.mode == Mode::Tasks && !cursor.src[after_return..cursor.i].contains(['\n','\r','\u{2028}','\u{2029}']) {
+                    let name = cursor.read_ident().ok_or_else(||cursor.err("仅支持返回已声明的采集变量"))?;
+                    let value = env.route_vars.get(&name).filter(|v|v.bound.get()).cloned().ok_or_else(||cursor.err("仅支持返回已绑定的采集变量"))?;
+                    cursor.skip_ws(); cursor.eat(';'); cursor.skip_ws();
+                    if cursor.i != cursor.end { return Err(cursor.err("不支持 return 后的语句")); }
+                    *env.helper_result.borrow_mut() = Some(value);
                 } else {
                     if env.mode != Mode::Design { return Err(cursor.err("不支持返回动态 JavaScript 表达式")); }
                     env.unsupported_static_js.borrow_mut().get_or_insert_with(|| cursor.err("命名静态对象不支持返回 JavaScript 表达式"));
                     cursor.skip_statement()?;
+                }
+            }
+            "for" if env.mode == Mode::Tasks => {
+                cursor.route_tokens(&["(", "const"])?;
+                let name = cursor.read_ident().ok_or_else(||cursor.err("静态循环需要变量名"))?;
+                if callback::invalid_name(&name) || env.static_values.contains_key(&name) || env.route_vars.contains_key(&name) { return Err(cursor.err("循环变量不能遮蔽声明")); }
+                cursor.route_tokens(&["of"])?;
+                let values = cursor.parse_js_value(env)?;
+                let values = values.as_array().filter(|v|v.len()<=64).ok_or_else(||cursor.err("静态循环最多 64 项"))?;
+                cursor.route_tokens(&[")"])?;
+                let (body_start, body_end) = cursor.capture_balanced('{','}')?;
+                if env.nested >= 6 { return Err(cursor.err("循环展开最多 6 层")); }
+                for value in values {
+                    if value.is_array() || value.is_object() { return Err(cursor.err("循环项需要静态标量")); }
+                    let mut local = env.clone(); local.nested += 1;
+                    local.static_values.insert(name.clone(), value.clone());
+                    local.bindings.insert(name.clone(), value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string()));
+                    chains.extend(parse_command_block(src,body_start,body_end,&mut local)?.0);
+                    if chains.iter().map(Vec::len).sum::<usize>() > 4096 { return Err(cursor.err("静态循环展开超过 4096 条命令")); }
                 }
             }
             "cy" => chains.push(cursor.parse_chain(env)?),
@@ -1839,8 +1898,13 @@ impl<'a> Cursor<'a> {
     }
 
     fn finish_invocation(&mut self, name: &str, env: &Env) -> Result<Vec<Vec<Call>>, String> {
+        self.finish_invocation_returning(name, env, false)
+    }
+
+    fn finish_invocation_returning(&mut self, name: &str, env: &Env, require_return: bool) -> Result<Vec<Vec<Call>>, String> {
         self.skip_ws();
         if self.peek() != Some('(') {
+            if require_return { return Err(self.err("return 必须调用已声明的命令链辅助函数")); }
             self.skip_statement()?;
             return Ok(Vec::new());
         }
@@ -1922,7 +1986,10 @@ impl<'a> Cursor<'a> {
             local.bindings.insert(param.name.clone(), value);
             if env.mode==Mode::Tasks {if let Some(value)=typed_args.remove(&index){local.static_values.insert(param.name.clone(),value);}}
         }
+        local.helper_result = Default::default();
         let (mut body, returns_chain) = parse_commands_with_return(self.src, function.start, function.end, &mut local)?;
+        *env.helper_result.borrow_mut() = local.helper_result.borrow().clone();
+        if require_return && !returns_chain { return Err(self.err("返回的辅助函数必须显式返回 cy 命令链")); }
         if env.mode==Mode::Tasks {
             for param in &function.params{if let Some((_,used))=local.command_params.get(&param.name){if !used.get()||body.len()!=1{return Err(self.err("命令参数必须在辅助函数的唯一命令链中使用一次"))}}}
         }
@@ -1967,6 +2034,12 @@ impl<'a> Cursor<'a> {
                 return Err(self.err(TASK_REQUIRES_NODE));
             }
             self.skip_ws();
+            if method == "on" && env.mode == Mode::Tasks {
+                if !calls.is_empty() { return Err(self.err("异常策略需要从 cy 开始")); }
+                calls.push(self.ignore_page_exception(env)?);
+                if self.continues_chain() { return Err(self.err("异常策略不支持后续链式命令")); }
+                break;
+            }
             if method == "task" && env.mode == Mode::Tasks {
                 if !calls.is_empty() { return Err(self.err("task 需要从 cy 开始")); }
                 calls.push(self.static_task(env)?);
@@ -1984,16 +2057,18 @@ impl<'a> Cursor<'a> {
                     "contains" | "find" | "first" | "last" | "eq" | "filter" | "children" | "closest" => true,
                     _ => false,
                 });
-                if env.mode == Mode::Tasks && (queued.is_some() || (element && !self.empty_arrow()) || self.empty_arrow()) {
+                let returned_json = calls.last().is_some_and(|prev| matches!(prev.task_input.as_deref(),
+                    Some(TaskInput::Plan(p)) if plan::returns_value(p)));
+                if env.mode == Mode::Tasks && (queued.is_some() || (element && !self.empty_arrow()) || self.empty_arrow() || returned_json || calls.last().is_some_and(|p| matches!(p.method.as_str(),"getCookie"|"invoke"))) {
                     let kind = if window && calls.is_empty() { "windowTask" }
                         else if calls.is_empty() || self.empty_arrow() { "countTask" }
                         else if calls.last().is_some_and(|prev| prev.method == "getCookie") { "cookieTask" }
                         else if calls.last().is_some_and(|prev| matches!(prev.method.as_str(), "location" | "url" | "title")) { "pageTask" }
-                        else if calls.last().is_some_and(|prev| (matches!(prev.method.as_str(), "task" | "wrap" | "fixture" | "its") || matches!(prev.task_input.as_deref(), Some(TaskInput::Plan(p)) if p["body"].as_array().is_some_and(|a|a.iter().any(|s|s["op"]=="return"))))) { "dataTask" }
+                        else if calls.last().is_some_and(|prev| (matches!(prev.method.as_str(), "task" | "wrap" | "fixture" | "its" | "invoke") || matches!(prev.task_input.as_deref(), Some(TaskInput::Plan(p)) if plan::returns_value(p)))) { "dataTask" }
                         else { "domTask" };
                     if kind == "windowTask" {
                         let mut storage = self.clone();
-                        if let Ok(call) = storage.window_storage() { *self = storage; calls.push(call); window = false; if self.continues_chain() { continue; } break; }
+                        if let Ok(call) = storage.window_storage(env) { *self = storage; calls.push(call); if self.continues_chain() { return Err(self.err("window 存储操作后不支持链式命令")); } break; }
                     }
                     calls.extend(self.then_queue(kind, env)?);
                     window = false;
@@ -2007,7 +2082,7 @@ impl<'a> Cursor<'a> {
                 }
                 if window && env.mode == Mode::Tasks {
                     let mut storage = self.clone();
-                    if let Ok(call) = storage.window_storage() {
+                    if let Ok(call) = storage.window_storage(env) {
                         *self = storage;
                         calls.push(call);
                         if self.continues_chain() { return Err(self.err("window 存储操作后不支持链式命令")); }
@@ -2315,7 +2390,7 @@ fn storage_from_then(body: &str) -> Vec<Call> {
             mode: Mode::Design,
             nested: 0,
             plan_callbacks: Default::default(), command_params: Default::default(),
-        response_literal: false,
+        queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
             route_vars: HashMap::new(),
             bindings: HashMap::new(),
             static_values: HashMap::new(),
@@ -3535,6 +3610,66 @@ mod tests {
     }
 
     #[test]
+    fn v6_storage_and_exception_policy_are_fully_checked_before_execution() {
+        let source = r#"
+            function theme(value) { cy.window().then(w=>{w.localStorage.setItem('theme',JSON.stringify(value))}) }
+            it('storage',()=>{
+                theme({banner:'图片',open:false})
+                theme([1,2])
+                theme(null)
+                const key='session'
+                cy.window().then(w=>w.sessionStorage.setItem(key,'value'))
+                cy.window().then(w=>{w.localStorage.removeItem('theme')})
+                cy.window().then(w=>{w.localStorage.clear()})
+                cy.window().then(w=>{w.sessionStorage.clear()})
+                cy.on('uncaught:exception',()=>false)
+                cy.on('uncaught:exception',err=>{return false})
+            })
+        "#;
+        let cases = super::parse_with_tasks(source).unwrap();
+        let calls: Vec<_> = cases[0].commands.iter().flatten().collect();
+        assert_eq!(calls.len(), 9);
+        let object: serde_json::Value = serde_json::from_str(&calls[0].args[1]).unwrap();
+        assert_eq!(object, serde_json::json!({"banner":"图片","open":false}));
+        assert_eq!(calls[1].args, ["theme", "[1,2]"]);
+        assert_eq!(calls[2].args, ["theme", "null"]);
+        assert_eq!(calls[3].method, "setSessionStorage");
+        assert_eq!(calls[4].args, ["theme"]);
+        assert!(calls[5].args.is_empty());
+        assert_eq!(calls[8].method, "ignorePageException");
+        assert!(super::parse_run(source).is_err());
+        assert!(crate::validate_spec(source).is_err());
+        for body in [
+            "cy.on('uncaught:exception',()=>true)",
+            "cy.on('uncaught:exception',err=>err.name==='SyntaxError')",
+            "cy.on('uncaught:exception',err=>{cy.task('log','error');return false})",
+            "cy.on('uncaught:exception',err=>{return\nfalse})",
+            "cy.on('uncaught:exception',err=>{return/*\n*/false})",
+            "cy.on('window:alert',()=>false)",
+            "cy.on('uncaught:exception',()=>false).visit('/')",
+            "cy.get('main').on('uncaught:exception',()=>false)",
+            "cy.ignorePageException()",
+        ] {
+            let source = format!("it('reject',()=>{{{body}}})");
+            assert!(super::parse_with_tasks(&source).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn v6_returned_helpers_keep_the_return_contract() {
+        let source = "function card(){return cy.get('main')} function rows(){return card().then(c=>{return Array.from(c[0].querySelectorAll('i')).map(n=>n.textContent)})} it('case',()=>{rows().then(v=>{expect(v.length).to.eq(2)})})";
+        assert_eq!(super::parse_with_tasks(source).unwrap().len(), 1);
+        for source in [
+            source.replace("return cy", "cy"),
+            source.replace("return card()", "return\ncard()"),
+            source.replace("return card()", "return card"),
+            source.replace("return card()", "return unknown()"),
+        ] {
+            assert!(super::parse_with_tasks(&source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn resolves_named_static_intercept_responses() {
         let source = r#"
             const captchaStub = {
@@ -4035,7 +4170,7 @@ mod tests {
             mode: super::Mode::Design,
             nested: 0,
             plan_callbacks: Default::default(), command_params: Default::default(),
-        response_literal: false,
+        queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
@@ -4083,7 +4218,7 @@ mod tests {
             mode: super::Mode::Design,
             nested: 0,
             plan_callbacks: Default::default(), command_params: Default::default(),
-        response_literal: false,
+        queue_initials: true, response_literal: false, helper_result: Default::default(), state_sequence: Default::default(),
             route_vars: Default::default(),
             bindings: std::collections::HashMap::new(),
             static_values: std::collections::HashMap::new(),
@@ -4211,3 +4346,5 @@ mod tests {
         parse_spec(&source).expect("home.cy.js 应能解析");
     }
 }
+
+pub(crate) fn plan_returns_value(program:&Value)->bool {plan::returns_value(program)}

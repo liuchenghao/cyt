@@ -225,6 +225,54 @@ fn rust_node_v5_completed_history() {
     assert_eq!(tasks.iter().filter(|t|t["status"] == "passed").count(), 54);
 }
 
+#[test]
+#[ignore = "requires TTT_TASK_PROJECT and the local app with its fixed startup responses"]
+fn rust_node_v6_storage_event_history() {
+    let specs = [13, 23, 28].map(|round| format!("cypress/e2e/home-explore-r{round}.cy.js")).to_vec();
+    let (result, tasks) = run_history(specs);
+    let tests = result["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 25, "{result}");
+    for failure in tests.iter().filter(|t| t["status"] != "passed") {
+        eprintln!("V6 business result: {} / {}: {}", failure["spec"], failure["name"], failure["error"]);
+        assert_eq!(failure["spec"], "cypress/e2e/home-explore-r28.cy.js", "{failure}");
+        let name = failure["name"].as_str().unwrap();
+        let line = if name.contains("CD6 ") { 119 } else if name.contains("CD8 ") { 138 } else { panic!("unexpected failure: {failure}") };
+        let error = failure["error"].as_str().unwrap();
+        assert!(error.contains(&format!("第 {line} 行")) && error.contains("实际为 false，期望 eq true"), "{failure}");
+    }
+    assert_eq!(result["passed"], 23, "{result}");
+    assert_eq!(result["failed"], 2, "{result}");
+    assert_eq!(tasks.iter().filter(|t|t["status"] == "passed").count(), 23);
+    assert_eq!(result["cancelled"], false, "{result}");
+}
+
+#[test]
+#[ignore = "records the unchanged historical project against its local app; audit raw evidence with verify-v6-history.mjs"]
+fn rust_node_v6_full_history() {
+    let root = std::path::PathBuf::from(std::env::var("TTT_TASK_PROJECT").unwrap());
+    let mut specs: Vec<_> = std::fs::read_dir(root.join("cypress/e2e")).unwrap()
+        .map(|entry| entry.unwrap().path()).filter(|path| path.to_string_lossy().ends_with(".cy.js"))
+        .map(|path| path.strip_prefix(&root).unwrap().to_string_lossy().into_owned()).collect();
+    specs.sort();
+    assert_eq!(specs.len(), 50);
+    let (result, _) = run_history(specs);
+    assert!(result.get("interruption").is_none(), "{result}");
+    assert_eq!(result["tests"].as_array().unwrap().len(), 378, "{result}");
+    assert_eq!(result["cancelled"], false, "{result}");
+    println!("V6 full historical summary: passed={} failed={}", result["passed"], result["failed"]);
+}
+
+#[test]
+#[ignore = "records selected original disk specs; requires TTT_TASK_PROJECT and comma-separated TTT_TASK_SPECS"]
+fn rust_node_v6_selected_history() {
+    let specs=std::env::var("TTT_TASK_SPECS").unwrap().split(',').map(str::trim).map(str::to_owned).collect();
+    let (result, _)=run_history(specs);
+    assert!(result.get("interruption").is_none(), "{result}");
+    assert_eq!(result["cancelled"], false, "{result}");
+    assert!(!result["tests"].as_array().unwrap().is_empty());
+    println!("V6 selected historical summary: passed={} failed={}",result["passed"],result["failed"]);
+}
+
 fn run_history(specs: Vec<String>) -> (Value, Vec<Value>) {
     let root = std::env::var("TTT_TASK_PROJECT").unwrap();
     let browser = browsers().into_iter().find(|b| b.name == "chrome").unwrap();
@@ -233,11 +281,12 @@ fn run_history(specs: Vec<String>) -> (Value, Vec<Value>) {
     let state = state();
     let events = state.events.subscribe();
     let result = execute_run(None, &state, request).unwrap();
-    let tasks: Vec<_> = events.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap())
-        .filter(|event| event["command"].as_str().is_some_and(|s| s.starts_with("task "))).collect();
+    let events: Vec<Value> = events.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap()).collect();
+    let tasks: Vec<_> = events.iter()
+        .filter(|event| event["command"].as_str().is_some_and(|s| s.starts_with("task "))).cloned().collect();
     if let Some(file) = std::env::var_os("TTT_TASK_RESULT") {
         let mut output = std::fs::File::create_new(file).unwrap();
-        serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks})).unwrap();
+        serde_json::to_writer_pretty(&mut output, &json!({"summary":result,"tasks":tasks,"events":events})).unwrap();
     }
     (result, tasks)
 }

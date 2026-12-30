@@ -17,3 +17,10 @@ fn changing_certificate_policy_discards_the_held_session() {
     hold.store(browser, true, session());
     assert!(hold.take_for(Path::new("other-browser"), true).is_none());
 }
+
+#[test]
+fn webview_refuses_v6_native_routes_before_registering_them() {
+    let mut session=ChromeSession::from_script(Box::new(|_|panic!("unsupported native routes must never reach the page")),Arc::new(AtomicBool::new(false)),Arc::new(Mutex::new(None)));
+    let error=session.intercept("GET","/x",Some("\u{8}{\"native\":true}"),&[]).unwrap_err();
+    assert!(error.contains("系统 WebView 不支持"),"{error}");
+}

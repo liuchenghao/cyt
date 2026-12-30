@@ -258,13 +258,12 @@ impl Observations {
                 slot, name, flag, ..
             } = input
             {
-                let n = session
-                    .bound_value(*slot)
-                    .map_err(classify)?
-                    .as_u64()
-                    .ok_or_else(|| failed("拦截计数类型无效"))?;
-                obs.counters
-                    .insert(name.clone(), if *flag { json!(n != 0) } else { json!(n) });
+                let value = session.bound_value(*slot).map_err(classify)?;
+                let value = if *flag && value.is_boolean() { value.clone() } else {
+                    let n = value.as_u64().ok_or_else(|| failed("拦截计数类型无效"))?;
+                    if *flag { json!(n != 0) } else { json!(n) }
+                };
+                obs.counters.insert(name.clone(), value);
             }
         }
         Ok(obs)

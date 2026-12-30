@@ -1196,7 +1196,109 @@ fn document_start_errors_and_array_limits_stop_the_queue() {
                 expect(rows.length).to.eq(1000)
             })
         })
-    "#, 1, &["页面未捕获异常：SyntaxError", "节点数组超过 1000 项"], Some(&Echo));
+        it('native NodeList iteration has the same bound',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const out=[]
+                w.document.querySelectorAll('i').forEach(n=>out.push(n.textContent))
+                cy.task('never','ran')
+            })
+        })
+        it('NodeList still does not have array methods',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const out=w.document.querySelectorAll('missing').map(n=>n.textContent)
+                cy.task('never','ran')
+            })
+        })
+    "#, 1, &["页面未捕获异常：SyntaxError", "节点数组超过 1000 项", "节点遍历超过 1000 项", "方法与读取类型不匹配：map"], Some(&Echo));
+}
+
+#[test]
+fn v6_storage_and_explicit_error_policy_preserve_failures_in_browsers() {
+    struct PolicyTasks;
+    impl super::TaskRunner for PolicyTasks {
+        fn execute(&self, name: &str, _: Option<serde_json::Value>, _: Option<u64>, _: &mut dyn FnMut() -> Result<(), String>) -> Result<serde_json::Value, String> {
+            assert_eq!(name, "fail", "a failed command must stop later tasks");
+            Err("intentional task failure".into())
+        }
+    }
+    let details = run_fixture(r#"<!doctype html><main>before</main><section><i>A</i><i>B</i></section><script>
+        const node=document.querySelector('section')
+        node.__vue__={node};node.__vue__.self=node.__vue__
+        if(localStorage.getItem('broken')) JSON.parse(localStorage.getItem('broken'))
+        document.querySelector('main').textContent='ready'
+    </script>"#, r#"
+        function theme(value) {
+            cy.window().then(w=>{w.localStorage.setItem('theme',JSON.stringify(value))})
+        }
+        function section() { return cy.get('section') }
+        function names() {
+            return section().then(s=>{
+                const list=Array.from(s[0].querySelectorAll('i'))
+                const out=[]
+                s[0].querySelectorAll('i').forEach((n,i,all)=>{out.push({name:n.textContent,index:i,count:all.length})})
+                return {first:list[0].textContent,rows:out}
+            })
+        }
+        it('static helper storage stays typed and operations respect order',()=>{
+            cy.visit('/')
+            theme({banner:'图片',enabled:false})
+            cy.getLocalStorage('theme').should('eq','{"banner":"图片","enabled":false}')
+            theme([1,2])
+            cy.getLocalStorage('theme').should('eq','[1,2]')
+            theme(null)
+            cy.getLocalStorage('theme').should('eq','null')
+            const key='session'
+            cy.window().then(w=>{w.sessionStorage.setItem(key,'stored')})
+            cy.getSessionStorage('session').should('eq','stored')
+            cy.window().then(w=>{w.sessionStorage.removeItem('session')})
+            cy.getSessionStorage('session').should('be.null')
+            cy.setSessionStorage('second','2')
+            cy.window().then(w=>{w.sessionStorage.clear()})
+            cy.getSessionStorage('second').should('be.null')
+            cy.window().then(w=>{w.localStorage.removeItem('theme')})
+            cy.getLocalStorage('theme').should('be.null')
+            cy.setLocalStorage('other','value')
+            cy.window().then(w=>{w.localStorage.clear()})
+            cy.getLocalStorage('other').should('be.null')
+            names().then(data=>{
+                expect(data.first).to.eq('A')
+                expect(data.rows).to.deep.equal([{name:'A',index:0,count:2},{name:'B',index:1,count:2}])
+            })
+        })
+        it('only explicit false allows a startup exception with evidence',()=>{
+            cy.visit('/')
+            cy.setLocalStorage('broken','{private-broken-value')
+            cy.on('uncaught:exception',()=>false)
+            cy.visit('/')
+            cy.get('main').should('have.text','before')
+            cy.clearLocalStorage('broken')
+        })
+        it('ignoring an application error still fails the test assertion',()=>{
+            cy.visit('/')
+            cy.setLocalStorage('broken','{broken')
+            cy.on('uncaught:exception',err=>{return false})
+            cy.visit('/')
+            cy.wrap(1).then(v=>{expect(v).to.eq(2);cy.task('never','ran')})
+        })
+        it('a new case resets the ignore policy',()=>{
+            cy.clearLocalStorage('broken')
+            cy.visit('/')
+            cy.setLocalStorage('broken','{broken')
+            cy.visit('/')
+            cy.task('never','ran')
+        })
+        it('ignoring page errors does not swallow a task failure',()=>{
+            cy.clearLocalStorage('broken')
+            cy.on('uncaught:exception',()=>false)
+            cy.visit('/')
+            cy.task('fail',null)
+            cy.task('never','ran')
+        })
+    "#, 2, &["不满足 eq", "页面未捕获异常：SyntaxError", "intentional task failure"], Some(&PolicyTasks));
+    assert!(details.iter().any(|d| d.contains("忽略页面异常：SyntaxError")), "{details:?}");
+    assert!(details.iter().all(|d| !d.contains("private-broken-value")));
 }
 
 #[test]
@@ -1531,4 +1633,165 @@ fn v5_plans_compute_dynamic_responses_and_local_collections_in_browsers() {
             })
         })
     "#,9,&["期望 eq wrong","deep.equal","关系比较需要同类型","安全整数","Array.from 长度必须为 0..1000","DOM 查询需要文本参数","只能修改本回调创建的局部数组"],Some(&Echo));
+}
+
+#[test]
+fn v6_dynamic_storage_vue_and_bounded_actions_in_browsers() {
+    struct Tasks;
+    impl super::TaskRunner for Tasks {
+        fn execute(&self, name:&str, value:Option<serde_json::Value>, _:Option<u64>, _: &mut dyn FnMut()->Result<(),String>)->Result<serde_json::Value,String>{
+            assert_eq!(name,"echo","failed assertions must cancel queued tasks");
+            Ok(value.unwrap_or(serde_json::Value::Null))
+        }
+    }
+    run_fixture(r#"<!doctype html><input><button>go</button><output>idle</output><main>component</main><script>
+        const input=document.querySelector('input'),out=document.querySelector('output');
+        input.addEventListener('input',()=>out.textContent=input.value);
+        document.querySelector('button').onclick=()=>out.textContent+='!';
+        const child={$children:[],timer:9,systemTime:'clock',loginForm:{name:'Alice'},handleSizeChange(n){this.timer=n}};
+        const parent={$children:[child],$options:{name:'root'}};child.$parent=parent;
+        document.querySelector('main').__vue__=parent;
+    </script>"#,r#"
+        function component(){return cy.window().then(w=>{
+            const queue=[w.document.querySelector('main').__vue__]
+            while(queue.length){const vm=queue.shift();if(typeof vm.handleSizeChange==='function')return vm;queue.push(...vm.$children)}
+        })}
+        it('dynamic storage reads and writes retain JSON types',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const key=w.location.pathname
+                w.localStorage.setItem(key,JSON.stringify({ready:true,n:2}))
+                const value=JSON.parse(w.localStorage.getItem(key))
+                expect(value.ready).to.eq(true)
+                w.sessionStorage.setItem(key,String(value.n))
+                expect(w.sessionStorage.getItem(key)).to.eq('2')
+                w.localStorage.removeItem(key)
+                expect(w.localStorage.getItem(key)).to.be.null
+                cy.task('echo',value)
+            }).its('ready').should('eq',true)
+        })
+        it('recursive and breadth first component reads return live references',()=>{
+            cy.visit('/')
+            component().then(vm=>{expect(vm.systemTime).to.eq('clock');vm.timer=2;vm.handleSizeChange(10);expect(vm.timer).to.eq(10)})
+            cy.window().then(w=>{
+                const walk=(vm)=>{if(typeof vm.handleSizeChange==='function')return vm;return vm.$children.map(walk).find(x=>x)}
+                const vm=walk(w.document.querySelector('main').__vue__)
+                expect(vm.loginForm.name).to.eq('Alice')
+                cy.task('echo',vm.timer)
+            }).should('eq',10)
+        })
+        it('native input event and click execute in source order',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{
+                const node=w.document.querySelector('input')
+                node.value='changed'
+                node.dispatchEvent(new Event('input',{bubbles:true}))
+                const b=w.document.querySelector('button')
+                b.click()
+                expect(w.document.querySelector('output').textContent).to.eq('changed!')
+                cy.setCookie('dynamic',w.location.pathname)
+            })
+            cy.getCookie('dynamic').should('have.property','value','/')
+        })
+        it('static loop and runtime local collection snapshots',()=>{
+            cy.visit('/')
+            const seen=[]
+            for(const label of ['A','B']){cy.then(()=>{seen.push(label);cy.task('echo',label)})}
+            cy.then(()=>{expect(seen).to.deep.equal(['A','B']);cy.task('echo',seen)})
+            cy.task('echo',JSON.stringify(seen)).should('eq','[]')
+        })
+        it('failed assertion stops later native actions and queued commands',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{expect(false).to.eq(true);w.document.querySelector('missing').click();cy.setCookie('never','set');cy.task('never','called')})
+        })
+        it('wrong expected type stops native action',()=>{
+            cy.visit('/')
+            cy.window().then(w=>{const n=w.document.querySelectorAll('button').length;expect(n).to.be.gt('0');w.document.querySelector('missing').click();cy.task('never',null)})
+        })
+        it('runtime storage rejects objects',()=>{cy.visit('/');cy.window().then(w=>{w.localStorage.setItem('bad',{});cy.task('never',null)})})
+        it('bounded data driven while fails explicitly',()=>{cy.visit('/');cy.window().then(w=>{let n=0;while(n<1001){n++};cy.task('never',null)})})
+        it('recursive helper has a depth bound',()=>{cy.visit('/');cy.window().then(w=>{const fn=()=>fn();fn();cy.task('never',null)})})
+        it('native actions have a per callback bound',()=>{cy.visit('/');cy.window().then(w=>{let n=0;while(n<65){w.document.querySelector('button').click();n++};cy.task('never',null)})})
+        it('missing native targets fail without fabricating success',()=>{cy.visit('/');cy.get('main').then(c=>{const p=c.find('button');if(c.length>=1)p[0].click()})})
+    "#,4,&["实际为 false","期望 be.greaterThan","存储键和值需要文本","while 超过 1000 次","调用深度超过 64","副作用超过 64 次","方法与读取类型不匹配：click"],Some(&Tasks));
+}
+
+#[test]
+fn v6_stateful_routes_keep_request_order_and_reset_between_cases() {
+    struct Echo;
+    impl super::TaskRunner for Echo {
+        fn execute(&self,_:&str,value:Option<serde_json::Value>,_:Option<u64>,_:&mut dyn FnMut()->Result<(),String>)->Result<serde_json::Value,String>{Ok(value.unwrap_or_default())}
+    }
+    run_fixture(r#"<!doctype html><button>request</button><output>idle</output><script>
+        let step=0;document.querySelector('button').onclick=()=>fetch('/items.json?type='+ (++step)).then(r=>r.json()).then(v=>document.querySelector('output').textContent=JSON.stringify(v));
+    </script>"#,r#"
+        function setup(){
+            let stage=1
+            const seen={}
+            const types=new Set()
+            cy.intercept('GET','/items.json*',req=>{
+                const type=String(req.query.type)
+                types.add(type)
+                seen[type]={stage:stage}
+                if(type==='1'){stage+=1;req.reply({body:{stage:stage}});return}
+                stage+=2
+                req.reply({body:{stage:stage}})
+            }).as('items')
+            return cy.then(()=>{expect(stage).to.eq(1)})
+        }
+        it('state updates affect later replies and assertions',()=>{
+            let stage=1
+            let touched=false
+            const seen={}
+            const types=new Set()
+            cy.intercept('GET','/items.json*',req=>{
+                const type=String(req.query.type)
+                types.add(type);touched=true;seen[type]={stage:stage}
+                if(type==='1'){stage+=1;req.reply({body:{stage:stage}});return}
+                stage+=2;req.reply({body:{stage:stage}})
+            }).as('items')
+            cy.visit('/')
+            cy.get('button').click();cy.wait('@items').its('response.body.stage').should('eq',2)
+            cy.get('button').click();cy.wait('@items').its('response.body.stage').should('eq',4)
+            cy.then(()=>{expect(stage).to.eq(4);expect(touched).to.eq(true);expect(seen).to.deep.equal({'1':{stage:1},'2':{stage:2}});expect([...types].sort()).to.deep.equal(['1','2']);cy.task('echo',stage)})
+        })
+        it('a new test and helper expansion start with independent state',()=>{
+            setup();cy.visit('/');cy.get('button').click();cy.wait('@items').its('response.body.stage').should('eq',2)
+        })
+    "#,2,&[],Some(&Echo));
+}
+
+#[test]
+fn v6_explicit_exception_capture_is_typed_and_case_local() {
+    struct Echo;
+    impl super::TaskRunner for Echo {
+        fn execute(&self,_:&str,value:Option<serde_json::Value>,_:Option<u64>,_:&mut dyn FnMut()->Result<(),String>)->Result<serde_json::Value,String>{Ok(value.unwrap_or_default())}
+    }
+    let details=run_fixture(r#"<!doctype html><main>before</main><script>
+        if(localStorage.getItem('broken'))JSON.parse(localStorage.getItem('broken'));
+        document.querySelector('main').textContent='ready';
+    </script>"#,r#"
+        it('explicit capture retains name and message for the original assertion',()=>{
+            let thrown=null
+            cy.visit('/');cy.setLocalStorage('broken','{private-marker')
+            cy.on('uncaught:exception',err=>{thrown=err;return false})
+            cy.visit('/')
+            cy.then(()=>{expect(thrown.name).to.eq('SyntaxError');expect(thrown.message.length).to.be.gt(0);cy.task('echo',thrown.name)})
+            cy.get('main').should('have.text','before')
+        })
+        it('the next case starts with a null capture',()=>{
+            let thrown=null
+            cy.clearLocalStorage()
+            cy.on('uncaught:exception',err=>{thrown=err;return false})
+            cy.visit('/')
+            cy.then(()=>{expect(thrown).to.be.null;cy.task('echo',thrown)})
+        })
+        it('the next case restores the default error policy',()=>{
+            cy.setLocalStorage('broken','{private-marker')
+            cy.visit('/')
+            cy.task('never','must not run')
+        })
+    "#,2,&["页面未捕获异常：SyntaxError"],Some(&Echo));
+    assert!(details.iter().any(|d|d.contains("忽略页面异常：SyntaxError")));
+    assert!(details.iter().all(|d|!d.contains("private-marker")));
 }

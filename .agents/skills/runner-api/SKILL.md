@@ -69,7 +69,18 @@ V5 已补齐可信磁盘规格的受限计算计划；本段扩展前面各批�
 - 响应支持 `const page=Number(req.query.current)`、安全整数算术及 `Array.from({length:动态整数},(_,i)=>Row(...))`。Number 仅接受可得安全整数的十进制标量，空串为 0；拒绝十六进制、无穷、非整数、不安全整数和零除结果。长度必须在 0..1000，结果最多 1 MiB。动态响应仅纯 const、标量转换、长度映射工厂、trim/includes、条件表达式和最终 `req.reply({body,statusCode?,delay?})`；不支持 JSON.stringify、状态写入或分支后的更新。状态码 200..599，delay 0..300000 毫秒；fetch/XHR 与原生资源都执行延迟。
 - 请求对象投影允许末级字段 `req.query.name || ''` 的空串回退；仅支持这一固定采集形态，不能推断支持任意采集算术。文本可用固定的 `/^\d{4}-/.test(text)` 筛选日期前缀和既有空白归一化，不支持通用正则执行。
 
-V6 仍负责动态存储、事件、Vue 实例、状态化响应和混合 DOM 写入。兼容率只统计整份预检，不等于业务通过率；日志记录不替代终态断言。手动回归使用 manual 模式，不新增轮次、探索记录或自动生成用例。
+V6 完成范围（可信磁盘 Rust + Node）。本段扩展前述 V5 的只读、静态存储和单次点击限制；不改变默认 Rust、会话覆盖和生成草案的公共 API。先完整编译所有分支为固定 AST，再由固定解释器执行；不会 eval 原脚本或开放任意方法调用。整份预检通过仅证明结构可执行，类型、前置、断言和终态仍须实跑核验。
+
+- 存储：在 `window().then` 中支持 localStorage / sessionStorage 的 getItem、setItem、removeItem、clear，键和值运行时必须为文本，可来自已允许的读取与计算；支持受限 JSON.parse / stringify、startsWith。可与同步断言和允许的动作同块执行。只有命令实际执行时才读写当前源；坏 JSON、缺失中间字段、错误类型和大小超限均失败。应用启动可能覆盖存储前置，必须核对实际终态。
+- Vue：只读节点 `__vue__`、`$children`、`$parent`、`$options.name`，以及 `systemTime/loading/disabled/timer/username/loginForm/codeForm`；store 仅 `state.form.backRoute`。可检查 isEnd / handleSizeChange 的函数存在性，仅能调用 handleSizeChange(1..1000)；仅 timer 可写，值为 0..300000 安全整数。框架实例仅作为本例受限活引用返回到后续 then；导航后引用失效会报错，不序列化为 JSON。不开放任意组件方法、字段或 store mutation。
+- 控制流与动作：局部 let、数组 shift/spread、数据条件 while（每循环最多 1000 次）、局部纯递归箭头（调用最多 64 层）；顶层静态标量数组 for-of 按源码展开。HTMLElement.click、HTMLInputElement.value 文本写入、new Event('input'/'change',{bubbles:true}) 与 input.dispatchEvent 使用原页面节点；每回调最多 64 次副作用。纯辅助函数、谓词和遍历内禁止页面副作用，包含 return 表达式中隐藏的动作。原生点击成功只说明已调用，不保证真实用户可操作或导航成功，须保留业务终态断言。历史规格可调用应用原有 window.__rsaEncrypt(text) 加密钩子；钩子缺失或不返回文本即失败，不实现加密算法，也不开放其他 window 函数。
+- 排队语义：同块同步 expect 全部通过后，才派发已准备的 cy.task 和动态 setCookie，按源码顺序执行且失败取消后续命令。动态 Cookie 值必须为文本。页面动作按原源码先后执行；断言前已经发生的页面动作不回滚。should / and 继续只读重试。顶层任务参数读取队列构建时的状态初值；请求回调和独立 then 读取执行时的值，初值日志不能作为命中证据。
+- 状态响应：已有 intercept 的请求回调可按允许的 query/body 和局部分支更新计数、布尔、直接动态对象键、push 历史或 Set.add，并据此构造响应。每条可达路径必须恰好一次 req.reply；变量只能绑定一个路由。按请求开始顺序处理，同请求校验完整响应及全部状态后才原子提交；失败不提交部分状态。数字保持安全整数、布尔/对象/数组保持声明类型。历史、Set 和对象最多 64 项（Set 满后重复成员允许）；状态及响应分别最多 1 MiB。测试与尝试重建状态，辅助函数多次调用不会共享错误状态槽。先消费 wait 不会清掉历史。
+- 浏览器：状态响应使用原生网络拦截；Chrome 覆盖 GET 与可同步读取的 POST 文本/JSON。Firefox 已验证 GET，无法同步读取的 POST 请求体会明确失败，不推断支持。系统 WebView 在注册状态响应前明确拒绝。普通静态路由仍按原有浏览器能力执行。跨浏览器不兼容不得静默降级为真实请求。
+- 异常：仅兼容原脚本显式 cy.on('uncaught:exception',()=>false)、单参数箭头无条件 return false，或 `{thrown=err;return false}`。捕获变量须独立、未绑定的 `let thrown=null`；仅保存 name/message，消息最多 1 MiB。默认报告只记类型，显式捕获才向脚本提供消息。忽略详情保留类型，不自动打印消息；每用例、每尝试重置策略和捕获状态。其他事件、条件策略和任意回调仍不支持。断言、任务和上限错误仍失败，不得自动添加忽略策略掩盖应用异常。
+- 上限：沿用每块 128 条语句、表达式/分支 32 层、辅助展开 6 层、排队 64 条、解释器 20000 步、数组 1000 项与结果 1 MiB；增加的循环、递归、动作上限另行计数，触顶报错而非截断或记成功。
+
+V6 对当前首页/登录 50 份、378 条原始样本完成整份预检；这是样本结构兼容率，不是 Cypress API 覆盖率或业务通过率。V7 处理更多真实项目、跨浏览器/系统 WebView 差异和稳定重放证据；任意 JavaScript、通用 Vue/事件/插件运行时继续使用官方 Cypress。手动回归使用 manual 模式，不新增轮次、探索记录或自动生成用例；日志观察项不替代终态断言。
 
 每条 `cy` 链从 `none` 开始。按 `from` 检查前置对象，按 `yields` 推进，`same` 保留对象。`args` 是位置参数，`min` 缺省时全部必填，`options` 只能作为末尾对象。断言表中数值是断言名之后的参数数量；先按对象查，再查特殊限制。未指定浏览器时只生成通用能力。
 

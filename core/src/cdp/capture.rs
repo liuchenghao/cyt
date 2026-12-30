@@ -189,6 +189,8 @@ fn request_body(body: Option<&str>) -> Result<Value, &'static str> {
 
 impl ChromeSession {
     pub(crate) fn bound_value(&self, slot: usize) -> Result<&Value, String> {
+        if let Some(capture)=self.routes.iter().rev().flat_map(|r|&r.bindings).find(|c|c.binding.slot==slot){return capture.captured.as_ref().map_err(|e|e.to_string())}
+        if let Some(value)=self.plan_values.get(&slot){return Ok(value)}
         let capture = self
             .routes
             .iter()
@@ -210,7 +212,7 @@ mod tests {
     fn capture_for(expression: &str) -> Capture {
         let source = format!("it('capture',()=>{{const seen=[];cy.intercept('POST','/items',req=>{{seen.push({expression});req.reply({{body:1}})}})}})");
         let tests = crate::spec::parse_with_tasks(&source).unwrap();
-        Capture::new(&tests[0].commands[0][0].route[0])
+        Capture::new(tests[0].commands.iter().flatten().find_map(|call|call.route.first()).expect("legacy projection binding"))
     }
 
     #[test]

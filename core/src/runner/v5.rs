@@ -18,7 +18,7 @@ pub(super) fn prepare(
             .as_u64()
             .ok_or_else(|| StepError::Failed("V5 绑定无效".into()))? as usize;
         let mut v = session.bound_value(slot).map_err(classify)?.clone();
-        if binding["flag"] == true {
+        if binding["flag"] == true && !v.is_boolean() {
             v = json!(v.as_u64().unwrap_or(0) != 0)
         }
         captured.insert(binding["name"].as_str().unwrap_or("").into(), v);
@@ -158,6 +158,7 @@ pub(super) fn prepare(
             }
             _ => judge_data("V5 读取", actual.as_ref(), op, &text, false, &wanted),
         };
+        let result = result.and_then(|()| if check["passed"] == true { Ok(()) } else { Err("断言类型或结构不受支持".into()) });
         if let Err(reason) = result {
             let line = check["line"]
                 .as_u64()
@@ -181,7 +182,11 @@ pub(super) fn prepare(
         }
         args.push(arg["value"].clone())
     }
+    if let Some(updates)=output["updates"].as_object(){
+        for binding in program["bindings"].as_array().unwrap(){if binding["writable"]==true{if let Some(value)=updates.get(binding["name"].as_str().unwrap()){session.init_plan_value(binding["slot"].as_u64().unwrap() as usize,value.clone())}}}
+    }
     if output["returned"] == true {
+        if !output["reference"].is_null(){*subject=Some(Subject::PlanReference(output["reference"].clone()));return Ok(args)}
         if output["result"]["node"] == true
             || output["result"]["missing"]
                 .as_array()

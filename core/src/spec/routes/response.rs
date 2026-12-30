@@ -246,6 +246,14 @@ impl Cursor<'_> {
     }
 
     pub(in crate::spec) fn task_route(&mut self, env: &Env) -> Result<(Option<String>, Vec<RouteBinding>), String> {
+        let local = Env { queue_initials: false, ..env.clone() };
+        let result = self.task_route_runtime(&local);
+        if result.is_ok() {
+            for (name,var) in &local.route_vars { env.route_vars[name].bound.set(var.bound.get()); }
+        }
+        result
+    }
+    fn task_route_runtime(&mut self,env:&Env)->Result<(Option<String>,Vec<RouteBinding>),String> {
         let saved: Vec<_> = env.route_vars.values().map(|v| (v, v.bound.get())).collect();
         let mut normal = self.clone();
         match normal.simple_task_route(env) {
@@ -255,7 +263,14 @@ impl Cursor<'_> {
                 let mut plan = self.clone();
                 match plan.plan_task_route(env) {
                     Ok(result) => { *self = plan; Ok(result) }
-                    Err(_) => { for (v, prior) in saved { v.bound.set(prior); } Err(original) }
+                    Err(_) => {
+                        for (v,prior) in &saved {v.bound.set(*prior)}
+                        let mut general=self.clone();
+                        match general.v6_route(env){
+                            Ok(program)=>{*self=general;Ok((Some(format!("\u{8}{program}")),vec![]))},
+                            Err(error)=>{if std::env::var_os("TTT_PLAN_TRACE").is_some(){eprintln!("route error: {error}")};for (v,prior) in saved{v.bound.set(prior)};Err(original)}
+                        }
+                    }
                 }
             }
         }

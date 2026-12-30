@@ -80,13 +80,24 @@ pub(super) fn exec_chain(
                         prepared.extend(values.into_iter().rev());
                     })
             }
+            Some(crate::spec::TaskInput::PreparedCookie) => {
+                let value = prepared.pop().ok_or_else(||StepError::Failed("缺少排队 Cookie 参数".into()))?;
+                let value = value.as_str().ok_or_else(||StepError::Failed("Cookie 值需要文本".into()))?;
+                let mut dynamic = call.clone(); dynamic.task_input=None; dynamic.args[1]=value.into();
+                apply_call(session,base_url,&dynamic,&mut subject,stop,defer_exist,budget,context)
+            }
             Some(crate::spec::TaskInput::Prepared) => {
                 let arg = prepared.pop().ok_or_else(|| StepError::Failed("缺少排队的 task 参数".into()))?;
                 dispatch_task(session, call, &mut subject, stop, context, Some(arg))
             }
             _ => apply_call(session, base_url, call, &mut subject, stop, defer_exist, budget, context),
         };
-        match result.and_then(|_| session.check_page_error().map_err(|e| match classify(e) {
+        match result.and_then(|_| session.check_page_error().map(|ignored| {
+            if let Some(ignored) = ignored {
+                if !detail.is_empty() { detail.push('\n'); }
+                detail.push_str(&ignored);
+            }
+        }).map_err(|e| match classify(e) {
             StepError::Failed(message) => StepError::Failed(call.at_line(message)),
             other => other,
         })) {
@@ -226,6 +237,8 @@ pub(super) fn apply_call(
                 session.alias_last(&call.args[0]).map_err(classify)
             }
         }
+        "initState" => {session.init_plan_value(call.args[0].parse().map_err(|_|classify("状态槽无效".into()))?,serde_json::from_str(&call.args[1]).map_err(|_|classify("状态初值无效".into()))?);Ok(())},
+        "ignorePageException" => session.ignore_page_exception(call.args.first().map(|s|s.parse::<usize>().unwrap())).map_err(|e| classify(call.at_line(e))),
         "clearCookies" => session.clear_cookies().map_err(classify),
         "clearCookie" => session.clear_cookie(&call.args[0]).map_err(classify),
         "getCookies" => {
@@ -249,7 +262,7 @@ pub(super) fn apply_call(
             } else {
                 expr
             };
-            let value = session.page_eval(&expr).map_err(classify)?;
+            let value = session.page_eval(&expr).map_err(|e| classify(call.at_line(e)))?;
             *subject = call.method.starts_with("get").then(|| Subject::Data { path: store.into(), value: Some(value) });
             Ok(())
         }

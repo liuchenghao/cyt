@@ -8,6 +8,9 @@ impl Cursor<'_> {
         kind: &str,
         env: &Env,
     ) -> Result<Vec<Call>, String> {
+        let local = Env { queue_initials: false, ..env.clone() };
+        let env = &local;
+        if kind == "cookieTask" { return self.v5_then(kind,env); }
         if kind == "countTask" || (kind == "windowTask" && self.empty_arrow()) {
             let mut read = self.clone();
             if let Ok(call) = read.assertion_callback("routeCheck", env) {
@@ -39,7 +42,7 @@ impl Cursor<'_> {
                         *self = plan;
                         Ok(calls)
                     }
-                    Err(_) => Err(original),
+                    Err(error) => { if std::env::var_os("TTT_PLAN_TRACE").is_some(){eprintln!("plan error: {error}")}; Err(original) },
                 };
             }
         };
@@ -176,7 +179,10 @@ mod tests {
     fn nested_work_must_be_complete_and_explicitly_enabled() {
         let source =
             |body: &str| format!("it('case',()=>{{cy.get('article').then(c=>{{{body}}})}})");
+        // V6 checks missing targets at runtime, without replaying actions.
         for valid in [
+            "const p=c.find('li'); if(p.length>=1)p[1].click()",
+            "const p=c.find('li'); const q=c.find('button'); if(p.length>=1) q[0].click()",
             "const p=c.find('li'); if (p.length>=2) p[1].click()",
             "const b=c[0].querySelector('button'); if(b)b.click()",
             "cy.task('a','n='+c.length); cy.get('article').first().click(); return cy.task('b','n='+c.length)",
@@ -187,11 +193,10 @@ mod tests {
             assert!(parse_proposal(&script).is_err());
         }
         for invalid in [
-            "const b=c[0].querySelector('button'); if(b) b.click(); unknown()",
-            "const p=c.find('li'); if(p.length>=1)p[1].click()",
-            "const p=c.find('li'); const q=c.find('button'); if(p.length>=1) q[0].click()",
-            "const b=c[0].querySelector('button'); if(b) {b.click(); other()}",
             "const b=c[0].querySelector('button'); if(b) b.click(); else b.click()",
+
+            "const b=c[0].querySelector('button'); if(b) b.click(); unknown()",
+            "const b=c[0].querySelector('button'); if(b) {b.click(); other()}",
             "cy.task('a','n='+c.length); cy.task('b',foo())",
             "cy.task('a','n='+c.length); return 1",
             "cy.task('a','n='+c.length); return\ncy.task('b',false)",
