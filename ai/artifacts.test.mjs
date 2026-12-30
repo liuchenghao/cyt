@@ -3,7 +3,9 @@ import { test } from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { unzipSync, strFromU8 } from 'fflate'
+import { PNG } from 'pngjs'
+import { DOMParser } from '@xmldom/xmldom'
 import { GeneratedProjectStore } from './projects.mjs'
 import { buildSavedDocuments, loadSavedProject } from './saved-project-documents.mjs'
 import { artifactBytes } from './project-artifacts.mjs'
@@ -13,6 +15,10 @@ const source="describe('home',()=>{beforeEach(()=>{cy.visit('/')});it('标题',(
 const design=[{path:spec,cases:[{title:'home / 标题',phases:[{name:'beforeEach',steps:['visit "/"']},{name:'test',steps:['get "h1"','should "have.text", "Home"']}]}]}]
 function directory(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'cypress-artifacts-test-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return root}
 function draft(store){return store.add(JSON.stringify({projectName:'首页项目',summary:'接口 secret-key',files:[{path:spec,content:source}]}),{baseUrl:'https://example.test/?auth=secret-key',source:'link'})}
+function validateXml(bytes) {
+  const document=new DOMParser({onError:level=>{throw new Error(`Invalid XML: ${level}`)}}).parseFromString(strFromU8(bytes),'application/xml')
+  assert.ok(document.documentElement)
+}
 
 test('parsed project artifacts contain case docs, real PNG and a two-sheet readable XMind; saving includes them', t=>{
   const root=directory(t)
@@ -28,20 +34,24 @@ test('parsed project artifacts contain case docs, real PNG and a two-sheet reada
   const saved=store.save({projectId:project.projectId,destination:root,projectName:'saved'})
   assert.equal(fs.readFileSync(path.join(saved.projectPath,spec),'utf8'),source)
   for(const file of built.artifacts)assert.deepEqual(fs.readFileSync(path.join(saved.projectPath,file.path)),artifactBytes(file))
-  const result=JSON.parse(execFileSync('python3',['-c',`import json,zipfile,sys,xml.etree.ElementTree as ET
-from PIL import Image
-p=Image.open(sys.argv[1]); z=zipfile.ZipFile(sys.argv[2]); content=json.loads(z.read('content.json')); ET.fromstring(z.read('content.xml'))
-print(json.dumps({'width':p.width,'height':p.height,'colors':len(p.getcolors(p.width*p.height)),'sheets':[s['title'] for s in content],'files':z.namelist()}))`,path.join(saved.projectPath,'docs/项目流程.png'),path.join(saved.projectPath,'docs/业务流程与测试点.xmind')],{encoding:'utf8'}))
-  assert.equal(result.width,1800)
-  assert.ok(result.height>=320&&result.colors>3)
-  assert.deepEqual(result.sheets,['操作流程','测试用例'])
-  for(const name of ['content.json','content.xml','metadata.json','manifest.json','meta.xml','META-INF/manifest.xml'])assert.ok(result.files.includes(name))
+  const png=PNG.sync.read(fs.readFileSync(path.join(saved.projectPath,'docs/项目流程.png')))
+  const archive=unzipSync(fs.readFileSync(path.join(saved.projectPath,'docs/业务流程与测试点.xmind')))
+  validateXml(archive['content.xml'])
+  validateXml(archive['meta.xml'])
+  validateXml(archive['META-INF/manifest.xml'])
+  assert.equal(png.width,1800)
+  assert.ok(png.height>=320)
+  const colors=new Set()
+  for(let i=0;i<png.data.length;i+=4)colors.add(png.data.readUInt32BE(i))
+  assert.ok(colors.size>3)
+  assert.deepEqual(JSON.parse(strFromU8(archive['content.json'])).map(sheet=>sheet.title),['操作流程','测试用例'])
+  for(const name of ['content.json','content.xml','metadata.json','manifest.json','meta.xml','META-INF/manifest.xml'])assert.ok(archive[name])
   const manifest=JSON.parse(fs.readFileSync(path.join(saved.projectPath,'.ttt-project.json')))
   assert.ok(manifest.files.includes('docs/项目流程.png'))
   assert.equal(manifest.artifacts,undefined,'manifest must not embed binary payloads')
 })
 
-test('PNG/XMind renderer reads JSON as UTF-8 even when Windows stdin uses a legacy code page',()=>{
+test('Node PNG/XMind renderer preserves Chinese without a Python runtime',()=>{
   const previous=process.env.PYTHONIOENCODING
   const store=new GeneratedProjectStore(),project=draft(store)
   try {
@@ -68,7 +78,7 @@ test('documents retain chain scope and supported options, and XMind XML escapes 
   assert.match(markdown,/force: true, timeout: 123 ms/)
   assert.equal(markdown.includes('\ufffe'),false)
   const saved=store.save({projectId:project.projectId,destination:root,projectName:'xml'})
-  execFileSync('python3',['-c',"import zipfile,xml.etree.ElementTree as ET,sys; ET.fromstring(zipfile.ZipFile(sys.argv[1]).read('content.xml'))",path.join(saved.projectPath,'docs/业务流程与测试点.xmind')])
+  validateXml(unzipSync(fs.readFileSync(path.join(saved.projectPath,'docs/业务流程与测试点.xmind')))['content.xml'])
 })
 
 test('edited revisions discard stale artifacts and reject partial or mismatched design data',()=>{

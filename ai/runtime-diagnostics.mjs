@@ -23,7 +23,7 @@ export function missingRuntimeModule(text) {
 export function diagnosticEnvironment(home) {
   return {PATH:process.platform==='win32'?path.join(process.env.SystemRoot || 'C:\\Windows','System32'):'/usr/bin:/bin',
     SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR,TEMP:home,TMP:home,HOME:home,USERPROFILE:home,
-    TTT_AI_HOME:path.join(home,'private'),TTT_PACKAGED:'1',PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1'}
+    TTT_AI_HOME:path.join(home,'private'),TTT_PACKAGED:'1'}
 }
 
 // Keep stdin open until settings and logs have replied; spawnSync/EOF does not test the desktop lifecycle.

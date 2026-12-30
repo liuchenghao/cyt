@@ -1,32 +1,33 @@
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { tttSummary } from './ttt-report.mjs'
+import { cypressStatus, findCypress, nodeEnvironment } from './cypress-runtime.mjs'
+import { redactReportText } from './report-format.mjs'
+
+// Preserve startup diagnostics when Cypress exits before producing its JSON result.
+let diagnostics=''
+for (const stream of [process.stdout,process.stderr]) {
+  const write=stream.write.bind(stream)
+  stream.write=(chunk,...args)=>{diagnostics=(diagnostics+String(chunk)).slice(-8000);return write(chunk,...args)}
+}
+function interruption(message) {
+  const original=String(message || '官方 Cypress 未返回可用的规格执行结果。')
+  const detail=diagnostics.replace(/\x1b\[[0-9;]*m/g,'').trim()
+  return redactReportText(original+(/Could not find Cypress test run results|未返回可用/.test(original)&&detail?`\nCypress 启动信息：\n${detail}`:'')).slice(0,16000)
+}
 
 // Separate from the AI service and Rust + Node task host. Only official runs load Cypress specs as JS.
 function installedCypress(project) {
   const require = createRequire(path.join(project, 'package.json'))
-  const explicit = process.env.TTT_CYPRESS_MODULE
-  const bins = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
-  const roots = [path.resolve(path.dirname(process.execPath), '../lib/node_modules')]
-  if (process.env.APPDATA) roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules'))
-  for (const bin of bins) {
-    roots.push(path.join(bin, 'node_modules'), path.resolve(bin, '../lib/node_modules'))
-    try { roots.push(path.dirname(path.dirname(path.dirname(realpathSync(path.join(bin, 'cypress')))))) } catch {}
-  }
-  let manifest
-  try { manifest = require.resolve(explicit ? path.resolve(project, explicit, 'package.json') : 'cypress/package.json') } catch {
-    if (!explicit) {
-      for (const root of roots) {
-        try { manifest = require.resolve(path.join(root, 'cypress', 'package.json')); break } catch {}
-      }
-    }
-  }
-  if (!manifest) throw new Error('找不到已安装的 Cypress npm 包。请使用项目的 Cypress 依赖，或将 TTT_CYPRESS_MODULE 指向本机 Cypress 包目录。')
-  const folder = path.dirname(realpathSync(manifest))
+  const status=cypressStatus(project)
+  if(!status.ready) throw new Error(status.message)
+  const {folder} = findCypress(project)
   // Cypress's own child loads cypress.config.*. Make the same package available
   // there when the project uses require('cypress') and only a global install exists.
   process.env.NODE_PATH = [path.dirname(folder), process.env.NODE_PATH].filter(Boolean).join(path.delimiter)
+  Object.assign(process.env,nodeEnvironment())
+  delete process.env.ELECTRON_RUN_AS_NODE
   return require(folder)
 }
 
@@ -42,7 +43,7 @@ async function run(request) {
     config: { ...(baseUrl ? {baseUrl} : {}), trashAssetsBeforeRuns: false },
   })
   if (!Array.isArray(result?.runs)) {
-    return { interruption: result?.message || '官方 Cypress 未返回可用的规格执行结果。' }
+    return { interruption: interruption(result?.message) }
   }
   const executed = new Set(result.runs.map(run => run.spec?.relative?.replaceAll('\\', '/')))
   const missing = specs.filter(spec => !executed.has(spec))
@@ -63,5 +64,5 @@ async function run(request) {
 
 let reply
 try { reply = await run(JSON.parse(readFileSync(0, 'utf8'))) }
-catch (error) { reply = { interruption: String(error?.message || error).slice(0, 16000) } }
+catch (error) { reply = { interruption: interruption(error?.message || error) } }
 writeFileSync(process.argv[2], JSON.stringify(reply), {flag:'wx', mode:0o600})

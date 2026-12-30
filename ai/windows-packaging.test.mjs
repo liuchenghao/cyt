@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { parse } from 'yaml'
-import { windowsPythonFiles, prepareWindows } from '../scripts/prepare-windows.mjs'
+import { prepareWindows } from '../scripts/prepare-windows.mjs'
 import { runtimePackages } from '../scripts/runtime-resources.mjs'
 
 const json=relative=>JSON.parse(fs.readFileSync(new URL(relative,import.meta.url),'utf8'))
@@ -20,8 +20,7 @@ test('Windows configuration selects native preparation, NSIS, ICO and current-us
   const icon=fs.readFileSync(new URL('../src-tauri/icons/icon.ico',import.meta.url))
   assert.equal(icon.readUInt16LE(0),0);assert.equal(icon.readUInt16LE(2),1);assert.ok(icon.readUInt16LE(4)>0)
 })
-test('Windows preparation never copies an arbitrary Python environment or macOS npm development packages',()=>{
-  assert.deepEqual(windowsPythonFiles(['python.exe','pythonw.exe','python311.dll','python3.dll','vcruntime140.dll','vcruntime140_1.dll','Lib','DLLs','LICENSE.txt','Scripts','env','user-feedback','pyvenv.cfg','secret.env','python.app']),['python.exe','pythonw.exe','python311.dll','python3.dll','vcruntime140.dll','vcruntime140_1.dll','Lib','DLLs','LICENSE.txt'])
+test('Windows preparation needs only native Node and excludes development packages',()=>{
   assert.deepEqual(runtimePackages({packages:{'':{},'node_modules/sdk':{},'node_modules/test-runner':{dev:true},'local/private':{}}}),['node_modules/sdk'])
   if(process.platform!=='win32')assert.throws(prepareWindows,/Windows x64/)
 })

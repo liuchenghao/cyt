@@ -81,7 +81,7 @@ try {
   await call('ai_operation_record',{action:'ai_adjust',status:'completed',summary:'password="private words" windows-local-test-key'})
   const logs=await call('ai_operation_list',{page:1,pageSize:20});assert.ok(logs.total>0);assert.equal(JSON.stringify(logs).includes('private words'),false);assert.equal(JSON.stringify(logs).includes('windows-local-test-key'),false)
   assert.equal(requests,1,'exactly one local mock SDK request')
-  console.log('PASS: relocated Windows EXE, bundled Node/Python, WebView2 probe/route replacement/2 passing tests, real reports, SDK and PNG/XMind; original specs unchanged')
+  console.log('PASS: relocated Windows EXE, bundled Node, WebView2 probe/route replacement/2 passing tests, real reports, SDK and PNG/XMind; original specs unchanged')
 }catch(error){console.error(output);throw error}
 finally{
   if(child&&child.exitCode===null){child.kill();await Promise.race([new Promise(resolve=>child.once('exit',resolve)),delay(3000)])}

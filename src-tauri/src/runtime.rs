@@ -45,10 +45,7 @@ fn node_command_in(root: &Path, script: &str) -> Command {
 fn ai_command_in(root: PathBuf) -> Command {
     let mut command = node_command_in(&root, "ai/service.mjs");
     if !cfg!(debug_assertions) {
-        command.env("TTT_PACKAGED", "1")
-            .env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1")
-            .env_remove("PYTHONHOME").env_remove("PYTHONPATH");
-        if env("PYTHON").is_none() { command.env("TTT_PYTHON", root.join(if cfg!(windows) {"python/python.exe"} else {"python/bin/python3"})); }
+        command.env("TTT_PACKAGED", "1");
     }
     command
 }

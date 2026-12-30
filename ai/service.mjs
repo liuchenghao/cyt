@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { AiController } from './controller.mjs'
 import { runtimeEnv } from './runtime-env.mjs'
+import { REQUIREMENTS_PROTOCOL_MIB } from './requirements-limits.mjs'
 
 export async function runProtocol({ input = process.stdin, output = process.stdout, createSession, home } = {}) {
   const send = message => output.write(`${JSON.stringify(message)}\n`)
@@ -20,7 +21,8 @@ export async function runProtocol({ input = process.stdin, output = process.stdo
       try {
         request = JSON.parse(line)
         // Report evidence has a separate 24 MiB budget; keep room for the envelope/summary.
-        const limitMiB = ['ai_run_report','run_report'].includes(request?.command) ? 32 : 4
+        const limitMiB = request?.command === 'ai_requirements_parse' ? REQUIREMENTS_PROTOCOL_MIB
+          : ['ai_run_report','run_report'].includes(request?.command) ? 32 : 4
         if (Buffer.byteLength(line) > limitMiB * 1024 * 1024) throw new Error(`AI 协议请求超过 ${limitMiB} MiB`)
         if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('请求必须是 JSON 对象')
         if (!['string', 'number'].includes(typeof request.id) || String(request.id).length > 200) throw new Error('请求必须有 id')

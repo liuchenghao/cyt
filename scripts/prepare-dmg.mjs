@@ -1,10 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 
-import { projectRoot as root, runtimeDirectory, prepareRuntimeSources, verifyRuntimeService } from './runtime-resources.mjs'
+import { runtimeDirectory, prepareRuntimeSources, verifyRuntimeService, verifyNodeFeatures } from './runtime-resources.mjs'
 export { runtimeDirectory, runtimePackages } from './runtime-resources.mjs'
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
@@ -16,21 +15,10 @@ export function prepareDmg() {
   const nodeLicense=path.join(path.dirname(process.execPath),'../LICENSE')
   if(!fs.existsSync(nodeLicense))throw new Error('Node 分发目录缺少 LICENSE，请使用官方 Node.js 22 分发包打包')
   fs.copyFileSync(nodeLicense,path.join(runtimeDirectory,'bin/NODE-LICENSE'))
-  let python
-  try {python=execFileSync('uv',['python','find','3.11.13','--managed-python'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim()}
-  catch {
-    const cache=path.join(root,'target/dmg-python-cache')
-    execFileSync('uv',['python','install','3.11.13','--install-dir',cache,'--no-config'],{stdio:'inherit'})
-    python=path.join(cache,'cpython-3.11.13-macos-aarch64-none/bin/python3.11')
-  }
-  const pythonRoot=path.dirname(path.dirname(fs.realpathSync(python)))
-  fs.cpSync(pythonRoot,path.join(runtimeDirectory,'python'),{recursive:true,verbatimSymlinks:true,filter:source=>!source.split(path.sep).includes('__pycache__')})
-  python=path.join(runtimeDirectory,'python/bin/python3')
-  execFileSync('uv',['pip','install','--python',python,'--target',path.join(runtimeDirectory,'python/lib/python3.11/site-packages'),'Pillow==12.0.0','--no-config'],{stdio:'inherit'})
-  const cleanEnv={PATH:'/usr/bin:/bin',HOME:process.env.HOME,PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1'}
-  execFileSync(python,['-c','import sys, platform, PIL; assert sys.version_info[:3]==(3,11,13); assert platform.machine()=="arm64"; assert PIL.__version__=="12.0.0"; print("Bundled Python/Pillow verified")'],{env:cleanEnv,stdio:'inherit'})
+  const cleanEnv={PATH:'/usr/bin:/bin',HOME:process.env.HOME}
   verifyRuntimeService(path.join(runtimeDirectory,'bin/node'),runtimeDirectory,cleanEnv)
-  const manifest={application:metadata.version,architecture:'arm64',node:process.versions.node,python:'3.11.13',pillow:'12.0.0',nodeSha256:hash(path.join(runtimeDirectory,'bin/node')),pythonSha256:hash(fs.realpathSync(python)),packages}
+  verifyNodeFeatures(path.join(runtimeDirectory,'bin/node'),runtimeDirectory,cleanEnv)
+  const manifest={application:metadata.version,architecture:'arm64',node:process.versions.node,nodeSha256:hash(path.join(runtimeDirectory,'bin/node')),packages}
   fs.writeFileSync(path.join(runtimeDirectory,'RUNTIME-MANIFEST.json'),JSON.stringify(manifest,null,2)+'\n')
   console.log(`DMG resources prepared: ${runtimeDirectory}; ${packages.length} runtime packages, no user settings/feedback/logs included`)
 }

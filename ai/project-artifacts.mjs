@@ -1,12 +1,4 @@
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import { runtimeEnv } from './runtime-env.mjs'
-
-const renderer = fileURLToPath(new URL('./render-project-artifacts.py', import.meta.url))
-const xmindBuilder = fileURLToPath(new URL('../.agents/skills/code-test-design/scripts/build_xmind.py', import.meta.url))
+import { buildXmind, renderFlowPng } from './render-project-artifacts.mjs'
 const phases = { before: '规格前置', beforeEach: '用例前置', test: '测试步骤', afterEach: '用例清理', after: '规格清理' }
 const md = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/[|`]/g, '\\$&').replace(/\r?\n/g, ' ')
 const topic = (title, children = []) => ({ title, children })
@@ -62,22 +54,17 @@ export function buildProjectArtifacts(project, design, secret = '') {
   }
   flow.push('```', '', '## 操作流程', '', ...flowDetails, '## 完整流程依据', '', '用例的前置、操作、断言及清理均由运行器解析；跳过或 only 过滤的用例不在当前可执行清单内。', '[完整测试用例文档](测试用例.md)', '')
   const tree = { sheets: [{ title: '操作流程', root: topic(title, [topic('当前范围', [topic(clean(project.baseUrl || '未指定页面')), topic(notice)]), ...flowTopics]) }, { title: '测试用例', root: topic(title, testTopics) }] }
-  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'ttt-project-artifacts-'))
-  try {
-    try { execFileSync(runtimeEnv('PYTHON') || (process.platform==='win32'?'python':'python3'), [renderer, temporary, xmindBuilder], { input: JSON.stringify({ diagram, tree }), timeout: 20000, maxBuffer: 256 * 1024, windowsHide:true }) }
-    catch (error) { throw new Error(`生成 PNG/XMind 失败（请检查 Python 运行时、Pillow、中文字体或 UTF-8 输入）：${error.message}`) }
-    const png = fs.readFileSync(path.join(temporary, '项目流程.png'))
-    const xmind = fs.readFileSync(path.join(temporary, '业务流程与测试点.xmind'))
-    if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || xmind.subarray(0, 2).toString() !== 'PK') throw new Error('流程图或 XMind 产物格式无效')
-    const artifacts = [
-      { path: 'docs/测试用例.md', mime: 'text/markdown', encoding: 'utf8', content: cases.join('\n') },
-      { path: 'docs/项目流程.md', mime: 'text/markdown', encoding: 'utf8', content: flow.join('\n') },
-      { path: 'docs/项目流程.png', mime: 'image/png', encoding: 'base64', content: png.toString('base64') },
-      { path: 'docs/业务流程与测试点.xmind', mime: 'application/x-xmind', encoding: 'base64', content: xmind.toString('base64') },
-    ]
-    if (artifacts.reduce((bytes, file) => bytes + artifactBytes(file).length, 0) > 4 * 1024 * 1024) throw new Error('项目文档产物超过 4 MiB')
-    return artifacts
-  } finally { fs.rmSync(temporary, { recursive: true, force: true }) }
+  const png = renderFlowPng(diagram)
+  const xmind = buildXmind(tree)
+  if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || xmind.subarray(0, 2).toString() !== 'PK') throw new Error('流程图或 XMind 产物格式无效')
+  const artifacts = [
+    { path: 'docs/测试用例.md', mime: 'text/markdown', encoding: 'utf8', content: cases.join('\n') },
+    { path: 'docs/项目流程.md', mime: 'text/markdown', encoding: 'utf8', content: flow.join('\n') },
+    { path: 'docs/项目流程.png', mime: 'image/png', encoding: 'base64', content: png.toString('base64') },
+    { path: 'docs/业务流程与测试点.xmind', mime: 'application/x-xmind', encoding: 'base64', content: xmind.toString('base64') },
+  ]
+  if (artifacts.reduce((bytes, file) => bytes + artifactBytes(file).length, 0) > 4 * 1024 * 1024) throw new Error('项目文档产物超过 4 MiB')
+  return artifacts
 }
 
 export function artifactBytes(file) {

@@ -55,6 +55,9 @@ All commands also accept the same name without `ai_`.
 | `ai_project_generate` | `{id,source:"url"\|"project",url,instruction,pageContext,project?,skillPath?}` | Batch project draft |
 | `ai_project_save` | `{projectId,projectName,destination?}` | `{projectId,projectPath,files}` |
 | `ai_cancel` | `{id}` or `{requestId}`; `{}` cancels all | `{cancelled: [clientIds...]}` |
+| `ai_requirements_parse` | `{name,content}` (base64 bytes) | `{name,text,blocks,warnings,sha256}` |
+| `ai_cypress_status` | `{project}` | `{ready,code,version,message,node,folder,binary}` |
+| `ai_cypress_install` | `{project,id?}` (desktop main window only) | Cypress readiness after installation and verification |
 
 `ai_generate` requires a selected discovered Skill. Its default output path is
 `cypress/e2e/ai-generated.cy.js`. `ai_adjust` requires an existing spec and accepts an empty
@@ -484,6 +487,23 @@ under a collapsed section.
 
 ## Generated documents and execution reports
 
+The requirements chooser accepts DOC, DOCX, HTML/HTM, TXT, Markdown and JSON, with a 50 MiB
+local parsing file budget and a separate 500,000-character single-request extracted-text budget.
+Oversized text is rejected with a split-by-chapter message, never silently truncated.
+Word/HTML bytes are parsed locally
+by a bounded Node worker: `word-extractor` handles binary DOC, `mammoth` handles DOCX, and
+`cheerio`/`iconv-lite` handle HTML and Chinese encodings. No Office, LibreOffice or Python is
+required. HTML scripts and remote resources are not executed or loaded. Word/HTML output
+retains the filename and paragraph/table-row IDs. Warnings accompany the imported text:
+images receive no OCR, and DOC table structure, annotations and revisions may be incomplete.
+DOCX has a 100 MiB expanded-size/2,000-entry guard; the worker has a 256 MiB heap budget
+and a 30-second parsing deadline. Document uploads have a dedicated 72 MiB base64 JSONL
+budget, also supported by the debug HTTP bridge; other AI command budgets are unchanged.
+Generation passes requirements separately from the short default instruction, so the
+50,000-character instruction guard does not inadvertently reject long requirements. Parse
+failure leaves the previous textarea content intact. The returned digest identifies source
+bytes; this command does not archive the uploaded original file.
+
 After native parser validation, batches include an `artifacts` array with MIME/encoding/content.
 The host generates these fixed files (the model must not supply auxiliary code or binary files):
 
@@ -500,12 +520,24 @@ spec clears old artifacts; generating/preparing/saving rebuilds them for the new
 binary contents correctly and lists paths rather than embedding payloads in the manifest. The review
 page previews Markdown/PNG and provides “生成 / 刷新项目文档”.
 
-PNG and XMind rendering use the bundled trusted Python script, Python 3, Pillow, and a CJK font
+PNG and XMind rendering use trusted Node modules (`@resvg/resvg-js` for SVG-to-PNG and `fflate` for XMind ZIP), and a CJK font
 (STHeiti/PingFang on macOS; Microsoft YaHei/Noto Sans CJK on other systems). There is no model-driven
 execution. Missing dependencies, invalid XML or exceeding 4 MiB are explicit errors, not placeholder
 files. Existing saved batches can use `generate_project_documents({project})`; it rejects scope or
 baseUrl divergence from the batch manifest, hashes current config/manifest/specs, rechecks before
 writing, and creates a fresh `docs/generated-<id>/` directory without overwriting existing documents.
+
+The official Cypress engine checks both its npm package and matching desktop executable before
+starting rounds. Missing components show **安装 Cypress**. Installation runs the bundled npm
+CLI and Cypress install/verify entrypoints with the AI service's own `process.execPath`; users
+need no separate Node/npm installation. Project dependencies take precedence; otherwise packages
+go to `~/.ttt/cypress/packages/<version-range-hash>` (`TTT_CYPRESS_HOME` overrides the root),
+and binaries use the ordinary Cypress cache or `CYPRESS_CACHE_FOLDER`. The requested semver
+comes from the project's package.json, defaulting to 16.3.0. This action needs network access
+when components are absent, streams progress, and leaves failures retryable. It does not
+modify project package.json/specs, run tests or create rounds. Users click Run after installation.
+Existing-package startup failures retain their own diagnostic; they are not relabeled as
+missing dependencies. Chrome/Firefox still require their respective browsers to be installed.
 
 Desktop/CLI runs automatically save actual-result reports to
 `reports/<timestamp>-<id>/report.md` and `report.html`. A flat `run_specs` response retains the real
@@ -721,7 +753,7 @@ and `ai_config_package_export`. Desktop calls go through the allowlisted
 is trying to collect packaged resources before they have been prepared. This generated directory
 is ignored by Git and disappears when `target` is cleaned. Direct Cargo commands do not run
 Tauri's `beforeBuildCommand`; `tauri dev` does not run the release preparation hook either.
-Building the Vite frontend alone does not create Node/Python/runtime staging.
+Building the Vite frontend alone does not create Node/runtime staging.
 
 Use these checked-in development entrypoints from the repository root:
 
@@ -732,8 +764,8 @@ npm run dev:desktop
 ```
 
 `src-tauri/tauri.dev.conf.json` changes only `bundle.resources` to an empty list. Debug runtime
-lookup already uses source files and Node from PATH, so debug/tests do not need bundled Node,
-Python/Pillow copies or installation resources. `scripts/rust-dev.mjs` merges this resource
+lookup already uses source files and Node from PATH, so debug/tests do not need bundled Node
+copies or installation resources. `scripts/rust-dev.mjs` merges this resource
 setting into the child Cargo environment, preserving other trusted `TAURI_CONFIG` overrides
 and leaving the parent environment unchanged. It rejects release/custom-profile invocations.
 The desktop entry starts the normal frontend development server and desktop app; check/test
@@ -748,10 +780,10 @@ TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo test --locked -p ttt --lib -- -
 
 Use `npm run build:dmg` (Apple Silicon macOS) or `npm run build:windows` (native Windows x64)
 for installation packages. Their preparation hooks still build and verify the full
-`target/app-runtime`, including platform-specific Node/Python and production dependencies.
+`target/app-runtime`, including platform-specific Node and production dependencies.
 Do not pass the development resource override to release packaging, create an empty staging
-folder, or ship a standalone binary without its runtime. Preparing installation resources may
-download pinned Python/Pillow packages; it is unnecessary for ordinary debug/check/test.
+folder, or ship a standalone binary without its runtime. Preparing installation resources is
+unnecessary for ordinary debug/check/test.
 
 ## Settings and authentication
 
@@ -782,7 +814,7 @@ may omit `original`, but a supplied original must still match the snapshot exact
 The debug host launches `node` from PATH. The installed macOS app launches its bundled Node 22
 and resources relative to `Contents/Resources/runtime`, independent of the build checkout and shell
 PATH. SDK runtime requires Node >=22.19.0; the packaging scripts pin the supported Node 22.x family.
-`TTT_NODE` / `TTT_PYTHON` can override absolute executables for diagnosis.
+`TTT_NODE` can override the absolute Node executable for diagnosis.
 The `TTT_*` namespace takes precedence over legacy `CYPRESS_TAURI_*` overrides.
 Fresh installs use `~/.ttt`; an existing `~/.cypress-tauri/ai` data directory remains in use
 when `~/.ttt/ai` does not exist, so settings, credentials and history are not lost.
@@ -821,7 +853,7 @@ Skills are discovered recursively in project `.agents/skills`, `.pi/skills`, `sk
 root `SKILL.md`, configured `skillPaths` (directory or `SKILL.md`), and the runner's bundled
 `.agents/skills`. Generation defaults to the bundled `test-case-design`, composed with the
 selected source adapters listed above. `setup-test-qa` belongs after test rounds and is excluded from
-the generation selector. The original code Skill's `reference.md`, XMind helper and standalone
+the generation selector. The code Skill's `reference.md`, Node XMind helper and standalone
 delivery guidance (`artifacts.md`) remain available.
 The case-adjustment drawer has no Skill selector; source-based updates on the generation page
 compose the corresponding design Skills.
@@ -861,15 +893,15 @@ closes only the process it launched and removes its temporary files.
 
 Windows packaging follows the native Windows/NSIS approach from the referenced llens project,
 not its frontend framework or automatic release logic. On Windows x64 with Rust/MSVC Build Tools,
-Windows SDK, official Node 22 and complete Python 3.11+, run `npm ci`, `npm run build:windows`,
+Windows SDK and official Node 22, run `npm ci`, `npm run build:windows`,
 then `npm run test:windows`. The platform config builds a current-user Chinese/English NSIS EXE,
-bundling Windows Node/Python and SDK resources under `runtime/`. WebView2's embedded bootstrapper
+bundling Windows Node, npm CLI, document/rendering modules and SDK resources under `runtime/`. WebView2's embedded bootstrapper
 may require network access on first installation. Windows code signing is not configured.
 
 The WebView2 evaluation path preserves JSON values and reports exceptions explicitly; document-created
 route scripts replace only the runner's owned script. Windows browser discovery uses Program Files
 and LOCALAPPDATA, and owned browser processes use `taskkill /T`. Packaged resources use USERPROFILE,
-node.exe and python.exe; installed apps can persist safe stylesheet overlays and can apply reviewed
+node.exe; installed apps can persist safe stylesheet overlays and can apply reviewed
 source proposals to a selected ttt checkout; JavaScript/Rust changes still require a rebuild. Windows WebView certificate
 bypass is explicitly unsupported rather than silently accepted. Private-directory access inherits
 the Windows user directory's NTFS ACL; avoid shared locations.
@@ -881,11 +913,11 @@ but no Windows EXE link/install/runtime verification has run locally. See [WINDO
 
 ## macOS DMG
 
-On Apple Silicon macOS with Node 22, Rust, installed npm dependencies and `uv`, run
+On Apple Silicon macOS with Node 22, Rust and installed npm dependencies, run
 `npm run build:dmg`. It builds the release `.app`, then uses system `hdiutil` to create and verify
 a compressed DMG without Finder/AppleScript automation. The resource-preparation step copies only production npm packages, the
 current frontend/AI sources, trusted Skills and the Kitchen example, plus the official Node
-runtime and a relocatable Python 3.11.13/Pillow 12.0.0 runtime. It retains third-party license
+runtime, npm CLI and the platform-specific resvg module. No Python runtime is needed. It retains third-party license
 files and emits `RUNTIME-MANIFEST.json`; no user settings, credentials, feedback or logs are
 included. Build outputs are ignored under `target/release/bundle/`.
 
@@ -893,7 +925,7 @@ The DMG contains `ttt.app` and an Applications shortcut. Drag the application to
 Applications before launching. This build is arm64, macOS 12+, locally ad-hoc signed and not
 notarized; it does not use a corporate certificate or upload to Apple. Gatekeeper acceptance
 and Intel Macs are not validated. AI endpoints/credentials must be configured separately;
-Chrome/Firefox and official Cypress remain external tools if selected.
+Chrome/Firefox remain external tools if selected. Missing official Cypress can be installed from the runner using the bundled Node and npm CLI.
 
 Installed examples are copied to `~/.ttt/examples/kitchen` only when missing; existing
 projects are not overwritten. Feedback persistence, daily proposals and diff review remain

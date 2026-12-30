@@ -292,6 +292,21 @@ test('JSONL transports evidence above 4 MiB and correlates size-limit errors wit
   assert.equal(messages.has(null),false)
 })
 
+test('document upload transports base64 above 4 MiB and returns complete extracted text',async t=>{
+  const f=fixture(t),input=new PassThrough(),output=new PassThrough()
+  let text=''
+  output.on('data',chunk=>{text+=chunk.toString()})
+  const running=runProtocol({input,output,home:f.home,createSession:async()=>fakeSession('')})
+  const html=`<h1>上传验收</h1><!--${'x'.repeat(4*1024*1024)}--><p>末尾需求必须保留</p>`
+  input.end(JSON.stringify({id:'large-document',command:'ai_requirements_parse',args:{name:'完整需求.html',content:Buffer.from(html).toString('base64')}})+'\n')
+  await running
+  const result=JSON.parse(text.trim())
+  assert.equal(result.id,'large-document')
+  assert.equal(result.ok,true,result.error)
+  assert.match(result.data.text,/上传验收/)
+  assert.match(result.data.text,/末尾需求必须保留/)
+})
+
 test('provider errors redact saved API key in responses and stream events', async t => {
   const f = fixture(t)
   const events = []

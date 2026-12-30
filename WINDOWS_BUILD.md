@@ -4,7 +4,7 @@
 
 ## 本机 Windows 构建
 
-需要 Windows 10/11 x64、Rust MSVC 工具链、Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK、官方 Node.js 22.19+（22.x）、完整的 x64 CPython 3.11+（含 pip）。生成资源时会下载固定的 Pillow 12.0.0。运行验证需要桌面会话及 Microsoft WebView2 Runtime。
+需要 Windows 10/11 x64、Rust MSVC 工具链、Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK、官方 Node.js 22.19+（22.x）。文档解析及 PNG/XMind 生成使用 Node 生产依赖，不需要 Python、pip、Office 或 LibreOffice。运行验证需要桌面会话及 Microsoft WebView2 Runtime。
 
 ```powershell
 npm ci
@@ -18,7 +18,7 @@ npm run test:windows
 target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 ```
 
-安装包使用简体中文/英文、当前用户安装，内置 Node、Pi SDK、Skills、Python/Pillow 和示例。缺少 WebView2 时安装器使用内置 bootstrapper 在线安装，因此首次安装可能需要网络。包未做 Windows 代码签名，SmartScreen 可能警告。
+安装包使用简体中文/英文、当前用户安装，内置 Node、npm CLI、Pi SDK、文档解析与渲染模块、Skills 和示例。缺少 WebView2 时安装器使用内置 bootstrapper 在线安装，因此首次安装可能需要网络。包未做 Windows 代码签名，SmartScreen 可能警告。
 
 准备运行资源时，会用内置 Node 实际启动 Pi 协议，保持 stdin 打开直到设置和分页日志已回复且进程仍存活，最后才主动关闭输入；仅在 EOF 后回复的进程也会阻止打包。使用临时用户目录，不读取真实凭据，也不请求模型。Pi 服务按需启动，查看日志无需配置 API Key；模型生成仍需要有效的模型配置。
 
@@ -30,7 +30,7 @@ target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
 ## 开发调试与 Rust 单测
 
-日常开发无需先复制安装包的 Node/Python 运行资源。在项目根目录运行：
+日常开发无需先复制安装包的 Node 运行资源。在项目根目录运行：
 
 ```powershell
 npm run check:rust
@@ -84,7 +84,7 @@ Rust 在 Windows 返回的规范项目路径通常为 `\\?\C:\...`。Node 22.20 
 
 - Windows 使用 WebView2 的结果回调和文档创建时注入，只替换本工具自己的拦截脚本，保留 Tauri 初始化脚本；异常、窗口关闭和超时不能算成功。
 - 浏览器发现覆盖 Program Files、Program Files (x86)、LOCALAPPDATA；停止只针对运行器持有的浏览器 PID，使用 `taskkill /T`，不终止用户普通浏览器。
-- 安装资源定位为 EXE 同目录的 `runtime/`，采用 `USERPROFILE`、`node.exe`、`python.exe`，隐藏后台控制台。用户反馈和操作日志仍保存在用户目录，Windows 权限继承其 NTFS ACL；应避免把私有目录设到共享盘。
+- 安装资源定位为 EXE 同目录的 `runtime/`，采用 `USERPROFILE`、`node.exe`，隐藏后台控制台。用户反馈和操作日志仍保存在用户目录，Windows 权限继承其 NTFS ACL；应避免把私有目录设到共享盘。
 - Windows 系统 WebView 默认严格校验证书；“忽略证书错误”暂不支持，开启时明确拒绝并建议 Chrome/Firefox，不静默放行。
 - 安装版反馈方案可将与内置 CSS 基线匹配的样式写入用户本机覆盖并回滚；选定可信源码项目后可确认写入白名单 JS/Rust/runner 文件。JS/Rust 修改仍需原生重建并安装新版；原文、解析、哈希检查和人工确认门禁不放宽。
 - 在 macOS 的隔离 Linux 容器中，已使用真实 LLVM 资源编译器完成 `cargo check --locked -p ttt --target x86_64-pc-windows-msvc`。这是 Windows 目标类型/资源检查，不是 EXE 链接、安装或 Windows 运行验证。

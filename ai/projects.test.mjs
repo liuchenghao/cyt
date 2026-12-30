@@ -123,6 +123,18 @@ test('selected automation specs and requirement text combine without reading uns
   await assert.rejects(controller.dispatch('ai_project_generate', { id: 'unsafe-spec', sources: ['tests'], project, instruction: '', automationSpecs: ['..\\outside.cy.js'] }), /规格|路径/)
 })
 
+test('long requirements reach the generation prompt intact and oversized body is explicitly rejected',async t=>{
+  const root=directory(t),live=session()
+  let prompt
+  live.prompt=async value=>{prompt=value;live.messages.push({role:'assistant',stopReason:'stop'})}
+  const controller=new AiController({home:path.join(root,'settings'),createSession:async()=>live})
+  const requirementsText='需求正文'.repeat(90000)+'末尾验收条件'
+  await controller.dispatch('ai_project_generate',{id:'long-requirements',sources:['requirements'],instruction:'根据所选依据生成 ttt 测试用例。',requirementsText})
+  const payload=JSON.parse(prompt.slice(prompt.indexOf('\n')+1))
+  assert.equal(payload.requirementsText,requirementsText)
+  await assert.rejects(controller.dispatch('ai_project_generate',{id:'too-long-requirements',sources:['requirements'],instruction:'生成',requirementsText:'x'.repeat(500001)}),/单次处理上限.*不会截断/)
+})
+
 test('parser diagnostics are passed to a bounded repair prompt', async t => {
   const root = directory(t)
   const live = session()

@@ -40,6 +40,7 @@ export const fixture = `
     window.__calls.push({command, args});
     let data;
     if (command === 'app_info') data = { browsers: [{label: 'WebView', path: 'webview://tauri'}] };
+    else if (command === 'ai_cypress_status') data={ready:true,version:'16.3.0'};
     else if (command === 'open_project') data = { root: args.path, baseUrl: 'http://localhost:8888', specs: ['cypress/e2e/home.cy.js'] };
     else if (command === 'ai_operation_record') { data={id:'operation-'+(__operations.length+1),createdAt:new Date().toISOString(),...args};__operations.push(data); }
     else if (command === 'ai_operation_list') {

@@ -11,7 +11,7 @@ type Pending = Arc<Mutex<HashMap<String, Sender<Reply>>>>;
 
 fn receive_reply(receiver: &mpsc::Receiver<Reply>, command: &str, transport_timeout: Duration) -> Reply {
     // Generation's configured deadline and cancellation are enforced by Node, not a fixed IPC cap.
-    if matches!(command, "ai_generate" | "ai_adjust" | "ai_project_generate" | "ai_qa_explore" | "ai_qa_generate") {
+    if matches!(command, "ai_generate" | "ai_adjust" | "ai_project_generate" | "ai_qa_explore" | "ai_qa_generate" | "ai_cypress_install") {
         receiver.recv().map_err(|_| "AI 服务响应通道已断开".to_string())?
     } else {
         receiver.recv_timeout(transport_timeout).map_err(|_| "AI 服务响应超时或进程已退出".to_string())?
@@ -158,6 +158,9 @@ impl AiService {
 }
 
 pub(super) fn ai_dispatch(state: &AppState, command: &str, mut args: Value) -> Reply {
+    if command == "ai_cypress_install" && state.running.load(Ordering::SeqCst) {
+        return Err("测试正在运行，请结束后再安装 Cypress".into());
+    }
     if matches!(command,"ai_project_get"|"ai_project_build"|"ai_saved_project_get"|"ai_saved_project_build"|"ai_run_report"|"ai_workflow_host_state"|"ai_qa_observation") { return Err("该命令仅供宿主内部使用".into()); }
     if command=="ai_qa_observe" {return qa::observe_and_reply(state,args);}
     if matches!(command,"ai_qa_explore"|"ai_qa_generate") && state.running.load(Ordering::SeqCst) {return Err("请等测试轮次结束后进行 QA 探索与生成新用例".into());}
@@ -396,6 +399,21 @@ pub(super) async fn ai_project_update(state: State<'_, Arc<AppState>>, request: 
 #[tauri::command]
 pub(super) async fn ai_project_prepare(state: State<'_,Arc<AppState>>,request: Value)->Reply {
     self::request(Arc::clone(state.inner()),"ai_project_prepare",request).await
+}
+
+#[tauri::command]
+pub(super) async fn ai_requirements_parse(state: State<'_,Arc<AppState>>,request: Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_requirements_parse",request).await
+}
+
+#[tauri::command]
+pub(super) async fn ai_cypress_status(state: State<'_,Arc<AppState>>,request: Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_cypress_status",request).await
+}
+
+#[tauri::command]
+pub(super) async fn ai_cypress_install(state: State<'_,Arc<AppState>>,request: Value)->Reply {
+    self::request(Arc::clone(state.inner()),"ai_cypress_install",request).await
 }
 #[tauri::command]
 pub(super) async fn ai_report_batch(state: State<'_,Arc<AppState>>,request: Value)->Reply {

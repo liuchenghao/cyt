@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn dispatch(state: &AppState, name: &str, args: &Value) -> Result<Value, String> {
     match name {
+        "ai_cypress_install" => Err("Cypress 安装只能从 ttt 桌面主窗口发起。".into()),
         "app_info" => serde_json::to_value(app_info()).map_err(|error| error.to_string()),
         "example_path" => {
             let app = state.app.lock().ok().and_then(|slot| slot.clone());
@@ -164,13 +165,18 @@ pub(super) fn read_http(stream: &mut TcpStream) -> Option<(String, String, Vec<u
             }
         }
         if let Some(value) = lower.strip_prefix("content-length:") {
-            content_length = value.trim().parse().unwrap_or(0).min(1_000_000);
+            content_length = value.trim().parse().ok()?;
+            // Match the Node document command's base64 envelope budget. Never truncate JSON.
+            if content_length > 72 * 1024 * 1024 {
+                let _ = write_http(stream, 413, "application/json", br#"{"ok":false,"error":"HTTP request exceeds 72 MiB"}"#);
+                return None;
+            }
         }
     }
     let mut body = buffer[header_end..].to_vec();
     while body.len() < content_length {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return None,
             Ok(size) => body.extend_from_slice(&chunk[..size]),
         }
     }
@@ -190,5 +196,48 @@ pub(super) fn write_http(stream: &mut TcpStream, status: u16, content_type: &str
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_http_upload_above_one_mib_is_not_truncated() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (method, path, body) = read_http(&mut stream).unwrap();
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/call");
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["args"]["request"]["content"].as_str().unwrap().len(), 2 * 1024 * 1024);
+            assert_eq!(payload["args"]["request"]["name"], "需求.html");
+        });
+        let body = serde_json::to_vec(&json!({"command":"ai_requirements_parse","args":{"request":{"name":"需求.html","content":"x".repeat(2 * 1024 * 1024)}}})).unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(stream, "POST /call HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        stream.write_all(&body).unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_http_upload_returns_explicit_error_without_reading_or_truncating_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_http(&mut stream).is_none());
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "POST /call HTTP/1.1\r\nContent-Length: {}\r\n\r\n", 72 * 1024 * 1024 + 1).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 413"));
+        assert!(reply.contains("72 MiB"));
+        reader.join().unwrap();
+    }
 }
 

@@ -31,6 +31,29 @@ let runnerApi
 let installedBrowsers = []
 const official = () => engineSelect.value === 'cypress'
 const nodeTasks = () => engineSelect.value === 'rust-node'
+const cypressInstall = el('button',null,'安装 Cypress')
+cypressInstall.type='button';cypressInstall.hidden=true
+cypressInstall.setAttribute('aria-label','使用软件自带 Node 安装 Cypress')
+engineNotice.after(cypressInstall)
+let cypressInstallId=''
+subscribe('ai-event',event=>{
+  if(event.type==='cypress-install' && cypressInstallId && event.id===cypressInstallId) {
+    const line=String(event.text || '').replace(/\x1b\[[0-9;]*m/g,'').trim().split(/\r?\n/).filter(Boolean).at(-1)
+    if(line)setBanner(`正在安装 Cypress：${line.slice(0,350)}`,'ok')
+  }
+})
+cypressInstall.addEventListener('click',async()=>{
+  if(!state.project || state.running || state.pageBusy)return
+  state.pageBusy=true;cypressInstall.disabled=true;cypressInstallId=runRequestId();syncRun()
+  setBanner('正在使用软件自带 Node 安装 Cypress，首次下载可能需要几分钟…','ok')
+  try {
+    const result=await call('ai_cypress_install',{request:{project:state.project.root,id:cypressInstallId}})
+    if(!result?.ready)throw new Error(result?.message || 'Cypress 安装后尚未就绪')
+    cypressInstall.hidden=true
+    setBanner(`Cypress ${result.version} 安装并验证完成，请点击「运行」。`,'ok')
+  } catch(error) {setError(String(error))}
+  finally {state.pageBusy=false;cypressInstall.disabled=false;cypressInstallId='';syncRun()}
+})
 
 function historySummary() {
   return {passed:history.reduce((sum,item)=>sum+(item.result?.passed || 0),0),
@@ -186,6 +209,7 @@ function setStatus(text, kind) {
 }
 
 function syncRun() {
+  cypressInstall.disabled=state.running || state.pageBusy
   onState({ ...state })
   projectInput.readOnly = desktop || state.running || state.pageBusy
   openBtn.disabled = state.running || state.pageBusy
@@ -220,6 +244,7 @@ function selectedSpecs() {
 }
 
 function renderProject(info) {
+  cypressInstall.hidden=true
   const changed = state.project?.root !== info.root
   if (changed && nodeTasks()) {
     engineSelect.value = 'rust'
@@ -484,6 +509,7 @@ function renderBrowsers() {
 }
 
 engineSelect.addEventListener('change', () => {
+  cypressInstall.hidden=true
   engineNotice.hidden = !official() && !nodeTasks()
   engineNotice.textContent = nodeTasks()
     ? '仅用于可信项目。执行 cy.task 时会加载项目配置并运行 Node 插件。仅支持磁盘规格。'
@@ -554,6 +580,19 @@ runBtn.addEventListener('click', async () => {
   const overrides = specOverrides.selected(selected)
   if (official() && Object.keys(overrides).length) return setError('官方 Cypress 只运行磁盘版本。请先保存或取消所选规格的会话覆盖。')
   if (nodeTasks() && Object.keys(overrides).length) return setError('Rust + Node 只运行磁盘版本，请先保存或取消会话覆盖。')
+  if (official()) {
+    state.pageBusy=true;syncRun()
+    try {
+      const readiness=await call('ai_cypress_status',{request:{project:state.project.root}})
+      if(!readiness?.ready) {
+        cypressInstall.hidden=false
+        setError(readiness?.message || 'Cypress 未安装，请点击「安装 Cypress」，使用软件自带 Node 安装。')
+        return
+      }
+      cypressInstall.hidden=true
+    } catch(error) {setError(String(error));return}
+    finally {state.pageBusy=false;syncRun()}
+  }
   const engine = engineSelect.value
   const baseUrl = baseInput.value.trim()
   const request = { project: state.project.root, specs: selected, overrides, engine,

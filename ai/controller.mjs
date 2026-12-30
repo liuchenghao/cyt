@@ -16,6 +16,9 @@ import { projectOutputLayout, projectLayoutGuidance, validateCasePath } from './
 import { scheduleRequestTimeout } from './request-timer.mjs'
 import { composeGenerationSkills, roundSkills, runnerApi, scriptSkills, skillContents, UnsupportedTestPoints } from './generation-skills.mjs'
 import { QaExplorationStore, qaSystemPrompt } from './qa-exploration.mjs'
+import { parseRequirementsDocument } from './requirements-document.mjs'
+import { REQUIREMENTS_TEXT_CHARS, REQUIREMENTS_TEXT_ERROR } from './requirements-limits.mjs'
+import { cypressStatus, installCypress } from './cypress-runtime.mjs'
 
 function sourceList(args) {
   const legacy = args.source === 'project' ? ['link', 'project'] : args.source === 'url' ? ['link'] : []
@@ -27,7 +30,8 @@ function sourceList(args) {
 
 function textRequirement(args) {
   const value = args.requirementsText ?? ''
-  if (typeof value !== 'string' || value.length > 500000) throw new Error('需求文档文字不能超过 500000 字符')
+  if (typeof value !== 'string') throw new Error('需求文档文字必须是文本')
+  if (value.length > REQUIREMENTS_TEXT_CHARS) throw new Error(REQUIREMENTS_TEXT_ERROR)
   return value.trim()
 }
 
@@ -141,6 +145,12 @@ export class AiController {
     if (this.feedback?.active.size && ['ai_generate','ai_adjust','ai_project_generate','ai_qa_explore','ai_qa_generate'].includes(name)) throw new Error('前端反馈修复正在进行，请完成或取消后再生成用例')
     if (['ai_generate','ai_adjust','ai_project_generate'].includes(name) && args.resumeToken !== undefined) return this.continueGeneration(name,args,args.id ?? transportId)
     switch (name) {
+      case 'ai_requirements_parse': return parseRequirementsDocument(args)
+      case 'ai_cypress_status': return cypressStatus(args.project)
+      case 'ai_cypress_install': {
+        if (this.active.size || this.feedback?.active.size || this.feedback?.hostBusy) throw new Error('测试或 AI 正在运行，请结束后再安装 Cypress')
+        return installCypress(args.project,{onProgress:text=>this.emit({event:'ai-event',data:{type:'cypress-install',id:args.id,text}})})
+      }
       case 'ai_settings_get': return this.publicSettings()
       case 'ai_settings_save': this.settings.save(args.settings || args); return this.publicSettings()
       case 'ai_config_package_list': return this.configPackages.list()

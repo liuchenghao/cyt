@@ -31,7 +31,7 @@
 思维导图用本技能里的脚本生成：
 
 ```bash
-python3 .agents/skills/code-test-design/scripts/build_xmind.py "<输出目录>/tree.json" "<输出目录>/功能名-业务流程与测试点.xmind"
+node .agents/skills/code-test-design/scripts/build_xmind.mjs "<输出目录>/tree.json" "<输出目录>/功能名-业务流程与测试点.xmind"
 ```
 
 `tree.json` 形如：

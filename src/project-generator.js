@@ -7,6 +7,7 @@ import { createCertificateSwitch } from './certificate-switch.js'
 import { createSourceEditor } from './source-editor.js'
 import { parsePageSnapshot } from './page-snapshot.js'
 import { createAiRecovery } from './ai-recovery.js'
+import { REQUIREMENTS_FILE_BYTES, REQUIREMENTS_FILE_MIB, REQUIREMENTS_TEXT_CHARS, REQUIREMENTS_TEXT_ERROR } from '../ai/requirements-limits.mjs'
 
 const SOURCES = [
   ['link', '页面生成'], ['project', '代码生成'],
@@ -55,10 +56,10 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
   snapshotDetails.hidden = true
   const projectHint = el('p', 'muted')
   const automationSpecs = el('div', 'generation-test-sources')
-  const requirements = field('需求文档文字', { tag: 'textarea', rows: 6, placeholder: '粘贴需求文档文字；也可上传 .txt、.md 或 .json 文档。' })
+  const requirements = field('需求文档文字', { tag: 'textarea', rows: 6, placeholder: `粘贴需求文字，或上传 DOC、DOCX、HTML、TXT、MD、JSON。文件最多 ${REQUIREMENTS_FILE_MIB} MiB；提取后的正文单次最多 50 万字符，超出请按章节拆分。` })
   requirements.input.setAttribute('aria-label', '需求文档文字')
   const file = field('上传需求文档', { type: 'file' })
-  file.input.accept = '.txt,.text,.md,.markdown,.json,text/plain,text/markdown,application/json'
+  file.input.accept = '.doc,.docx,.html,.htm,.txt,.text,.md,.markdown,.json'
   file.input.hidden = true
   file.input.setAttribute('aria-label', '上传需求文档')
   const chooseFile = button('选择文件', () => { if (!chooseFile.disabled) file.input.click() })
@@ -400,13 +401,28 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     const selected = file.input.files?.[0]
     updateFileName()
     if (!selected) return
-    if (selected.size > 1024 * 1024) { feedback.set('需求文档不能超过 1 MiB。', 'bad'); file.input.value = ''; updateFileName(); return }
+    if (selected.size > REQUIREMENTS_FILE_BYTES) { feedback.set(`需求文档超过本地解析文件上限 ${REQUIREMENTS_FILE_MIB} MiB，请拆分附件后重试。`, 'bad'); file.input.value = ''; updateFileName(); return }
     recovery.invalidate()
     readingFile = true; sync()
     try {
-      requirements.input.value = await selected.text()
-      if (requirements.input.value.length > 500000) throw new Error('需求文档文字不能超过 500000 字符')
-      feedback.set(`已读取需求文档：${selected.name}`, 'ok')
+      let text, warnings=[]
+      if (/\.(docx?|html?)$/i.test(selected.name)) {
+        const content=await new Promise((resolve,reject)=>{
+          const reader=new FileReader()
+          reader.onload=()=>resolve(String(reader.result).split(',')[1])
+          reader.onerror=()=>reject(new Error('无法读取需求文档'))
+          reader.readAsDataURL(selected)
+        })
+        const parsed=await call('ai_requirements_parse',{request:{name:selected.name,content}})
+        text=parsed.text; warnings=parsed.warnings || []
+      } else {
+        if (!/\.(txt|text|md|markdown|json)$/i.test(selected.name)) throw new Error('不支持此需求文档格式')
+        text=await selected.text()
+      }
+      if (typeof text !== 'string' || !text.trim()) throw new Error('需求文档正文为空')
+      if (text.length > REQUIREMENTS_TEXT_CHARS) throw new Error(REQUIREMENTS_TEXT_ERROR)
+      requirements.input.value = text
+      feedback.set(`已读取需求文档：${selected.name}${warnings.length?'；'+warnings.join('；'):''}`, 'ok')
     } catch (error) { feedback.set(error, 'bad') }
     finally { readingFile = false; sync() }
   })
@@ -446,6 +462,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
     if (needsProject && !selectedProject) return feedback.set('请先在左侧打开本地项目。', 'bad')
     const requirementsText = sources.includes('requirements') ? requirements.input.value.trim() : ''
     if (sources.includes('requirements') && !requirementsText) return feedback.set('请填写或上传需求文档。', 'bad')
+    if (requirementsText.length > REQUIREMENTS_TEXT_CHARS) return feedback.set(REQUIREMENTS_TEXT_ERROR, 'bad')
     const manualText = sources.includes('manual') ? manual.input.value.trim() : ''
     if (sources.includes('manual') && !manualText) return feedback.set('请填写手动用例描述。', 'bad')
     const automationSelection = sources.includes('tests') ? selectedProjectSpecs() : []
@@ -466,7 +483,7 @@ export function createProjectGenerator({ runner, certificatePolicy, onOpen }) {
       if (selectedProject !== project()) throw new Error('项目已改变，请重新生成。')
       activeId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
       sync()
-      const userInstruction = instruction.input.value.trim() || requirementsText || (requestMode === 'update' ? '根据所选依据更新这条用例。' : '根据所选依据生成 ttt 测试用例。')
+      const userInstruction = instruction.input.value.trim() || (requestMode === 'update' ? '根据所选依据更新这条用例。' : '根据所选依据生成 ttt 测试用例。')
       const common = { id: activeId, sources, project: selectedProject,
         url: sources.includes('link') ? url.input.value.trim() : '', pageContext,
         requirementsText, manualText, automationSpecs: automationSelection, instruction: userInstruction }

@@ -569,7 +569,8 @@ pub fn run() {
             ai_settings_get, ai_settings_save, ai_skills, ai_generate, ai_adjust,
             ai_apply, ai_cancel, ai_page_context, ai_page_apply,
             probe_page_url, navigate_test_page, generate_project_documents,
-            ai_project_generate, ai_project_save, ai_project_update, ai_project_prepare, ai_report_batch,
+            ai_project_generate, ai_project_save, ai_project_update, ai_project_prepare, ai_report_batch, ai_requirements_parse,
+            ai_cypress_status, ai_cypress_install,
             ai_qa_explore, ai_qa_generate, ai_qa_observe
         ])
         .setup(|app| {

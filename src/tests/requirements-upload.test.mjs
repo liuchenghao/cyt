@@ -65,15 +65,23 @@ test('Chinese chooser triggers file input, imports content for generation and re
   }finally{await browser.close()}
 })
 
-test('import keeps the 1 MiB limit and blocks the visible chooser during a pending read', { timeout: 30000 }, async()=>{
+test('imports more than 1 MiB without duplicating the body into instructions, and blocks the chooser during reads', { timeout: 30000 }, async()=>{
   const browser=await openBrowser(fixture)
   try {
     await showRequirements(browser)
-    await browser.evaluate(`document.querySelector('[aria-label=需求文档文字]').value='保留正文'`)
-    await browser.evaluate(selectFile('过大.txt','x'.repeat(1024*1024+1)))
-    await browser.waitFor('document.querySelector("[data-generation-feedback]").textContent.includes("不能超过 1 MiB")')
-    assert.equal(await browser.evaluate('document.querySelector(".generation-file-name").textContent'),'未选择文件')
-    assert.equal(await browser.evaluate('document.querySelector("[aria-label=需求文档文字]").value'),'保留正文')
+    const text='需求正文'.repeat(90000)
+    assert.ok(Buffer.byteLength(text)>1024*1024)
+    await browser.evaluate(selectFile('完整需求.txt',text))
+    await browser.waitFor('document.querySelector("[data-generation-feedback]").textContent.includes("已读取需求文档")')
+    assert.equal(await browser.evaluate('document.querySelector("[aria-label=需求文档文字]").value'),text)
+    await browser.evaluate(`__submit(document.querySelector('.project-generator'))`)
+    await browser.waitFor('!document.querySelector(".project-proposal").hidden')
+    const request=await browser.evaluate('__calls.find(call=>call.command==="ai_project_generate").args.request')
+    assert.equal(request.requirementsText,text)
+    assert.equal(request.instruction,'根据所选依据生成 ttt 测试用例。')
+    await browser.evaluate(selectFile('正文过长.txt','x'.repeat(500001)))
+    await browser.waitFor('document.querySelector("[data-generation-feedback]").textContent.includes("单次处理上限")')
+    assert.equal(await browser.evaluate('document.querySelector("[aria-label=需求文档文字]").value'),text)
     await browser.evaluate(`File.prototype.text=()=>new Promise(resolve=>window.__finishRead=resolve)`)
     await browser.evaluate(selectFile('读取中.txt','新的正文'))
     await browser.waitFor('Boolean(window.__finishRead)')
@@ -82,6 +90,32 @@ test('import keeps the 1 MiB limit and blocks the visible chooser during a pendi
     await browser.evaluate(`__finishRead('读取后的正文')`)
     await browser.waitFor('!document.querySelector(".generation-upload button").disabled')
     assert.equal(await browser.evaluate('document.querySelector("[aria-label=需求文档文字]").value'),'读取后的正文')
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('Word and HTML imports send bytes to Node, retain source locations and preserve text on parse failure',{timeout:30000},async()=>{
+  const source=fixture.replace("else if (command === 'ai_cypress_status')",`else if(command==='ai_requirements_parse'){
+    if(args.request.name==='损坏.docx')return new Response(JSON.stringify({ok:false,error:'DOCX 文件格式不匹配'}),{status:400});
+    data={text:'来源文件：'+args.request.name+'\\n[P0001] 密码为空时禁止提交',warnings:['图片未进行 OCR']};
+  }
+  else if (command === 'ai_cypress_status')`)
+  assert.notEqual(source,fixture)
+  const browser=await openBrowser(source)
+  try {
+    await showRequirements(browser)
+    for(const name of ['需求.doc','需求.docx','需求.html']) {
+      await browser.evaluate(selectFile(name,'文档字节'))
+      await browser.waitFor(`document.querySelector('[aria-label=需求文档文字]').value.includes(${JSON.stringify(name)})`)
+      assert.match(await browser.evaluate('document.querySelector("[data-generation-feedback]").textContent'),/OCR/)
+    }
+    const calls=await browser.evaluate('__calls.filter(call=>call.command==="ai_requirements_parse")')
+    assert.equal(calls.length,3)
+    for(const call of calls)assert.equal(Buffer.from(call.args.request.content,'base64').toString(),'文档字节')
+    const previous=await browser.evaluate('document.querySelector("[aria-label=需求文档文字]").value')
+    await browser.evaluate(selectFile('损坏.docx','invalid'))
+    await browser.waitFor('document.querySelector("[data-generation-feedback]").textContent.includes("格式不匹配")')
+    assert.equal(await browser.evaluate('document.querySelector("[aria-label=需求文档文字]").value'),previous)
     assert.deepEqual(browser.exceptions,[])
   }finally{await browser.close()}
 })
