@@ -561,7 +561,8 @@ baseUrl divergence from the batch manifest, hashes current config/manifest/specs
 writing, and creates a fresh `docs/generated-<id>/` directory without overwriting existing documents.
 
 The official Cypress engine checks both its npm package and matching desktop executable before
-starting rounds. Missing components show **安装 Cypress**. Installation runs the bundled npm
+starting rounds. Missing components show **安装 Cypress** beside the bottom status message;
+the footer stays visible when the runner content scrolls, including in small windows. Installation runs the bundled npm
 CLI and Cypress install/verify entrypoints with the AI service's own `process.execPath`; users
 need no separate Node/npm installation. Project dependencies take precedence; otherwise packages
 go to `~/.ttt/cypress/packages/<version-range-hash>` (`TTT_CYPRESS_HOME` overrides the root),
@@ -569,6 +570,9 @@ and binaries use the ordinary Cypress cache or `CYPRESS_CACHE_FOLDER`. The reque
 comes from the project's package.json, defaulting to 16.3.0. This action needs network access
 when components are absent, streams progress, and leaves failures retryable. It does not
 modify project package.json/specs, run tests or create rounds. Users click Run after installation.
+Failed installations restore the button for retry. Windows namespace entry paths use a small
+Node bootstrap that preserves the file identity, CLI arguments and project working directory;
+they are not passed directly as Node's main-entry argument.
 Existing-package startup failures retain their own diagnostic; they are not relabeled as
 missing dependencies. Chrome/Firefox still require their respective browsers to be installed.
 
@@ -743,6 +747,18 @@ explicitly selected pending feedback may be reprocessed. Production retry after 
 failure restarts the idempotent timer, and native subprocess restart restores current test-busy state.
 
 Frontend and native source repair uses current snapshots from the active ttt source workspace and keeps model tools disabled. Existing whitelisted UI JavaScript/CSS, Tauri application modules, and Cypress runner modules can be proposed and manually applied with SHA256 preflight and exclusive backups. The host does not run generated code. JavaScript gets isolated syntax/static import checks; Rust remains `not-run` until the user reviews and builds the selected checkout. Tests, Cargo manifests, dependencies, credentials/settings, the local command bridge, certificate policy, runtime AI transport and other non-whitelisted files stay protected. New files and dependencies require a normal developer change.
+
+Source and updated files are bounded by 128 KiB each and 1 MiB total, without a line-count cap
+that would reject the application's existing runner and native modules. Disabled apply actions
+show a reason in the proposal and on the button. Source application requires the matching selected
+workspace; local CSS application checks only the CSS changes against the bundled stylesheet
+checksums and resource guards, independently of the proposal's workspace identity or unrelated JS/Rust edits.
+
+Apply, local-style and rollback actions sit alongside each repair's title, including when the
+details are collapsed. Rolled-back repairs can be applied again after confirmation, using the same
+validated files and exclusive backups. Every source application still checks current source hashes,
+including after a service restart; intervening edits are never overwritten. Local CSS application
+also accepts rolled-back repairs and retains the current installed-version checks.
 
 Installed apps cannot replace their embedded JavaScript or Rust at runtime. The user can select a trusted source checkout; confirmed changes are written there and require a platform-native rebuild and installation. The selection is stored privately and can be cleared. Installing a source change into that checkout does not change the currently running app.
 

@@ -14,6 +14,35 @@ test('installed app visibly keeps feedback repair proposals read-only',{timeout:
   }finally{await browser.close()}
 })
 
+test('disabled repair actions explain missing source selection and stale stylesheet baselines',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.sourceReadOnly=true;
+    __feedbackData.repairs=[{id:'repair-blocked',state:'proposed',feedbackIds:[],sourceMatchesWorkspace:false,
+      sourceApplyReason:'请选择源码项目，再重新生成该项目的方案。',styleApplyReason:'方案 CSS 与当前安装版本不一致，请针对当前版本重新生成。',
+      files:[{path:'src/styles.css',original:'body{}',updated:'body{color:red}'}],validation:{syntax:'not-run'}}];`)
+  try {
+    await openFeedback(browser)
+    assert.match(await browser.evaluate('document.querySelector(".feedback-repair").textContent'),/请选择源码项目/)
+    assert.match(await browser.evaluate('document.querySelector(".feedback-repair").textContent'),/CSS 与当前安装版本不一致/)
+    const buttons=await browser.evaluate('[...document.querySelectorAll(".feedback-repair button")].map(node=>({disabled:node.disabled,title:node.title}))')
+    assert.equal(buttons.length,2)
+    assert.ok(buttons.every(node=>node.disabled && node.title))
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('a matching bundled CSS repair remains applicable when its source workspace identity differs',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.sourceReadOnly=true;
+    __feedbackData.repairs=[{id:'repair-style',state:'proposed',feedbackIds:[],sourceMatchesWorkspace:false,
+      sourceApplyReason:'请选择源码项目，再重新生成该项目的方案。',styleApplyReason:'',
+      files:[{path:'src/styles.css',original:'body{}',updated:'body{color:red}'}],validation:{syntax:'not-run'}}];`)
+  try {
+    await openFeedback(browser)
+    await browser.evaluate(`__click('仅应用样式到本机',document.querySelector('.feedback-repair'))`)
+    await browser.waitFor('document.querySelector("#ttt-installed-style-overrides")?.textContent.includes("color:red")')
+    assert.equal(await browser.evaluate('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
 
 test('installed app applies reviewed safe CSS locally and rolls it back without applying JavaScript or Rust',{timeout:20000},async()=>{
   const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.sourceReadOnly=true;__feedbackData.sourceWorkspace=null;__feedbackData.repairs=[{id:'repair-theme',state:'proposed',feedbackIds:[],summary:'Change the accent color.',files:[{path:'src/styles.css',original:':root { --run: #aeb8f0; }',updated:':root { --run: #dc6262; }'}],validation:{syntax:'not-run'},trigger:'manual'}];`)
@@ -68,6 +97,35 @@ async function openFeedback(browser) {
   await browser.evaluate(`__click('反馈')`)
   await browser.waitFor('__calls.some(c=>c.command==="ai_feedback_list") && ![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="刷新反馈").disabled')
 }
+
+test('rolled-back repairs show inline apply actions and can apply, roll back and apply again without toggling disclosure',{timeout:30000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.sourceWorkspace='/source';
+    __feedbackData.repairs=[{id:'repair-repeat',state:'rolled-back',feedbackIds:[],summary:'Review the color change.',
+      files:[{path:'src/styles.css',original:'body{}',updated:'body{color:red}'}],validation:{syntax:'not-run'}}];`)
+  const {evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    const apply='应用到所选源码项目（需确认）'
+    assert.equal(await js(`Boolean([...document.querySelectorAll('.feedback-repair > summary button')].find(node=>node.textContent===${JSON.stringify(apply)}))`),true)
+    for(const size of [{width:960,height:640},{width:640,height:480},{width:540,height:480}]) {
+      await browser.setViewport(size)
+      const geometry=await js(`(()=>{const heading=document.querySelector('.feedback-repair > summary'),title=heading.querySelector('.feedback-repair-title'),buttons=[...heading.querySelectorAll('button')];const t=title.getBoundingClientRect(),h=heading.getBoundingClientRect();return {sameLine:buttons.every(node=>{const r=node.getBoundingClientRect();return Math.abs((r.top+r.bottom)/2-(t.top+t.bottom)/2)<2 && r.left>=t.right && r.right<=h.right+1}),overflow:heading.scrollWidth-heading.clientWidth}})()`)
+      assert.equal(geometry.sameLine,true,JSON.stringify({size,...geometry}))
+      assert.ok(geometry.overflow<=1)
+    }
+    await js(`window.confirm=()=>false;__click(${JSON.stringify(apply)},document.querySelector('.feedback-repair'))`)
+    assert.equal(await js('document.querySelector(".feedback-repair").open'),false)
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    await js(`window.confirm=()=>true;__click(${JSON.stringify(apply)},document.querySelector('.feedback-repair'))`)
+    await waitFor('__feedbackData.repairs[0].state==="applied" && !document.querySelector(".feedback-repair button").disabled')
+    await js(`__click('回滚源码修改',document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__feedbackData.repairs[0].state==="rolled-back" && Boolean(document.querySelector(".feedback-repair > summary button")) && !document.querySelector(".feedback-repair button").disabled')
+    await js(`__click(${JSON.stringify(apply)},document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__feedbackData.repairs[0].state==="applied"')
+    assert.equal(await js('__calls.filter(c=>c.command==="ai_feedback_apply").length'),2)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
 
 test('feedback submission, local 20:00 switch, manual repair, reviewed apply and rollback are visible and do not execute proposal code',{timeout:30000},async()=>{
   const browser=await openBrowser(fixture);const {evaluate:js,waitFor}=browser

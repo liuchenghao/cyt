@@ -71,7 +71,10 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     refresh.disabled=loading
     chooseSource.disabled=busy || loading || host || running
     clearSource.disabled=busy || loading || host || running || (!data.sourceWorkspace && !data.sourceWorkspaceError)
-    for(const node of repairs.querySelectorAll('button'))node.disabled=busy || loading || host || running || (data.sourceReadOnly && !data.sourceWorkspace && node.dataset.localStyle!=='true') || node.dataset.sourceMatch==='false'
+    for(const node of repairs.querySelectorAll('button')) {
+      const reason=busy || loading?'正在处理，请稍候。':host?'测试或页面操作正在进行，请结束后重试。':running?'AI 修复正在进行，请完成或取消后重试。':node.dataset.blockReason || ''
+      node.disabled=Boolean(reason);node.title=reason
+    }
   }
   function render() {
     const selected=new Set([...entries.querySelectorAll('input:checked')].map(input=>input.value))
@@ -88,7 +91,9 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     repairs.replaceChildren()
     for(const item of [...data.repairs].reverse()) {
       const row=el('details','feedback-repair');row.dataset.repairId=item.id;row.open=activeStates.has(item.state) || item.state==='proposed'
-      const summary=el('summary',null,`${item.id} · ${states[item.state] || item.state} · ${item.trigger==='daily'?'定时':'手动'}`)
+      const summary=el('summary')
+      const label=el('span','feedback-repair-title',`${item.id} · ${states[item.state] || item.state} · ${item.trigger==='daily'?'定时':'手动'}`)
+      label.title=label.textContent;summary.append(label)
       summary.dataset.repairId=item.id;row.append(summary)
       row.append(el('p','muted',`${time(item.createdAt)} · 关联反馈：${item.feedbackIds?.join('、') || ''}`))
       if(item.state==='proposed')row.append(el('p','form-notice',data.sourceReadOnly && !data.sourceWorkspace
@@ -107,12 +112,16 @@ export function createFeedbackView({runner,getSource=()=>''}) {
         detail.append(diff);row.append(detail)
       }
       const actions=el('div','actions')
-      if(item.state==='proposed') {
+      actions.addEventListener('click',event=>{event.preventDefault();event.stopPropagation()})
+      actions.addEventListener('keydown',event=>event.stopPropagation())
+      const sourceReason=item.sourceApplyReason ?? (data.sourceReadOnly && !data.sourceWorkspace?'请选择源码项目，再重新生成该项目的方案。':item.sourceMatchesWorkspace===false?'方案来自其他源码项目，请选择原项目或重新生成。':'')
+      if(['proposed','rolled-back'].includes(item.state)) {
         const apply=button(data.sourceWorkspace?'应用到所选源码项目（需确认）':'应用到当前源码项目（需确认）',()=>{
           if(!window.confirm(`确认将这份方案写入${data.sourceWorkspace?'所选源码项目':'当前源码项目'}？只做静态检查，不代表功能正确；不会更新运行中的安装版。`))return
           void perform(async()=>{await call('ai_feedback_apply',{repairId:item.id});feedback.set('方案已写入源码项目并保留原文备份。JavaScript/Rust 变更须按平台构建、安装并验证。','ok')})
         })
-        apply.dataset.sourceMatch=String(item.sourceMatchesWorkspace!==false)
+        apply.dataset.blockReason=sourceReason
+        if(sourceReason)row.append(el('p','form-notice',`源码应用：${sourceReason}`))
         actions.append(apply)
         const hasCss=item.files?.some(file=>['src/styles.css','src/workspace.css'].includes(file.path))
         if(data.installed && hasCss) {
@@ -128,7 +137,9 @@ export function createFeedbackView({runner,getSource=()=>''}) {
             })
           })
           style.dataset.localStyle='true'
-          style.dataset.sourceMatch=String(localStyleApplied || item.sourceMatchesWorkspace!==false)
+          const styleReason=localStyleApplied?'':item.styleApplyReason || ''
+          style.dataset.blockReason=styleReason
+          if(styleReason)row.append(el('p','form-notice',`本机样式：${styleReason}`))
           actions.append(style)
         }
       }
@@ -137,10 +148,12 @@ export function createFeedbackView({runner,getSource=()=>''}) {
           if(!window.confirm('确认恢复此方案的原文？如果源码后来又有修改，会拒绝覆盖。'))return
           void perform(async()=>{await call('ai_feedback_rollback',{repairId:item.id});feedback.set('已回滚源码修改。','ok')})
         })
-        rollback.dataset.sourceMatch=String(item.sourceMatchesWorkspace!==false)
+        rollback.dataset.blockReason=sourceReason
+        if(sourceReason)row.append(el('p','form-notice',`源码回滚：${sourceReason}`))
         actions.append(rollback)
       }
-      row.append(actions);repairs.append(row)
+      if(actions.childElementCount)summary.append(actions)
+      repairs.append(row)
     }
     if(!data.repairs.length)repairs.append(el('p','muted','尚无修复任务。'))
     if(reviewId) {

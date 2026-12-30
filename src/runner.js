@@ -34,7 +34,7 @@ const nodeTasks = () => engineSelect.value === 'rust-node'
 const cypressInstall = el('button',null,'安装 Cypress')
 cypressInstall.type='button';cypressInstall.hidden=true
 cypressInstall.setAttribute('aria-label','使用软件自带 Node 安装 Cypress')
-engineNotice.after(cypressInstall)
+banner.before(cypressInstall)
 let cypressInstallId=''
 subscribe('ai-event',event=>{
   if(event.type==='cypress-install' && cypressInstallId && event.id===cypressInstallId) {

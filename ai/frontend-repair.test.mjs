@@ -8,6 +8,27 @@ import { fixture, proposal, waitJob, originalUI, updatedUI } from './feedback-te
 
 const source = context => path.join(context.root, 'src/ui.js')
 
+test('feedback can capture the current application sources including runner files over 500 lines', () => {
+  const root = fs.realpathSync.native(new URL('../', import.meta.url))
+  const snapshots = captureSources(root)
+  assert.ok(snapshots.find(file => file.path === 'src/runner.js'))
+  assert.ok(snapshots.find(file => file.path === 'src-tauri/src/lib.rs'))
+})
+
+test('a repair preserves and applies existing source files longer than 500 lines', async t => {
+  const context = fixture(t)
+  const current = originalUI + '// retained user code\n'.repeat(600)
+  const updated = updatedUI + '// retained user code\n'.repeat(600)
+  fs.writeFileSync(source(context), current)
+  context.output({summary:'Fix the label while preserving existing code.',changes:[{path:'src/ui.js',updated}]})
+  const entry = await proposal(context)
+  assert.equal(entry.state, 'proposed', entry.error)
+  await context.runtime.dispatch('ai_feedback_apply', {repairId:entry.id})
+  assert.equal(fs.readFileSync(source(context), 'utf8'), updated)
+  await context.runtime.dispatch('ai_feedback_rollback', {repairId:entry.id})
+  assert.equal(fs.readFileSync(source(context), 'utf8'), current)
+})
+
 test('frontend-repair proposes from CURRENT edits with tools off, isolated syntax-only checks, and applies/rolls back across restart', async t => {
   const context = fixture(t)
   const current = originalUI + 'export const userEdit = true\n'
@@ -43,6 +64,31 @@ test('frontend-repair proposes from CURRENT edits with tools off, isolated synta
   assert.equal(fs.readFileSync(source(context), 'utf8'), current)
   assert.equal(restarted.store.list().feedback[0].state, 'pending')
   assert.equal(fs.readdirSync(backupDirectory).length, 2)
+})
+
+test('rolled-back repairs can be reapplied across restart using the same backups and still reject intervening edits', async t => {
+  const context = fixture(t)
+  const entry = await proposal(context)
+  await context.runtime.dispatch('ai_feedback_apply', {repairId:entry.id})
+  await context.runtime.dispatch('ai_feedback_rollback', {repairId:entry.id})
+  const backups = context.runtime.store.getRepair(entry.id).backups
+  await context.runtime.close()
+  const restarted = new FeedbackRuntime(context.dependencies)
+  t.after(()=>restarted.close())
+  for (let round=0; round<2; round++) {
+    assert.equal((await restarted.dispatch('ai_feedback_apply', {repairId:entry.id})).state, 'applied')
+    assert.equal(fs.readFileSync(source(context),'utf8'), updatedUI)
+    assert.equal(restarted.store.list().feedback[0].state, 'resolved')
+    assert.deepEqual(restarted.store.getRepair(entry.id).backups, backups)
+    assert.equal((await restarted.dispatch('ai_feedback_rollback', {repairId:entry.id})).state, 'rolled-back')
+    assert.equal(fs.readFileSync(source(context),'utf8'), originalUI)
+    assert.equal(restarted.store.list().feedback[0].state, 'pending')
+  }
+  fs.writeFileSync(source(context),'export const userEdit="keep"\n')
+  await assert.rejects(restarted.dispatch('ai_feedback_apply', {repairId:entry.id}), /Stale/)
+  assert.equal(restarted.store.getRepair(entry.id).state, 'rolled-back')
+  assert.match(fs.readFileSync(source(context),'utf8'), /keep/)
+  assert.equal(fs.readdirSync(path.join(restarted.store.directory,'backups')).length, 2)
 })
 
 test('feedback repair receives package guidance as data without changing tools or source', async t => {
@@ -90,10 +136,10 @@ test('frontend-repair rejects symlink paths, stale application and stale rollbac
   assert.throws(() => captureSources(context.root), /Symlink/)
 })
 
-test('frontend-repair rejects symlink source directory, dangling file and oversized/overlong snapshots', t => {
+test('frontend-repair rejects symlink source directory, dangling file and oversized snapshots', t => {
   const context = fixture(t)
   fs.writeFileSync(source(context), 'x\n'.repeat(501))
-  assert.throws(() => captureSources(context.root), /500 lines/)
+  assert.equal(captureSources(context.root)[0].original, 'x\n'.repeat(501))
   fs.writeFileSync(source(context), 'x'.repeat(128 * 1024 + 1))
   assert.throws(() => captureSources(context.root), /limit/)
   fs.rmSync(source(context))

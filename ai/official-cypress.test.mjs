@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { cypressStatus, installCypress, binaryPath, nodeEnvironment, runNode } from './cypress-runtime.mjs'
+import { createRequire } from 'node:module'
+import { cypressStatus, installCypress, binaryPath, nodeEnvironment, runNode, nodeArguments } from './cypress-runtime.mjs'
 
 function environment(t,values) {
   for(const [key,value] of Object.entries(values)) {
@@ -112,6 +113,27 @@ test('Node child runs with the current executable even with no system Node or np
   await runNode(entry,[output],{cwd:root,env:{...nodeEnvironment(),PATH:root},onProgress:text=>{progress+=text}})
   assert.deepEqual(JSON.parse(fs.readFileSync(output,'utf8')),{execPath:process.execPath,node:process.execPath})
   assert.match(progress,/component ready/)
+})
+
+test('Windows namespace installation entries preserve CLI arguments and cwd through a Node bootstrap',t=>{
+  for(const entry of [String.raw`\\?\C:\Program Files\ttt\runtime\node_modules\npm\bin\npm-cli.js`,String.raw`\\?\UNC\server\share\Cypress\bin\cypress`]) {
+    const args=nodeArguments(entry,['install'])
+    assert.equal(args[0],'--eval')
+    assert.equal(args[2],entry)
+    assert.deepEqual(args.slice(3),['install'])
+  }
+  const root=directory(t),entry=path.join(root,'安装入口 with spaces.cjs')
+  fs.writeFileSync(entry,`console.log(JSON.stringify({argv:process.argv.slice(1),cwd:process.cwd()}))`)
+  const args=nodeArguments(String.raw`\\?\C:\fixture\entry.cjs`,['install','--literal=$value'])
+  args[2]=entry
+  const result=spawnSync(process.execPath,args,{cwd:root,encoding:'utf8'})
+  assert.equal(result.status,0,result.stderr)
+  assert.deepEqual(JSON.parse(result.stdout),{argv:[entry,'install','--literal=$value'],cwd:fs.realpathSync.native(root)})
+  const require=createRequire(import.meta.url)
+  args[2]=path.join(path.dirname(require.resolve('npm/package.json')),'bin/npm-cli.js')
+  const npm=spawnSync(process.execPath,[...args.slice(0,3),'--version'],{cwd:root,encoding:'utf8'})
+  assert.equal(npm.status,0,npm.stderr)
+  assert.equal(npm.stdout.trim(),require('npm/package.json').version)
 })
 
 test('stuck Cypress installation times out even if its child ignores termination',async t=>{

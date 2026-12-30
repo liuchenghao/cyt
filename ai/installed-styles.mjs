@@ -4,7 +4,7 @@ import { readSource } from './frontend-validation.mjs'
 
 const paths = ['src/styles.css', 'src/workspace.css']
 const safeCss = value => typeof value === 'string' && value.trim() && Buffer.byteLength(value) <= 128 * 1024
-  && value.split('\n').length - (value.endsWith('\n') ? 1 : 0) <= 500
+  && !value.includes('\0')
   && !/@import\b|url\s*\(|\\|expression\s*\(|-moz-binding|behavior\s*:/i.test(value)
 
 export class InstalledStyles {
@@ -33,13 +33,25 @@ export class InstalledStyles {
     })
     return { repairId: state.repairId, files: Object.keys(state.files), css: stale?'':paths.filter(file => state.files[file]).map(file => state.files[file]).join('\n'), stale }
   }
-  apply(entry) {
-    if (!entry || entry.state !== 'proposed' || !/^repair-\d{8}$/.test(entry.id) || !Array.isArray(entry.files)) throw new Error('只能应用待审阅的样式方案。')
+  applyReason(entry) {
+    if (!entry || !['proposed', 'rolled-back'].includes(entry.state) || !/^repair-\d{8}$/.test(entry.id) || !Array.isArray(entry.files)) return '只能应用待审阅或已回滚的样式方案。'
     const files = entry.files.filter(file => paths.includes(file.path))
-    if (!files.length) throw new Error('该方案不包含可直接应用的界面样式。')
+    if (!files.length) return '该方案不包含可直接应用的界面样式。'
+    for (const file of files) {
+      if (!safeCss(file.updated)) return '方案 CSS 包含不支持的资源或超出大小限制，请在源码项目审阅并应用。'
+      if (typeof file.original !== 'string' || sha256(file.original) !== file.originalSha256 || sha256(file.updated) !== file.updatedSha256) return '方案 CSS 校验和不一致，请重新生成方案。'
+      try {
+        if (sha256(readSource(this.bundledRoot, file.path)) !== file.originalSha256) return '方案 CSS 与当前安装版本不一致，请针对当前版本重新生成，或在对应源码项目应用后重新打包。'
+      } catch { return '当前安装版本的 CSS 不可读取，请重新安装完整应用。' }
+    }
+    return ''
+  }
+  apply(entry) {
+    const reason = this.applyReason(entry)
+    if (reason) throw new Error(reason)
+    const files = entry.files.filter(file => paths.includes(file.path))
     const nextFiles = {},base={}
     for (const file of files) {
-      if (!safeCss(file.updated) || sha256(readSource(this.bundledRoot, file.path)) !== file.originalSha256) throw new Error('方案 CSS 与当前安装版本不一致或包含远程资源，不能直接应用；请在源码项目应用后重新打包。')
       nextFiles[file.path] = file.updated;base[file.path]=file.originalSha256
     }
     const backup = path.join(path.dirname(this.file), `installed-styles-${entry.id}.json`)

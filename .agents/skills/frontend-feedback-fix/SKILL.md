@@ -10,7 +10,7 @@ Propose a minimal repair using the selected source workspace snapshots. The host
 ## Workflow
 
 1. **Evidence.** Match each feedback item to a responsibility in the supplied sources. Separate observed behavior from guesses. Account for every selected feedback ID; describe unsupported or conflicting requests as unresolved.
-2. **Preservation.** Start from the current snapshots, including unsaved-to-Git user edits. Keep existing assertions and unrelated behavior. Change only supplied files and stay within 500 lines per file.
+2. **Preservation.** Start from the current snapshots, including unsaved-to-Git user edits. Keep existing assertions and unrelated behavior. Change only supplied files, stay within 128 KiB per file and 1 MiB total changed source, and preserve complete existing files even when they exceed 500 lines.
 3. **Scope.** Use existing paths from the host whitelist. Frontend paths are under `src/`; desktop application and runner paths are under `src-tauri/src/` and `core/src/`. Do not change tests, manifests, dependencies, build scripts, credentials, package configuration or this Skill. Return complete updated files only.
 4. **Review.** Describe the change, uncertainty and concrete manual verification. JavaScript syntax checks do not establish application correctness. Rust proposals require native Cargo validation. No build or business regression has run unless the host explicitly reports it.
 5. **Output.** Return exactly one JSON object with `summary` and nonempty `changes`. Each change has only `path` and `updated`; the host captures originals and hashes itself. Include no commands or echoed originals.

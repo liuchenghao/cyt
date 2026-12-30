@@ -76,9 +76,18 @@ export function nodeEnvironment() {
   return env
 }
 
+export function nodeArguments(entry,args) {
+  // Windows native realpath returns namespace paths. Load the exact file from a
+  // small Node bootstrap so it is not interpreted as a CLI main-entry path.
+  // process.argv stays [node, entry, ...args], as expected by npm and Cypress.
+  return entry.startsWith('\\\\?\\')
+    ? ['--eval','require(require("node:fs").realpathSync.native(process.argv[1]))',entry,...args]
+    : [entry,...args]
+}
+
 export function runNode(entry,args,{cwd,env=nodeEnvironment(),onProgress=()=>{},timeout=15*60*1000}={}) {
   return new Promise((resolve,reject)=>{
-    const child=spawn(process.execPath,[entry,...args],{cwd,env,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']})
+    const child=spawn(process.execPath,nodeArguments(entry,args),{cwd,env,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']})
     let tail='', timedOut=false
     const capture=chunk=>{const text=redactReportText(chunk.toString());tail=(tail+text).slice(-6000);onProgress(text)}
     child.stdout.on('data',capture);child.stderr.on('data',capture)

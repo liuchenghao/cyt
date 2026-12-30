@@ -101,6 +101,29 @@ test('installed app applies a bundled CSS repair without a source checkout and k
   assert.equal((await runtime.dispatch('ai_feedback_style_rollback',{repairId:entry.id})).css,'')
 })
 
+test('matching bundled CSS can be applied from a selected checkout without unrelated JavaScript changes',async t=>{
+  const f=fixture(t),original='body { color: black; }\n',updated='body { color: red; }\n'
+  fs.writeFileSync(path.join(f.root,'src/styles.css'),original)
+  const runtime=new FeedbackRuntime({...f.dependencies,sourceReadOnly:true})
+  t.after(()=>runtime.close())
+  const root=sourceWorkspace(f.base,f.root)
+  fs.writeFileSync(path.join(root,'src/styles.css'),original)
+  await runtime.dispatch('ai_feedback_source_set',{path:root})
+  f.output({summary:'Reviewed color and label.',changes:[{path:'src/styles.css',updated},{path:'src/ui.js',updated:'export const label="reviewed"\n'}]})
+  await runtime.dispatch('ai_feedback_create',{text:'Change the accent color'})
+  const queued=await runtime.dispatch('ai_feedback_run'),entry=await waitJob(runtime,queued.id)
+  assert.equal(entry.state,'proposed',entry.error)
+  fs.writeFileSync(path.join(root,'src/ui.js'),'export const userEdit=true\n')
+  await runtime.dispatch('ai_feedback_source_set',{path:null})
+  const listed=(await runtime.dispatch('ai_feedback_list')).repairs.find(item=>item.id===entry.id)
+  assert.equal(listed.sourceMatchesWorkspace,false)
+  assert.match(listed.sourceApplyReason,/请选择源码项目/)
+  assert.equal(listed.styleApplyReason,'')
+  assert.equal((await runtime.dispatch('ai_feedback_style_apply',{repairId:entry.id})).css,updated)
+  assert.equal(fs.readFileSync(path.join(root,'src/ui.js'),'utf8'),'export const userEdit=true\n')
+  assert.equal(fs.readFileSync(path.join(f.root,'src/styles.css'),'utf8'),original)
+})
+
 test('installed CSS overlay applies only trusted bundled stylesheet revisions and restores the previous overlay',t=>{
   const f=fixture(t),storage=path.join(f.base,'style-data')
   fs.mkdirSync(storage,{mode:0o700})
@@ -109,12 +132,35 @@ test('installed CSS overlay applies only trusted bundled stylesheet revisions an
   const original=':root { --run: #aeb8f0; }\n',updated=':root { --run: #dc6262; }\n'
   fs.writeFileSync(path.join(base,'src/styles.css'),original)
   const styles=new InstalledStyles(storage,base)
-  const entry={id:'repair-00000001',state:'proposed',files:[{path:'src/styles.css',originalSha256:sha256(original),updated}]}
+  const entry={id:'repair-00000001',state:'proposed',files:[{path:'src/styles.css',original,originalSha256:sha256(original),updated,updatedSha256:sha256(updated)}]}
   assert.deepEqual(styles.apply(entry),{repairId:entry.id,files:['src/styles.css'],css:updated,stale:false})
   assert.equal(fs.readFileSync(path.join(base,'src/styles.css'),'utf8'),original)
   assert.equal(new InstalledStyles(storage,base).get().css,updated)
+  assert.equal(styles.rollback(entry.id).css,'')
+  entry.state='rolled-back'
+  assert.equal(styles.apply(entry).css,updated)
   fs.writeFileSync(path.join(base,'src/styles.css'),':root { --run: #3399cc; }\\n')
   assert.deepEqual(styles.get(),{repairId:entry.id,files:['src/styles.css'],css:'',stale:true})
   assert.deepEqual(styles.rollback(entry.id),{repairId:null,files:[],css:'',stale:false})
   assert.throws(()=>styles.apply({...entry,files:[{...entry.files[0],updated:'body { background: url(https://example.test/x); }'}]}),/remote resources|远程资源|CSS/)
+})
+
+test('installed CSS over 500 lines retains checksum and current-version checks',async t=>{
+  const f=fixture(t),original='/* retained stylesheet */\n'.repeat(600)+'body{color:black}\n',updated=original.replace('color:black','color:red')
+  fs.writeFileSync(path.join(f.root,'src/styles.css'),original)
+  const runtime=new FeedbackRuntime({...f.dependencies,sourceReadOnly:true})
+  t.after(()=>runtime.close())
+  f.output({summary:'Change the color while preserving the stylesheet.',changes:[{path:'src/styles.css',updated}]})
+  await runtime.dispatch('ai_feedback_create',{text:'Change the color'})
+  const queued=await runtime.dispatch('ai_feedback_run'),entry=await waitJob(runtime,queued.id)
+  assert.equal(entry.state,'proposed',entry.error)
+  runtime.store.state.repairs.find(item=>item.id===entry.id).files[0].updated='body{color:green}'
+  await assert.rejects(runtime.dispatch('ai_feedback_style_apply',{repairId:entry.id}),/校验和/)
+  runtime.store.state.repairs.find(item=>item.id===entry.id).files[0].updated=updated
+  assert.equal((await runtime.dispatch('ai_feedback_style_apply',{repairId:entry.id})).css,updated)
+  await runtime.dispatch('ai_feedback_style_rollback',{repairId:entry.id})
+  fs.writeFileSync(path.join(f.root,'src/styles.css'),'body{color:blue}')
+  const listed=(await runtime.dispatch('ai_feedback_list')).repairs.find(item=>item.id===entry.id)
+  assert.match(listed.styleApplyReason,/CSS 与当前安装版本不一致/)
+  await assert.rejects(runtime.dispatch('ai_feedback_style_apply',{repairId:entry.id}),/CSS 与当前安装版本不一致/)
 })

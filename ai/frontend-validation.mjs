@@ -29,7 +29,7 @@ export function sourcePath(root, relative) {
   return checkedPath(path.join(root, relative))
 }
 export function boundedSource(value) {
-  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || Buffer.byteLength(value) > MAX_SOURCE_BYTES || value.split('\n').length - (value.endsWith('\n') ? 1 : 0) > 500) throw new Error('Frontend source must be nonempty, <=128 KiB and <=500 lines')
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || Buffer.byteLength(value) > MAX_SOURCE_BYTES) throw new Error('Frontend source must be nonempty and <=128 KiB')
   return value
 }
 export function readSource(root, relative) {

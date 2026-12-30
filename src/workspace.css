@@ -2,8 +2,9 @@
 
 .workspace { min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 .main { height: 100%; }
-.runner-status-footer { min-height: 20px; min-width: 0; max-height: 72px; overflow: auto; }
-.runner-status-footer > .banner { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.runner-status-footer { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: flex-start; gap: 8px; min-height: 20px; min-width: 0; max-height: 72px; overflow: auto; background: var(--bg); }
+.runner-status-footer > button { flex: 0 0 auto; }
+.runner-status-footer > .banner { flex: 1; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .workspace-nav { display: grid; gap: 3px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
 .workspace-nav button { text-align: left; border-color: transparent; color: var(--muted); padding: 0 10px; }
 .workspace-nav button.active { background: rgba(174, 184, 240, 0.1); color: var(--ink); }
@@ -88,7 +89,13 @@ textarea:focus-visible, summary:focus-visible { outline: 1px solid var(--run); o
 .feedback-entry { border-bottom: 1px solid var(--line); padding: 10px 0; }
 .feedback-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
 .feedback-repair { padding: 10px 0; border-top: 1px solid var(--line); }
-.feedback-repair > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.feedback-repair > summary { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; color: var(--muted); font-size: 13px; }
+.feedback-repair > summary::-webkit-details-marker { display: none; }
+.feedback-repair > summary::before { content: '▸'; flex: 0 0 auto; }
+.feedback-repair[open] > summary::before { content: '▾'; }
+.feedback-repair-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feedback-repair > summary .actions { flex: 0 0 auto; flex-wrap: nowrap; gap: 6px; }
+.feedback-repair > summary button { flex: 0 0 auto; }
 .operation-logs-view { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: hidden; }
 .operation-logs-view > .view-heading, .operation-logs-view > .log-controls, .operation-logs-view > .form-notice { flex: 0 0 auto; margin: 0; }
 .operation-logs-view > .form-notice { max-height: min(64px, 6vh); overflow: auto; }

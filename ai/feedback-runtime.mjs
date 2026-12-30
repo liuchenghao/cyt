@@ -83,7 +83,12 @@ export class FeedbackRuntime {
         object(args, [])
         const value = this.store.list()
         const styleState=this.styles.get()
-        return {...value,repairs:value.repairs.map(item=>({...item,sourceMatchesWorkspace:item.rootHash===this.repair.rootHash,localStyleApplied:styleState.repairId===item.id})),sourceReadOnly:!this.canApply(),sourceWorkspace:this.sourceWorkspace,installed:this.sourceReadOnly,installedStyleRepairId:styleState.repairId,installedStyleStale:styleState.stale,sourceWorkspaceError:this.sourceWorkspaceError}
+        return {...value,repairs:value.repairs.map(item=>({
+          ...item,sourceMatchesWorkspace:item.rootHash===this.repair.rootHash,localStyleApplied:styleState.repairId===item.id,
+          sourceApplyReason:!this.canApply()?'请选择源码项目，再重新生成该项目的方案；安装版的 JavaScript、Rust 修改需重新构建并安装。'
+            :item.rootHash!==this.repair.rootHash?'方案来自其他源码项目，请选择原项目，或针对当前项目重新生成方案。':'',
+          styleApplyReason:this.sourceReadOnly?this.styles.applyReason(item):'本机样式覆盖只适用于安装版。',
+        })),sourceReadOnly:!this.canApply(),sourceWorkspace:this.sourceWorkspace,installed:this.sourceReadOnly,installedStyleRepairId:styleState.repairId,installedStyleStale:styleState.stale,sourceWorkspaceError:this.sourceWorkspaceError}
       }
       case 'ai_feedback_source_set': object(args, ['path']); return this.setSourceWorkspace(args.path ?? null)
       case 'ai_feedback_style_get': object(args, []); return this.styles.get()
@@ -92,7 +97,6 @@ export class FeedbackRuntime {
         if (!this.sourceReadOnly) throw new Error('本机样式覆盖只适用于安装版。')
         if (this.busy()) throw new Error('当前测试或 AI 操作正在进行，暂不能应用样式。')
         const entry = this.store.getRepair(args.repairId)
-        this.repair.assertManual(entry); this.repair.preflight(entry, 'apply')
         const result = this.styles.apply(entry)
         this.operation(entry, 'applied')
         return result
@@ -187,7 +191,7 @@ export class FeedbackRuntime {
       'Dynamic imports/import.meta are forbidden', 'Unsafe import path', 'New out-of-scope frontend import',
       'New/obfuscated CSS imports or URLs are forbidden', 'Unsafe code loading/evaluation',
       'Unsafe template expression', 'Escaped import paths are forbidden', 'Symlink paths are forbidden',
-      'Frontend source must be nonempty, <=128 KiB and <=500 lines', 'Frontend proposal contains configured credentials',
+      'Frontend source must be nonempty and <=128 KiB', 'Frontend proposal contains configured credentials',
       'Frontend source contains configured credentials; remove them before repair',
       'Session cannot disable model tools', 'Frontend model did not finish a valid text proposal',
     ]
