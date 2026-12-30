@@ -931,6 +931,13 @@ then `npm run test:windows`. The platform config builds a current-user Chinese/E
 bundling Windows Node, npm CLI, document/rendering modules and SDK resources under `runtime/`. WebView2's embedded bootstrapper
 may require network access on first installation. Windows code signing is not configured.
 
+Before launching Tauri, `build:windows` checks required package versions against the lockfile,
+including development tools. Missing or mismatched packages trigger one
+`npm ci --include=dev --include=optional --install-strategy=hoisted` using the launching Node/npm,
+followed by another check. Complete installations skip this step. Dependency synchronization may
+need network access; npm errors stop the build with its output preserved. The check does not rewrite
+the lockfile and rejects mismatched package declarations before installation.
+
 The WebView2 evaluation path preserves JSON values and reports exceptions explicitly; document-created
 route scripts replace only the runner's owned script. Windows browser discovery uses Program Files
 and LOCALAPPDATA, and owned browser processes use `taskkill /T`. Packaged resources use USERPROFILE,

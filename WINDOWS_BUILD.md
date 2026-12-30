@@ -12,23 +12,9 @@ npm run build:windows
 npm run test:windows
 ```
 
-### 准备资源时报缺少 `node_modules/lie`
-
-此错误发生在复制 Node 运行依赖时，尚未开始 Rust 编译。`lie` 是
-`mammoth → jszip → lie → immediate` 文档解析依赖链的一部分，Windows 也需要，不能跳过。
-日志说明本地安装目录与锁文件不完整对应；仅凭该日志无法区分未重装依赖、安装中断或安装布局变化。
-同步源码后，在当前 Windows 项目根目录执行：
-
-```powershell
-npm ci --include=dev --include=optional
-npm ls mammoth jszip lie immediate
-npm run build:windows
-```
-
-`npm ci` 按现有 `package-lock.json` 重建 `node_modules`；保留锁文件，不必将 `lie` 单独加为直接依赖。
-若安装命令失败，先处理 npm 返回的下载、权限或文件占用错误，再重新构建。
-不要从 macOS 或其他平台复制 `node_modules`，PNG 渲染等依赖包含平台原生模块。
-准备脚本会在替换暂存资源前汇总所有缺失或损坏的运行依赖；其他平台未安装的可选依赖仍可跳过。
+`build:windows` 在启动 Tauri 前检查锁文件中的必需依赖（包含构建用的开发依赖）。缺失、元数据损坏或版本不符时，自动执行
+`npm ci --include=dev --include=optional --install-strategy=hoisted`，按锁文件重建安装目录，复查通过后再打包；依赖齐全时跳过安装。
+同步安装可能需要网络，使用启动构建的 Node/npm，不依赖尚未安装的项目内 `npm` 包。安装失败立即停止并显示 npm 原始输出；依赖声明与锁文件不一致时也会停止，不自动改写锁文件。
 
 安装包输出：
 
@@ -45,6 +31,24 @@ target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 修改源码不会更新已安装的旧 EXE。请在 Windows 工作区重新执行上面的构建与验证命令，再安装新生成的完整安装包。
 
 不要只拷贝编译目录中的 `ttt.exe`：它需要旁边的 `runtime/`。`test:windows` 会把 EXE 和运行资源复制到临时目录，使用临时用户/设置目录和只含系统目录的 PATH，验证页面探测、两份不同拦截的用例、真实报告、实际 SDK + 本地 mock SSE、PNG/XMind 和脱敏日志；不会运行真实远端业务、修改原规格或自动应用反馈修复。
+
+### 准备资源时报缺少 `node_modules/lie` 等依赖
+
+此错误发生在复制 Node 运行依赖时，尚未开始 Rust 编译。`lie` 是
+`mammoth → jszip → lie → immediate` 文档解析依赖链的一部分，Windows 也需要，不能跳过。
+日志说明本地安装目录与锁文件不完整对应；仅凭该日志无法区分未重装依赖、安装中断或安装布局变化。
+同步最新的 `package.json` 和 `scripts/ensure-build-dependencies.mjs` 后，`npm run build:windows` 会先自动检查并恢复依赖。也可在当前 Windows 项目根目录手动执行：
+
+```powershell
+npm ci --include=dev --include=optional --install-strategy=hoisted
+npm ls mammoth jszip lie immediate
+npm run build:windows
+```
+
+`npm ci` 按现有 `package-lock.json` 重建 `node_modules`；保留锁文件，不必将 `lie` 单独加为直接依赖。
+若安装命令失败，先处理 npm 返回的下载、权限或文件占用错误，再重新构建。
+不要从 macOS 或其他平台复制 `node_modules`，PNG 渲染等依赖包含平台原生模块。
+准备脚本会在替换暂存资源前汇总所有缺失或损坏的运行依赖；其他平台未安装的可选依赖仍可跳过。
 
 ## 开发调试与 Rust 单测
 
