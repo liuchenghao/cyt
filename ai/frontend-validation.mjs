@@ -28,13 +28,13 @@ export function sourcePath(root, relative) {
   checkedPath(root, { directory: true })
   return checkedPath(path.join(root, relative))
 }
-export function boundedSource(value) {
-  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || Buffer.byteLength(value) > MAX_SOURCE_BYTES) throw new Error('Frontend source must be nonempty and <=128 KiB')
+export function boundedSource(value, {allowEmpty=false} = {}) {
+  if (typeof value !== 'string' || (!allowEmpty && !value.trim()) || value.includes('\0') || Buffer.byteLength(value) > MAX_SOURCE_BYTES) throw new Error('Frontend source must be nonempty and <=128 KiB')
   return value
 }
 export function readSource(root, relative) {
   const target = sourcePath(root, relative)
-  return boundedSource(privateRead(target, MAX_SOURCE_BYTES))
+  return boundedSource(privateRead(target, MAX_SOURCE_BYTES),{allowEmpty:relative.endsWith('.css')})
 }
 export function captureSources(root) {
   const snapshots = []
@@ -69,7 +69,7 @@ export function parseChanges(output, snapshots) {
     const snapshot = snapshots.find(item => item.path === change.path)
     if (!snapshot || seen.has(change.path)) throw new Error('Denied or duplicate frontend source path')
     seen.add(change.path)
-    const updated = boundedSource(change.updated)
+    const updated = boundedSource(change.updated,{allowEmpty:change.path.endsWith('.css')})
     total += Buffer.byteLength(updated)
     if (total > MAX_TOTAL) throw new Error('Frontend changes exceed 1 MiB')
     if (updated === snapshot.original) throw new Error('Frontend change is a no-op')
@@ -104,13 +104,7 @@ function imports(source) {
   return values
 }
 export function guardImports(file, snapshots) {
-  if (file.path.endsWith('.css')) {
-    // No build is executed; retain only trusted original static stylesheet URLs.
-    const directives = source => source.match(/@import\b[^;]*;|url\s*\([^)]*\)/gi) || []
-    const original = new Set(directives(file.original))
-    if (directives(file.updated).some(item => !original.has(item)) || /\\|@\s*import/i.test(file.updated.replace(/@import\b[^;]*;/gi, ''))) throw new Error('New/obfuscated CSS imports or URLs are forbidden')
-    return
-  }
+  if (file.path.endsWith('.css')) return
   if (file.path.endsWith('.rs')) return
   const original = new Set(imports(file.original))
   for (const specifier of imports(file.updated)) {
@@ -130,6 +124,8 @@ function syntaxCheck(target, signal) {
   })
 }
 export async function validateChanges(files, snapshots, signal) {
+  signal.throwIfAborted()
+  if(files.every(file=>file.path.endsWith('.css')))return {syntax:'not-run',build:'not-run',businessRegression:'not-run',details:'CSS is not validated for syntax, rules or line count. No build or business regression tests executed.'}
   const temporary = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'frontend-validation-')))
   try {
     for (const [index, file] of files.entries()) {
@@ -141,6 +137,6 @@ export async function validateChanges(files, snapshots, signal) {
         await syntaxCheck(target, signal)
       }
     }
-    return { syntax: files.some(file => file.path.endsWith('.js')) ? 'passed' : 'not-run', build: 'not-run', businessRegression: 'not-run', details: 'JavaScript changes receive isolated node --check and static import/URL guards. Rust changes require reviewed cargo checks in the selected source workspace. CSS changes receive static import/URL guards. No build or business regression tests executed.' }
+    return { syntax: files.some(file => file.path.endsWith('.js')) ? 'passed' : 'not-run', build: 'not-run', businessRegression: 'not-run', details: 'JavaScript changes receive isolated node --check and static import guards. Rust changes require reviewed cargo checks in the selected source workspace. CSS is not validated for syntax, rules or line count. No build or business regression tests executed.' }
   } finally { fs.rmSync(temporary, { recursive: true, force: true }) }
 }

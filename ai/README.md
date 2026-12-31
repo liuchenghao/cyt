@@ -751,8 +751,10 @@ Frontend and native source repair uses current snapshots from the active ttt sou
 Source and updated files are bounded by 128 KiB each and 1 MiB total, without a line-count cap
 that would reject the application's existing runner and native modules. Disabled apply actions
 show a reason in the proposal and on the button. Source application requires the matching selected
-workspace; local CSS application checks only the CSS changes against the bundled stylesheet
-checksums and resource guards, independently of the proposal's workspace identity or unrelated JS/Rust edits.
+workspace; local CSS application checks the bundled stylesheet checksums independently of
+the proposal's workspace identity or unrelated JS/Rust edits. CSS skips syntax, rule and
+line-count validation, including `@import`, `url()` and escaped declarations; empty styles are allowed.
+Source/storage byte budgets and original-file checksums still protect the write and rollback process.
 
 Apply, local-style and rollback actions sit alongside each repair's title, including when the
 details are collapsed. Rolled-back repairs can be applied again after confirmation, using the same
@@ -760,9 +762,28 @@ validated files and exclusive backups. Every source application still checks cur
 including after a service restart; intervening edits are never overwritten. Local CSS application
 also accepts rolled-back repairs and retains the current installed-version checks.
 
+Desktop repair actions use the existing Tauri dialog plugin for native confirmation, rather than
+WebView `window.confirm`. The action is locked while awaiting confirmation; cancellation never
+sends an apply/rollback request. Operation results and failures appear below the matching repair,
+errors expand that repair, and refresh preserves both its open state and the in-session notice.
+Dialog failures restore the button for retry and are displayed in the same place.
+
+Source readiness also compares every proposed file with its captured original. A stale proposal
+names the changed whitelist files and refuses application before writing any source. Its
+**按当前源码重新生成** action resubmits the associated pending feedback to the existing worker,
+which captures current edits and produces a new proposal for review; it never forces the old
+whole-file replacement. The same hash check runs immediately before application, so changes
+after a readiness check remain protected. Reapplying a rolled-back proposal requires unchanged
+original source; otherwise regenerate against the current source workspace.
+
 Installed apps cannot replace their embedded JavaScript or Rust at runtime. The user can select a trusted source checkout; confirmed changes are written there and require a platform-native rebuild and installation. The selection is stored privately and can be cleared. Installing a source change into that checkout does not change the currently running app.
 
-Reviewed `src/styles.css` / `src/workspace.css` proposals can also be applied as a persistent user-data CSS overlay in the installed app when their original stylesheet hashes match its bundled source. The overlay rejects `@import`, `url()`, escaped rules and code-loading constructs, does not change application files, and can be rolled back. It applies only the CSS files in that proposal; any JavaScript or Rust changes still require rebuilding. A source checkout must be selected before generating proposals so Rust and runner snapshots are available.
+Reviewed `src/styles.css` / `src/workspace.css` proposals can also be applied as a persistent user-data CSS overlay in the installed app when their original stylesheet hashes match its bundled source. CSS receives no syntax or rule validation. The overlay does not change application files and can be rolled back. It applies only the CSS files in that proposal; any JavaScript or Rust changes still require rebuilding. A source checkout must be selected before generating proposals so Rust and runner snapshots are available.
+
+CSS-only records display **样式无需验证**. Historical errors mentioning `<=500 lines` came
+from older AI modules; they remain historical failures. The Node service keeps modules loaded
+for its lifetime, so frontend refresh alone cannot update it. Fully restart the source desktop
+app after changing AI modules, or rebuild and install the complete platform package.
 
 ## Versioned configuration packages and declarative plugins
 

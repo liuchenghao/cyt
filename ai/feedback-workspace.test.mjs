@@ -142,7 +142,9 @@ test('installed CSS overlay applies only trusted bundled stylesheet revisions an
   fs.writeFileSync(path.join(base,'src/styles.css'),':root { --run: #3399cc; }\\n')
   assert.deepEqual(styles.get(),{repairId:entry.id,files:['src/styles.css'],css:'',stale:true})
   assert.deepEqual(styles.rollback(entry.id),{repairId:null,files:[],css:'',stale:false})
-  assert.throws(()=>styles.apply({...entry,files:[{...entry.files[0],updated:'body { background: url(https://example.test/x); }'}]}),/remote resources|远程资源|CSS/)
+  fs.writeFileSync(path.join(base,'src/styles.css'),original)
+  const resourceStyle='body {background: url("./background.png");}'
+  assert.equal(styles.apply({...entry,files:[{...entry.files[0],updated:resourceStyle,updatedSha256:sha256(resourceStyle)}]}).css,resourceStyle)
 })
 
 test('installed CSS over 500 lines retains checksum and current-version checks',async t=>{
@@ -163,4 +165,18 @@ test('installed CSS over 500 lines retains checksum and current-version checks',
   const listed=(await runtime.dispatch('ai_feedback_list')).repairs.find(item=>item.id===entry.id)
   assert.match(listed.styleApplyReason,/CSS 与当前安装版本不一致/)
   await assert.rejects(runtime.dispatch('ai_feedback_style_apply',{repairId:entry.id}),/CSS 与当前安装版本不一致/)
+})
+
+test('installed style overlay skips CSS rule validation for long styles with imports and URLs',async t=>{
+  const f=fixture(t),original='body { color:black }\n',updated='/* unchanged style */\n'.repeat(650)+'@import "./theme.css"; body {background:url("./background.png");color:red}\n'
+  fs.writeFileSync(path.join(f.root,'src/styles.css'),original)
+  const runtime=new FeedbackRuntime({...f.dependencies,sourceReadOnly:true})
+  t.after(()=>runtime.close())
+  f.output({summary:'Review the color and assets.',changes:[{path:'src/styles.css',updated}]})
+  await runtime.dispatch('ai_feedback_create',{text:'Update the theme'})
+  const queued=await runtime.dispatch('ai_feedback_run'),entry=await waitJob(runtime,queued.id)
+  assert.equal(entry.state,'proposed',entry.error)
+  assert.equal((await runtime.dispatch('ai_feedback_style_apply',{repairId:entry.id})).css,updated)
+  assert.equal((await runtime.dispatch('ai_feedback_style_get')).css,updated)
+  assert.equal((await runtime.dispatch('ai_feedback_style_rollback',{repairId:entry.id})).css,'')
 })

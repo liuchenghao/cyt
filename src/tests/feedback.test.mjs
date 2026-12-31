@@ -49,6 +49,8 @@ test('installed app applies reviewed safe CSS locally and rolls it back without 
   const {evaluate:js,waitFor}=browser
   try {
     await openFeedback(browser)
+    assert.match(await js('document.querySelector(".feedback-repair").textContent'),/样式无需验证/)
+    assert.doesNotMatch(await js('document.querySelector(".feedback-repair").textContent'),/JavaScript 语法/)
     assert.equal(await js('document.querySelector(".feedback-view").textContent.includes("安装版目前只能查看方案")'),false)
     await js(`__click('仅应用样式到本机',document.querySelector('.feedback-repair'))`)
     await waitFor('document.querySelector("#ttt-installed-style-overrides")?.textContent.includes("#dc6262")')
@@ -69,6 +71,7 @@ test('late startup style reads cannot overwrite confirmed CSS; the rendered acce
     let initialStyle=true;
     window.__TAURI_INTERNALS__={transformCallback:()=>0,unregisterCallback(){},async invoke(command,args){
       if(command.startsWith('plugin:event|'))return 1;
+      if(command==='plugin:dialog|message')return '确认';
       const packet=command==='feedback_command'?{command:args.command,args:args.request}:{command,args};
       if(packet.command==='ai_feedback_style_get'&&initialStyle){initialStyle=false;return new Promise(resolve=>{window.__finishBootStyle=()=>resolve({css:''})})}
       const response=await fetch('http://127.0.0.1:14721/call',{body:JSON.stringify(packet)});
@@ -98,6 +101,116 @@ async function openFeedback(browser) {
   await browser.waitFor('__calls.some(c=>c.command==="ai_feedback_list") && ![...document.querySelectorAll(".feedback-view button")].find(n=>n.textContent==="刷新反馈").disabled')
 }
 
+test('stale repair lists the changed files and regenerates the selected feedback without applying old source',{timeout:20000},async()=>{
+  const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.feedback=[{id:'feedback-1',state:'pending',text:'Preserve the theme change.'}];
+    __feedbackData.repairs=[{id:'repair-stale',state:'rolled-back',feedbackIds:['feedback-1'],files:[{path:'src/workspace.css',original:'old',updated:'reviewed'}],
+      validation:{syntax:'not-run'},sourceChangedFiles:['src/workspace.css'],canRegenerate:true,sourceApplyReason:'源码已变化：src/workspace.css。请按当前源码重新生成方案。'}];`)
+  const {evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    assert.equal(await js('document.querySelector(".feedback-repair button").disabled'),true)
+    assert.match(await js('document.querySelector(".feedback-repair").textContent'),/src\/workspace\.css/)
+    await browser.setViewport({width:540,height:480})
+    const geometry=await js(`(()=>{const heading=document.querySelector('.feedback-repair > summary'),title=heading.querySelector('.feedback-repair-title'),r=heading.getBoundingClientRect(),t=title.getBoundingClientRect();return {count:heading.querySelectorAll('button').length,overflow:heading.scrollWidth-heading.clientWidth,titleWidth:t.width,inside:[...heading.querySelectorAll('button')].every(node=>{const b=node.getBoundingClientRect();return b.left>=t.right && b.right<=r.right+1})}})()`)
+    assert.equal(geometry.count,3)
+    assert.ok(geometry.inside && geometry.overflow<=1 && geometry.titleWidth>0,JSON.stringify(geometry))
+    await js(`__click('按当前源码重新生成',document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__calls.some(c=>c.command==="ai_feedback_run")')
+    assert.deepEqual(await js('__calls.find(c=>c.command==="ai_feedback_run").args'),{feedbackIds:['feedback-1']})
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    await waitFor('document.querySelector(".feedback-repairs").textContent.includes("已排队")')
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+function nativeRepairFixture() {
+  return fixture+`
+    __feedbackData.sourceWorkspace='/source';
+    __feedbackData.repairs=[{id:'repair-native',state:'rolled-back',feedbackIds:[],files:[{path:'src/ui.js',original:'old',updated:'reviewed'}],validation:{syntax:'passed'}}];
+    window.__nativeDialogs=[];
+    window.__webConfirmCalls=0;window.confirm=()=>{window.__webConfirmCalls++;return false};
+    window.__TAURI_INTERNALS__={transformCallback:()=>0,unregisterCallback(){},async invoke(command,args){
+      if(command.startsWith('plugin:event|'))return 1;
+      if(command==='plugin:dialog|message') {window.__nativeDialogs.push(args);return new Promise((resolve,reject)=>{window.__finishNativeDialog=resolve;window.__failNativeDialog=reject})}
+      const packet=command==='feedback_command'?{command:args.command,args:args.request}:{command,args};
+      if(packet.command==='ai_feedback_apply'&&window.__applyError)throw new Error('源码已被修改，请保留当前修改并重新生成方案。');
+      const response=await fetch('http://127.0.0.1:14721/call',{body:JSON.stringify(packet)});
+      const result=await response.json();if(!result.ok)throw new Error(result.error);return result.data;
+    }};`
+}
+
+test('desktop repair uses native confirmation when WebView confirm returns false and reports cancellation beside the repair',{timeout:30000},async()=>{
+  const browser=await openBrowser(nativeRepairFixture()),{evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    await js(`__click('应用到所选源码项目（需确认）',document.querySelector('.feedback-repair > summary'))`)
+    assert.equal(await js('__nativeDialogs.length'),1,'click must open the native confirmation dialog')
+    assert.equal(await js('__webConfirmCalls'),0)
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    assert.equal(await js('document.querySelector(".feedback-repair button").disabled'),true)
+    await js(`__finishNativeDialog('取消')`)
+    await waitFor('!document.querySelector(".feedback-repair button").disabled')
+    assert.match(await js('document.querySelector(".feedback-repair").textContent'),/已取消/)
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    await js(`__click('应用到所选源码项目（需确认）',document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__nativeDialogs.length===2')
+    await js(`__finishNativeDialog('确认')`)
+    await waitFor('__feedbackData.repairs[0].state==="applied" && !document.querySelector(".feedback-repair button").disabled')
+    assert.match(await js('document.querySelector(".feedback-repair").textContent'),/方案已写入/)
+    await js(`__click('回滚源码修改',document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__nativeDialogs.length===3')
+    await js(`__finishNativeDialog('确认')`)
+    await waitFor('__feedbackData.repairs[0].state==="rolled-back" && !document.querySelector(".feedback-repair button").disabled')
+    assert.match(await js('document.querySelector(".feedback-repair").textContent'),/已回滚源码修改/)
+    assert.equal(await js('__webConfirmCalls'),0)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('desktop repair shows dialog and apply failures beside the repair and restores its button for retry',{timeout:30000},async()=>{
+  const browser=await openBrowser(nativeRepairFixture()),{evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    await js(`__click('应用到所选源码项目（需确认）',document.querySelector('.feedback-repair > summary'))`)
+    assert.equal(await js('__nativeDialogs.length'),1)
+    await js(`__failNativeDialog(new Error('确认窗口未能打开，请重试'))`)
+    await waitFor('!document.querySelector(".feedback-repair button").disabled')
+    assert.match(await js('document.querySelector(".feedback-repair .form-notice.bad").textContent'),/确认窗口未能打开/)
+    await js(`window.__applyError=true;__click('应用到所选源码项目（需确认）',document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__nativeDialogs.length===2')
+    await js(`__finishNativeDialog('确认')`)
+    await waitFor('!document.querySelector(".feedback-repair button").disabled')
+    assert.match(await js('document.querySelector(".feedback-repair .form-notice.bad").textContent'),/源码已被修改/)
+    assert.equal(await js('document.querySelector(".feedback-repair").open'),true)
+    assert.equal(await js('document.querySelector(".feedback-repair .form-notice.bad").getClientRects().length>0'),true)
+    assert.equal(await js('__feedbackData.repairs[0].state'),'rolled-back')
+    await js(`__click('刷新反馈',document.querySelector('.feedback-view'))`)
+    await waitFor('![...document.querySelectorAll(".feedback-view button")].find(node=>node.textContent==="刷新反馈").disabled')
+    assert.equal(await js('document.querySelector(".feedback-repair").open'),true)
+    assert.match(await js('document.querySelector(".feedback-repair .form-notice.bad").textContent'),/源码已被修改/)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
+test('desktop local styles use native confirmation for application and rollback',{timeout:30000},async()=>{
+  const browser=await openBrowser(nativeRepairFixture()+`__feedbackData.installed=true;__feedbackData.sourceWorkspace=null;__feedbackData.sourceReadOnly=true;__feedbackData.repairs[0].files=[{path:'src/styles.css',original:'body{}',updated:'body{color:red}'}];`),{evaluate:js,waitFor}=browser
+  try {
+    await openFeedback(browser)
+    await js(`__click('仅应用样式到本机',document.querySelector('.feedback-repair > summary'))`)
+    assert.equal(await js('__nativeDialogs.length'),1)
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_style_apply")'),false)
+    await js(`__finishNativeDialog('确认')`)
+    await waitFor('Boolean(document.querySelector("#ttt-installed-style-overrides")) && !document.querySelector(".feedback-repair button[data-local-style]").disabled')
+    await js(`__click('撤销本机样式',document.querySelector('.feedback-repair > summary'))`)
+    await waitFor('__nativeDialogs.length===2')
+    await js(`__finishNativeDialog('确认')`)
+    await waitFor('!document.querySelector("#ttt-installed-style-overrides") && !document.querySelector(".feedback-repair button[data-local-style]").disabled')
+    assert.equal(await js('__webConfirmCalls'),0)
+    assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
+    assert.deepEqual(browser.exceptions,[])
+  }finally{await browser.close()}
+})
+
 test('rolled-back repairs show inline apply actions and can apply, roll back and apply again without toggling disclosure',{timeout:30000},async()=>{
   const browser=await openBrowser(fixture+`__feedbackData.installed=true;__feedbackData.sourceWorkspace='/source';
     __feedbackData.repairs=[{id:'repair-repeat',state:'rolled-back',feedbackIds:[],summary:'Review the color change.',
@@ -114,6 +227,7 @@ test('rolled-back repairs show inline apply actions and can apply, roll back and
       assert.ok(geometry.overflow<=1)
     }
     await js(`window.confirm=()=>false;__click(${JSON.stringify(apply)},document.querySelector('.feedback-repair'))`)
+    await waitFor('!document.querySelector(".feedback-repair button").disabled')
     assert.equal(await js('document.querySelector(".feedback-repair").open'),false)
     assert.equal(await js('__calls.some(c=>c.command==="ai_feedback_apply")'),false)
     await js(`window.confirm=()=>true;__click(${JSON.stringify(apply)},document.querySelector('.feedback-repair'))`)

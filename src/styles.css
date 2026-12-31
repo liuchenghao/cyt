@@ -17,6 +17,14 @@
 
 * { box-sizing: border-box; }
 
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--faint); border-radius: 5px; }
+
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--faint) transparent; }
+}
+
 html, body, #app { height: 100%; }
 
 body {

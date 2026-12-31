@@ -3,9 +3,8 @@ import { atomicPrivateWrite, privateRead, sha256 } from './feedback-safety.mjs'
 import { readSource } from './frontend-validation.mjs'
 
 const paths = ['src/styles.css', 'src/workspace.css']
-const safeCss = value => typeof value === 'string' && value.trim() && Buffer.byteLength(value) <= 128 * 1024
+const styleContent = value => typeof value === 'string' && Buffer.byteLength(value) <= 128 * 1024
   && !value.includes('\0')
-  && !/@import\b|url\s*\(|\\|expression\s*\(|-moz-binding|behavior\s*:/i.test(value)
 
 export class InstalledStyles {
   constructor(directory, bundledRoot) {
@@ -19,7 +18,7 @@ export class InstalledStyles {
   validate(state) {
     if (!state || typeof state !== 'object' || Array.isArray(state) || !('repairId' in state) || !state.files || typeof state.files !== 'object' || Array.isArray(state.files)
       || !state.base || typeof state.base !== 'object' || Array.isArray(state.base)
-      || (state.repairId !== null && !/^repair-\d{8}$/.test(state.repairId)) || Object.keys(state.files).some(file => !paths.includes(file) || !safeCss(state.files[file]))
+      || (state.repairId !== null && !/^repair-\d{8}$/.test(state.repairId)) || Object.keys(state.files).some(file => !paths.includes(file) || !styleContent(state.files[file]))
       || Object.keys(state.base).some(file => !paths.includes(file) || !/^[a-f0-9]{64}$/.test(state.base[file]))
       || Object.keys(state.files).sort().join() !== Object.keys(state.base).sort().join()) {
       throw new Error('本机样式覆盖记录无效，请保留反馈数据并检查本地权限。')
@@ -38,7 +37,7 @@ export class InstalledStyles {
     const files = entry.files.filter(file => paths.includes(file.path))
     if (!files.length) return '该方案不包含可直接应用的界面样式。'
     for (const file of files) {
-      if (!safeCss(file.updated)) return '方案 CSS 包含不支持的资源或超出大小限制，请在源码项目审阅并应用。'
+      if (!styleContent(file.updated)) return '方案 CSS 超出存储大小限制或文本格式无效，请重新生成方案。'
       if (typeof file.original !== 'string' || sha256(file.original) !== file.originalSha256 || sha256(file.updated) !== file.updatedSha256) return '方案 CSS 校验和不一致，请重新生成方案。'
       try {
         if (sha256(readSource(this.bundledRoot, file.path)) !== file.originalSha256) return '方案 CSS 与当前安装版本不一致，请针对当前版本重新生成，或在对应源码项目应用后重新打包。'

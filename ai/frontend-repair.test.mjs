@@ -15,6 +15,34 @@ test('feedback can capture the current application sources including runner file
   assert.ok(snapshots.find(file => file.path === 'src-tauri/src/lib.rs'))
 })
 
+test('CSS repair skips style validation and accepts long CSS with imports and URLs for reviewed apply and rollback',async t=>{
+  const context=fixture(t)
+  const file=path.join(context.root,'src/styles.css'),original='body {color:black}\n'
+  fs.writeFileSync(file,original)
+  const updated='/* retained stylesheet */\n'.repeat(650)+'@import "./theme.css";\nbody {background:url("./background.png"); color: red}\n'
+  context.output({summary:'Review the style change in the application.',changes:[{path:'src/styles.css',updated}]})
+  const entry=await proposal(context)
+  assert.equal(entry.state,'proposed',entry.error)
+  assert.equal(entry.validation.syntax,'not-run')
+  assert.match(entry.validation.details,/CSS.*not validated/i)
+  await context.runtime.dispatch('ai_feedback_apply',{repairId:entry.id})
+  assert.equal(fs.readFileSync(file,'utf8'),updated)
+  await context.runtime.dispatch('ai_feedback_rollback',{repairId:entry.id})
+  assert.equal(fs.readFileSync(file,'utf8'),original)
+})
+
+test('CSS repair permits clearing a stylesheet without executing JavaScript validation',async t=>{
+  const context=fixture(t),file=path.join(context.root,'src/styles.css')
+  fs.writeFileSync(file,'body {color:red}\n')
+  context.output({summary:'Clear the stylesheet after review.',changes:[{path:'src/styles.css',updated:''}]})
+  const entry=await proposal(context)
+  assert.equal(entry.state,'proposed',entry.error)
+  await context.runtime.dispatch('ai_feedback_apply',{repairId:entry.id})
+  assert.equal(fs.readFileSync(file,'utf8'),'')
+  await context.runtime.dispatch('ai_feedback_rollback',{repairId:entry.id})
+  assert.equal(fs.readFileSync(file,'utf8'),'body {color:red}\n')
+})
+
 test('a repair preserves and applies existing source files longer than 500 lines', async t => {
   const context = fixture(t)
   const current = originalUI + '// retained user code\n'.repeat(600)
@@ -89,6 +117,32 @@ test('rolled-back repairs can be reapplied across restart using the same backups
   assert.equal(restarted.store.getRepair(entry.id).state, 'rolled-back')
   assert.match(fs.readFileSync(source(context),'utf8'), /keep/)
   assert.equal(fs.readdirSync(path.join(restarted.store.directory,'backups')).length, 2)
+})
+
+test('stale source identifies changed files before application and regenerates from current edits without overwriting them', async t => {
+  const context = fixture(t)
+  const entry = await proposal(context)
+  await context.runtime.dispatch('ai_feedback_apply', {repairId:entry.id})
+  await context.runtime.dispatch('ai_feedback_rollback', {repairId:entry.id})
+  const current = originalUI+'export const laterEdit=true\n'
+  fs.writeFileSync(source(context),current)
+  const listing = await context.runtime.dispatch('ai_feedback_list')
+  const stale = listing.repairs.find(item=>item.id===entry.id)
+  assert.deepEqual(stale.sourceChangedFiles,['src/ui.js'])
+  assert.match(stale.sourceApplyReason,/src\/ui\.js/)
+  assert.equal(stale.canRegenerate,true)
+  await assert.rejects(context.runtime.dispatch('ai_feedback_apply',{repairId:entry.id}),/Stale frontend source.*src\/ui\.js/)
+  assert.equal(fs.readFileSync(source(context),'utf8'),current)
+  context.output({summary:'Preserve the latest edit and fix the label.',changes:[{path:'src/ui.js',updated:updatedUI+'export const laterEdit=true\n'}]})
+  const queued = await context.runtime.dispatch('ai_feedback_run',{feedbackIds:entry.feedbackIds})
+  const regenerated = await waitJob(context.runtime,queued.id)
+  assert.equal(regenerated.state,'proposed',regenerated.error)
+  assert.notEqual(regenerated.id,entry.id)
+  assert.equal(regenerated.files[0].original,current)
+  assert.equal(fs.readFileSync(source(context),'utf8'),current,'regeneration must not apply its proposal')
+  await context.runtime.dispatch('ai_feedback_apply',{repairId:regenerated.id})
+  assert.equal(fs.readFileSync(source(context),'utf8'),updatedUI+'export const laterEdit=true\n')
+  assert.equal(context.runtime.store.getRepair(entry.id).state,'rolled-back')
 })
 
 test('feedback repair receives package guidance as data without changing tools or source', async t => {
@@ -178,7 +232,7 @@ test('frontend-repair static import guards reject dynamic/unsafe/out-of-scope im
     'const x = `${import // comment\n("./ui.js")}`',
   ]) assert.throws(() => guardImports({ path: 'src/ui.js', original: originalUI, updated }, snapshots), /import|Unsafe|scope|loading/i)
   guardImports({ path: 'src/main.js', original: 'import { call } from "./api.js"\n', updated: 'import { call } from "./api.js"\nimport { label } from "./ui.js"\n' }, snapshots)
-  assert.throws(() => guardImports({ path: 'src/styles.css', original: 'body {}', updated: '@import "file:///etc/passwd"; body {}' }, snapshots), /CSS/)
+  assert.doesNotThrow(() => guardImports({ path: 'src/styles.css', original: 'body {}', updated: '@import "./theme.css"; body {background:url("./background.png")}' }, snapshots))
 })
 
 test('frontend-repair all-file preflight, checksum and backup checks refuse partial changes', async t => {

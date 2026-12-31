@@ -1,5 +1,5 @@
 import { call, subscribe, desktop } from './api.js'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, confirm } from '@tauri-apps/plugin-dialog'
 import { el, button, field, notice } from './ui.js'
 import { diffLines } from './proposal-diff.js'
 
@@ -45,6 +45,7 @@ export function createFeedbackView({runner,getSource=()=>''}) {
   const repairs=el('div','feedback-repairs');proposals.append(repairs)
   root.append(heading,form,toolbar,sourceStatus,schedule,pending,proposals)
   let busy=false,loading=false,reviewId=''
+  const repairNotices=new Map()
   let data={feedback:[],repairs:[],schedule:{enabled:true,hour:20,minute:0,lastRunDay:null}}
   const installedStyle=el('style');installedStyle.id='ttt-installed-style-overrides'
   let styleRequest=0
@@ -88,14 +89,19 @@ export function createFeedbackView({runner,getSource=()=>''}) {
       entries.append(row)
     }
     if(!data.feedback.length)entries.append(el('p','muted','暂无反馈。'))
+    const expanded=new Map([...repairs.children].map(row=>[row.dataset.repairId,row.open]))
+    const retained=new Set(data.repairs.map(item=>item.id))
+    for(const id of repairNotices.keys())if(!retained.has(id))repairNotices.delete(id)
     repairs.replaceChildren()
     for(const item of [...data.repairs].reverse()) {
-      const row=el('details','feedback-repair');row.dataset.repairId=item.id;row.open=activeStates.has(item.state) || item.state==='proposed'
+      const row=el('details','feedback-repair');row.dataset.repairId=item.id;row.open=expanded.get(item.id) ?? (activeStates.has(item.state) || item.state==='proposed')
       const summary=el('summary')
       const label=el('span','feedback-repair-title',`${item.id} · ${states[item.state] || item.state} · ${item.trigger==='daily'?'定时':'手动'}`)
       label.title=label.textContent;summary.append(label)
       summary.dataset.repairId=item.id;row.append(summary)
       row.append(el('p','muted',`${time(item.createdAt)} · 关联反馈：${item.feedbackIds?.join('、') || ''}`))
+      const operationNotice=repairNotices.get(item.id) || notice()
+      repairNotices.set(item.id,operationNotice);row.append(operationNotice.node)
       if(item.state==='proposed')row.append(el('p','form-notice',data.sourceReadOnly && !data.sourceWorkspace
         ?'待审阅方案尚未应用，页面不会变化。安装版可对匹配版本的 CSS 方案应用本机样式覆盖；界面 JavaScript、Rust 后端和运行器修改需要所选源码项目，并须重建、安装新版。'
         :'仅生成待审阅方案，尚未修改源码，页面不会变化。展开文件差异并审阅；确认后可写入所选源码项目，运行中的安装版需重新构建并安装。'))
@@ -104,7 +110,9 @@ export function createFeedbackView({runner,getSource=()=>''}) {
         :'本机样式覆盖已生效；只影响界面 CSS，不代表源码或安装包已更新。'))
       if(item.summary)row.append(el('p','feedback-text',item.summary))
       if(item.error)row.append(el('p','form-notice bad',item.error))
-      row.append(el('p','muted',`验证：JavaScript 语法 ${item.validation?.syntax || 'not-run'}；未自动执行修改后的代码、构建或业务回归测试。`))
+      if(item.error?.includes('<=500 lines'))row.append(el('p','form-notice bad','该记录由旧版 AI 运行资源生成。请完全退出并重启当前应用后重新处理反馈；安装版需要更新完整应用包。'))
+      const styleOnly=item.files?.length>0 && item.files.every(file=>file.path.endsWith('.css'))
+      row.append(el('p','muted',styleOnly?'样式无需验证；未自动构建或执行业务回归测试。':`验证：JavaScript 语法 ${item.validation?.syntax || 'not-run'}；CSS 样式无需验证；未自动执行修改后的代码、构建或业务回归测试。`))
       for(const file of item.files || []) {
         const detail=el('details','source-review');detail.append(el('summary',null,file.path))
         const diff=el('pre','proposal-diff')
@@ -117,10 +125,10 @@ export function createFeedbackView({runner,getSource=()=>''}) {
       const sourceReason=item.sourceApplyReason ?? (data.sourceReadOnly && !data.sourceWorkspace?'请选择源码项目，再重新生成该项目的方案。':item.sourceMatchesWorkspace===false?'方案来自其他源码项目，请选择原项目或重新生成。':'')
       if(['proposed','rolled-back'].includes(item.state)) {
         const apply=button(data.sourceWorkspace?'应用到所选源码项目（需确认）':'应用到当前源码项目（需确认）',()=>{
-          if(!window.confirm(`确认将这份方案写入${data.sourceWorkspace?'所选源码项目':'当前源码项目'}？只做静态检查，不代表功能正确；不会更新运行中的安装版。`))return
-          void perform(async()=>{await call('ai_feedback_apply',{repairId:item.id});feedback.set('方案已写入源码项目并保留原文备份。JavaScript/Rust 变更须按平台构建、安装并验证。','ok')})
+          confirmOperation(`确认将这份方案写入${data.sourceWorkspace?'所选源码项目':'当前源码项目'}？只做静态检查，不代表功能正确；不会更新运行中的安装版。`,async()=>{await call('ai_feedback_apply',{repairId:item.id});feedback.set('方案已写入源码项目并保留原文备份。JavaScript/Rust 变更须按平台构建、安装并验证。','ok')},operationNotice)
         })
         apply.dataset.blockReason=sourceReason
+        if(item.sourceChangedFiles?.length)apply.textContent='应用源码（需确认）'
         if(sourceReason)row.append(el('p','form-notice',`源码应用：${sourceReason}`))
         actions.append(apply)
         const hasCss=item.files?.some(file=>['src/styles.css','src/workspace.css'].includes(file.path))
@@ -128,13 +136,12 @@ export function createFeedbackView({runner,getSource=()=>''}) {
           const localStyleApplied=item.localStyleApplied
           const style=button(localStyleApplied?'撤销本机样式':'仅应用样式到本机',()=>{
             const rollback=localStyleApplied
-            if(!window.confirm(rollback?'确认撤销这份已应用的本机样式？':'确认仅将方案中的 CSS 写入本机用户数据？会拒绝远程资源加载，不修改程序文件。'))return
-            void perform(async()=>{
+            confirmOperation(rollback?'确认撤销这份已应用的本机样式？':'确认仅将方案中的 CSS 写入本机用户数据？样式不做验证，不修改程序文件。',async()=>{
               const result=await call(rollback?'ai_feedback_style_rollback':'ai_feedback_style_apply',{repairId:item.id})
               styleRequest++
               setInstalledStyle(result.css || '')
               feedback.set(rollback?'本机样式已撤销。':'本机样式已生效；重启后保留，不会更新 JavaScript、Rust 或安装包。','ok')
-            })
+            },operationNotice)
           })
           style.dataset.localStyle='true'
           const styleReason=localStyleApplied?'':item.styleApplyReason || ''
@@ -142,11 +149,23 @@ export function createFeedbackView({runner,getSource=()=>''}) {
           if(styleReason)row.append(el('p','form-notice',`本机样式：${styleReason}`))
           actions.append(style)
         }
+        if(item.sourceChangedFiles?.length) {
+          const regenerate=button('按当前源码重新生成',()=>{
+            void perform(async()=>{
+              operationNotice.set('正在按当前源码重新生成方案…')
+              const result=await call('ai_feedback_run',{feedbackIds:item.feedbackIds})
+              const skipped=result.state==='skipped'
+              const message=skipped?'暂未启动：请结束当前操作并检查关联反馈是否仍待处理。':'已按当前源码排队生成新方案，不会直接应用旧方案；生成后请审阅并应用。'
+              operationNotice.set(message,skipped?'':'ok');feedback.set(message,skipped?'':'ok')
+            },operationNotice)
+          })
+          regenerate.dataset.blockReason=item.canRegenerate?'':'关联反馈已解决或源码项目不匹配，请检查反馈及源码项目。'
+          actions.append(regenerate)
+        }
       }
       if(['applied','recovery-required'].includes(item.state)) {
         const rollback=button('回滚源码修改',()=>{
-          if(!window.confirm('确认恢复此方案的原文？如果源码后来又有修改，会拒绝覆盖。'))return
-          void perform(async()=>{await call('ai_feedback_rollback',{repairId:item.id});feedback.set('已回滚源码修改。','ok')})
+          confirmOperation('确认恢复此方案的原文？如果源码后来又有修改，会拒绝覆盖。',async()=>{await call('ai_feedback_rollback',{repairId:item.id});feedback.set('已回滚源码修改。','ok')},operationNotice)
         })
         rollback.dataset.blockReason=sourceReason
         if(sourceReason)row.append(el('p','form-notice',`源码回滚：${sourceReason}`))
@@ -189,11 +208,27 @@ export function createFeedbackView({runner,getSource=()=>''}) {
     } catch(error) {feedback.set(error,'bad')}
     finally {loading=false;sync()}
   }
-  async function perform(action) {
+  function confirmOperation(message,action,status) {
+    void perform(async()=>{
+      status.set('正在等待确认…')
+      const accepted=desktop?await confirm(message,{title:'确认修复操作',kind:'warning',okLabel:'确认',cancelLabel:'取消'}):window.confirm(message)
+      if(!accepted) {status.set('已取消本次操作，方案保持不变。');feedback.set('已取消本次操作，方案保持不变。');return}
+      status.set('正在执行修复操作…')
+      await action()
+      status.set(feedback.node.textContent,'ok')
+    },status)
+  }
+  async function perform(action,status=feedback) {
     if(busy)return
     busy=true;sync()
     try {await action();await load()}
-    catch(error) {feedback.set(error,'bad')}
+    catch(error) {
+      status.set(error,'bad')
+      if(status!==feedback) {
+        feedback.set(error,'bad');const row=status.node.closest('.feedback-repair');if(row)row.open=true
+        await load()
+      }
+    }
     finally {busy=false;sync()}
   }
   form.addEventListener('submit',event=>{

@@ -83,12 +83,22 @@ export class FeedbackRuntime {
         object(args, [])
         const value = this.store.list()
         const styleState=this.styles.get()
-        return {...value,repairs:value.repairs.map(item=>({
-          ...item,sourceMatchesWorkspace:item.rootHash===this.repair.rootHash,localStyleApplied:styleState.repairId===item.id,
-          sourceApplyReason:!this.canApply()?'请选择源码项目，再重新生成该项目的方案；安装版的 JavaScript、Rust 修改需重新构建并安装。'
-            :item.rootHash!==this.repair.rootHash?'方案来自其他源码项目，请选择原项目，或针对当前项目重新生成方案。':'',
-          styleApplyReason:this.sourceReadOnly?this.styles.applyReason(item):'本机样式覆盖只适用于安装版。',
-        })),sourceReadOnly:!this.canApply(),sourceWorkspace:this.sourceWorkspace,installed:this.sourceReadOnly,installedStyleRepairId:styleState.repairId,installedStyleStale:styleState.stale,sourceWorkspaceError:this.sourceWorkspaceError}
+        const pending=new Set(value.feedback.filter(item=>item.state==='pending').map(item=>item.id))
+        return {...value,repairs:value.repairs.map(item=>{
+          const sourceMatchesWorkspace=item.rootHash===this.repair.rootHash
+          let sourceApplyReason=!this.canApply()?'请选择源码项目，再重新生成该项目的方案；安装版的 JavaScript、Rust 修改需重新构建并安装。'
+            :!sourceMatchesWorkspace?'方案来自其他源码项目，请选择原项目，或针对当前项目重新生成方案。':''
+          let sourceChangedFiles=[]
+          if(!sourceApplyReason && ['proposed','rolled-back'].includes(item.state)) {
+            try {
+              sourceChangedFiles=this.repair.changedFiles(item,'apply')
+              if(sourceChangedFiles.length)sourceApplyReason=`源码已变化：${sourceChangedFiles.join('、')}。请按当前源码重新生成方案，保留现有修改。`
+            } catch {sourceApplyReason='当前源码文件不可读取，请检查源码项目后重新生成方案。'}
+          }
+          return {...item,sourceMatchesWorkspace,localStyleApplied:styleState.repairId===item.id,sourceApplyReason,sourceChangedFiles,
+            canRegenerate:this.canApply() && sourceMatchesWorkspace && ['proposed','rolled-back'].includes(item.state) && item.feedbackIds.length>0 && item.feedbackIds.every(id=>pending.has(id)),
+            styleApplyReason:this.sourceReadOnly?this.styles.applyReason(item):'本机样式覆盖只适用于安装版。'}
+        }),sourceReadOnly:!this.canApply(),sourceWorkspace:this.sourceWorkspace,installed:this.sourceReadOnly,installedStyleRepairId:styleState.repairId,installedStyleStale:styleState.stale,sourceWorkspaceError:this.sourceWorkspaceError}
       }
       case 'ai_feedback_source_set': object(args, ['path']); return this.setSourceWorkspace(args.path ?? null)
       case 'ai_feedback_style_get': object(args, []); return this.styles.get()
