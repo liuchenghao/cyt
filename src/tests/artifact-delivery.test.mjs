@@ -14,7 +14,7 @@ const deliveryFixture=fixture+`(() => {
     if(!String(url).startsWith('http://127.0.0.1:14721/call'))return response;
     const {command,args}=JSON.parse(options.body);const body=await response.json();
     if(body.ok && ['ai_project_generate','ai_project_update','ai_project_prepare'].includes(command))body.data={...window.__projectProposal,...body.data,artifacts};
-    if(body.ok && command==='generate_project_documents')body.data={directory:'/project/docs/generated-1',artifacts};
+    if(body.ok && command==='generate_project_documents')body.data={directory:'/project/docs/generated-1',artifacts:[...artifacts,{...artifacts[2],path:'docs/项目流程-02.png'}]};
     if(body.ok && command==='run_specs') {
       if(window.__reportFailure)body.data.reportError='报告目录不可写';
       else body.data.report={reportId:'report-'+args.request.runId,directory:'/project/reports/'+args.request.runId,files:[
@@ -68,7 +68,10 @@ test('multiple rounds request a trusted batch report and display safe Markdown/H
     await js(`__click('生成项目文档',document.querySelector('.bar'))`)
     await waitFor('__calls.some(c=>c.command==="generate_project_documents")')
     await waitFor('document.querySelector(".banner").textContent.includes("项目文档已保存")')
-    assert.equal(await js('document.querySelectorAll(".panel .artifact-image").length'),1)
+    assert.equal(await js('document.querySelectorAll(".panel .artifact-image").length'),2)
+    assert.equal(await js('document.querySelectorAll(".panel .artifact-image[src]").length'),1)
+    await js(`document.querySelectorAll('.panel .artifact-image')[1].parentElement.querySelector('summary').click()`)
+    await waitFor(`document.querySelectorAll('.panel .artifact-image')[1].naturalWidth===1`)
     assert.deepEqual(browser.exceptions,[])
   }finally{await browser.close()}
 })

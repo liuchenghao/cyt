@@ -525,7 +525,10 @@ The host generates these fixed files (the model must not supply auxiliary code o
   assertion positions and explicit multi-page visits. Dashed links mean page association; solid
   arrows mean order within one case. Cases remain independent; numbering is not an execution
   dependency or a promise of scheduler order. Implicit navigation/dynamic callbacks need review.
-  Full contents wrap and grow; the PNG no longer contains the tool's internal engine architecture.
+  Long flows continue in `项目流程-02.png`, `项目流程-03.png`, etc. Markdown links each page
+  in order. Each PNG stays within 60 million pixels. The renderer keeps consecutive cases in
+  the same module together when they fit, otherwise splits by case, then by step or text line
+  for an oversized case. Continuations retain the original case ID.
 - `docs/业务流程与测试点.xmind`: two right-oriented sheets. Operations use current scope,
   list/create/edit, decision table, state transitions, submissions, details, lifecycle and review.
   Cases use module → feature → ID/title (P0/P1/P2 labels when supplied) → exactly three branches:
@@ -550,12 +553,13 @@ artifacts recover tests plus sourced design proposals, not independently verifie
 spec clears old artifacts and design metadata; generating/preparing/saving rebuilds them for the new revision. Save writes
 binary contents correctly and lists paths rather than embedding payloads in the manifest. The review
 page previews Markdown/PNG and provides “生成 / 刷新项目文档”, which explicitly rebuilds
-all four artifacts even when an earlier set exists. Oversized full diagrams fail with a
-split-by-module message rather than silently dropping steps.
+all artifacts even when an earlier set exists. The preview opens the first PNG and loads
+additional pages on demand.
 
 PNG and XMind rendering use trusted Node modules (`@resvg/resvg-js` for SVG-to-PNG and `fflate` for XMind ZIP), and a CJK font
 (STHeiti/PingFang on macOS; Microsoft YaHei/Noto Sans CJK on other systems). There is no model-driven
-execution. Missing dependencies, invalid XML or exceeding 4 MiB are explicit errors, not placeholder
+execution. Missing dependencies, invalid XML or exceeding the separate output budgets (4 MiB for
+Markdown and XMind combined, 32 MiB for all PNGs) are explicit errors, not placeholder
 files. Existing saved batches can use `generate_project_documents({project})`; it rejects scope or
 baseUrl divergence from the batch manifest, hashes current config/manifest/specs, rechecks before
 writing, and creates a fresh `docs/generated-<id>/` directory without overwriting existing documents.

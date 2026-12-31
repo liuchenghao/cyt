@@ -1,4 +1,4 @@
-import { buildXmind, renderFlowPng } from './render-project-artifacts.mjs'
+import { buildXmind, renderFlowPngPages } from './render-project-artifacts.mjs'
 import { businessDocumentModel, businessMermaid, topic } from './business-document-model.mjs'
 import { validateDocumentation } from './project-documentation.mjs'
 const md = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/[|`]/g, '\\$&').replace(/\r?\n/g, ' ')
@@ -23,9 +23,19 @@ export function buildProjectArtifacts(project, design, secret = '') {
   const cases = [`# ${md(title)} · 测试用例文档`, '', notice, '', `- 规格数：${specs.length}`, `- 用例数：${count}`, `- 来源：${md(clean(project.source || '未记录'))}`, `- 页面：${md(clean(project.baseUrl || '未指定'))}`, '', '## 提案摘要（仅供参考）', '', md(clean(project.summary)), '']
   const documentation=JSON.parse(clean(JSON.stringify(validateDocumentation(project.documentation,project.files)||{})))
   const model=businessDocumentModel({...project,baseUrl:clean(project.baseUrl||'')},specs,Object.keys(documentation).length?documentation:undefined)
+  const images=[]
+  let imageBytes=0
+  for(const png of renderFlowPngPages({title,business:true,pages:model.pages,records:model.records})) {
+    if(!png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw new Error('流程图产物格式无效')
+    imageBytes+=png.length
+    if(imageBytes>32*1024*1024)throw new Error('分页流程图合计超过 32 MiB，请按模块拆分项目')
+    const suffix=images.length?`-${String(images.length+1).padStart(2,'0')}`:''
+    images.push({path:`docs/项目流程${suffix}.png`,mime:'image/png',encoding:'base64',content:png.toString('base64')})
+  }
+  const links=images.map((file,index)=>`![页面与用例执行流程${images.length>1?` · 第 ${index+1}/${images.length} 页`:''}](${file.path.slice(5)})`)
   const flow = [`# ${md(title)} · 项目流程`, '', notice, '', '## 页面与用例执行流程', '',
     '页面连线表示用例关联；用例内部按最终规格中的前置、操作、断言、清理顺序展开。编号用于文档定位，跨用例独立执行，不表示业务依赖或运行器实际调度顺序。只有显式 visit 能确立页面切换；点击后的隐式跳转、条件分支和动态回调未能确认时需核验。', '',
-    '![页面与用例执行流程](项目流程.png)', '', '```mermaid', businessMermaid(model), '```', '', '## 操作流程设计', '']
+    links.join('\n\n'), '', '```mermaid', businessMermaid(model), '```', '', '## 操作流程设计', '']
   for(const section of model.operations) {
     flow.push(`### ${md(section.title)}`,'',...outline(section.children),'')
   }
@@ -43,17 +53,15 @@ export function buildProjectArtifacts(project, design, secret = '') {
   }
   flow.push('[完整测试用例文档](测试用例.md)','')
   const tree={sheets:[{title:'操作流程',root:topic(title,model.operations)},{title:'测试用例',root:topic(`${title} · 全量测试用例`,model.testTopics)}]}
-  const diagram={title,business:true,pages:model.pages,records:model.records}
-  const png = renderFlowPng(diagram)
   const xmind = buildXmind(tree)
-  if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || xmind.subarray(0, 2).toString() !== 'PK') throw new Error('流程图或 XMind 产物格式无效')
+  if (xmind.subarray(0, 2).toString() !== 'PK') throw new Error('XMind 产物格式无效')
   const artifacts = [
     { path: 'docs/测试用例.md', mime: 'text/markdown', encoding: 'utf8', content: cases.join('\n') },
     { path: 'docs/项目流程.md', mime: 'text/markdown', encoding: 'utf8', content: flow.join('\n') },
-    { path: 'docs/项目流程.png', mime: 'image/png', encoding: 'base64', content: png.toString('base64') },
+    ...images,
     { path: 'docs/业务流程与测试点.xmind', mime: 'application/x-xmind', encoding: 'base64', content: xmind.toString('base64') },
   ]
-  if (artifacts.reduce((bytes, file) => bytes + artifactBytes(file).length, 0) > 4 * 1024 * 1024) throw new Error('项目文档产物超过 4 MiB')
+  if (artifacts.reduce((bytes, file) => bytes + (file.mime==='image/png'?0:artifactBytes(file).length), 0) > 4 * 1024 * 1024) throw new Error('Markdown 与 XMind 文档合计超过 4 MiB')
   return artifacts
 }
 

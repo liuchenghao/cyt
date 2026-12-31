@@ -12,12 +12,23 @@ export function createArtifactsView(title) {
     if(root.hidden)return
     body.append(el('p','muted',directory?`保存位置：${directory}`:'以下交付物会随项目一起保存。'))
     if(error)body.append(el('p','form-notice bad',`产物生成失败：${error}`))
+    const pageCount=files.filter(file=>file.mime==='image/png').length
+    let page=0
     for(const file of files) {
       const item=el('details','artifact-file source-review')
       item.append(el('summary',null,file.path))
       if(file.mime==='image/png'&&file.encoding==='base64') {
-        const image=el('img','artifact-image');image.alt='项目流程图';image.src=`data:image/png;base64,${file.content}`
-        item.append(image);item.open=true
+        page++
+        const image=el('img','artifact-image')
+        image.alt=pageCount>1?`项目流程图 · 第 ${page}/${pageCount} 页`:'项目流程图'
+        if(pageCount>1)item.firstElementChild.textContent=`${image.alt} · ${file.path}`
+        const preview=()=>{
+          if(item.open)image.src=`data:image/png;base64,${file.content}`
+          else image.removeAttribute('src')
+        }
+        item.append(image);item.open=page===1
+        preview()
+        item.addEventListener('toggle',preview)
       } else if(file.mime==='text/html') {
         const frame=el('iframe','artifact-html');frame.title='测试报告 HTML';frame.setAttribute('sandbox','');frame.srcdoc=file.content
         item.append(frame)

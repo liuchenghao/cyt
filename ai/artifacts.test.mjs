@@ -10,7 +10,7 @@ import { GeneratedProjectStore } from './projects.mjs'
 import { buildSavedDocuments, loadSavedProject } from './saved-project-documents.mjs'
 import { artifactBytes } from './project-artifacts.mjs'
 import { caseNarrative } from './case-narrative.mjs'
-import { renderFlowSvg } from './render-project-artifacts.mjs'
+import { renderFlowSvg, businessFlowPages } from './render-project-artifacts.mjs'
 import { businessDocumentModel } from './business-document-model.mjs'
 import { operationSections, validateDocumentation } from './project-documentation.mjs'
 
@@ -109,6 +109,48 @@ test('flow layout contains every full case step and expected result, escapes XML
   assert.ok(Number(svg.match(/height="(\d+)"/)[1])>1000)
   assert.match(svg,/被测页面/)
   assert.equal(svg.includes('Cypress 运行时'),false)
+})
+
+test('large projects save every numbered flow PNG and link it from Markdown in case order',t=>{
+  const store=new GeneratedProjectStore(),project=draft(store)
+  const cases=Array.from({length:40},(_,index)=>({...design[0].cases[0],title:`模块${Math.floor(index/20)} / 标题${index}`}))
+  const batch=[{path:spec,cases}]
+  const model=businessDocumentModel(project,batch)
+  const pages=[...businessFlowPages({title:project.projectName,...model})]
+  assert.equal(pages.length,2)
+  for(const [index,page] of pages.entries()) {
+    const titles=[...page.matchAll(/(TC-\d+) · 模块/g)].map(match=>match[1])
+    assert.deepEqual(titles,model.records.slice(index*20,index*20+20).map(record=>record.id))
+  }
+  const built=store.build({projectId:project.projectId,design:batch})
+  const saved=store.save({projectId:project.projectId,destination:directory(t),projectName:'paged'})
+  const images=built.artifacts.filter(file=>file.mime==='image/png')
+  assert.deepEqual(images.map(file=>file.path),['docs/项目流程.png','docs/项目流程-02.png'])
+  const markdown=built.artifacts.find(file=>file.path.endsWith('项目流程.md')).content
+  assert.deepEqual([...markdown.matchAll(/!\[.*?\]\((.*?)\)/g)].map(match=>match[1]),images.map(file=>path.basename(file.path)))
+  for(const image of images) {
+    const bytes=fs.readFileSync(path.join(saved.projectPath,image.path))
+    assert.deepEqual(bytes,artifactBytes(image))
+    assert.ok(bytes.readUInt32BE(16)*bytes.readUInt32BE(20)<=60_000_000)
+  }
+})
+
+test('one oversized case continues across steps and long lines without dropping the final expected result',()=>{
+  const model=businessDocumentModel({},design)
+  const record=model.records[0]
+  record.sequence=Array.from({length:250},(_,index)=>({text:`步骤标记-${index}`,kind:'action'}))
+  record.narrative.expected=['首个预期','甲'.repeat(90000),'末尾预期']
+  const pages=[...businessFlowPages({title:'超长用例',...model})]
+  assert.ok(pages.length>=3)
+  for(const [index,page] of pages.entries()) {
+    validateXml(Buffer.from(page))
+    assert.ok(Number(page.match(/height="(\d+)"/)[1])*2400<=60_000_000)
+    if(index)assert.match(page,/TC-001 · 接上页/)
+  }
+  const contents=pages.join('')
+  assert.deepEqual(contents.match(/步骤标记-\d+/g),record.sequence.map(event=>event.text))
+  assert.equal(contents.match(/甲/g).length,90000)
+  assert.match(pages.at(-1),/末尾预期/)
 })
 
 test('business model links shared pages to independent cases and preserves visit/assertion/hook order',()=>{

@@ -28,7 +28,7 @@ pub(super) fn prepare_project(state: &AppState, project_id: &str, refresh_docume
         }
     }
     let (design, validation) = analyze(&project)?;
-    let mut result = if !refresh_documents && project["artifacts"].as_array().is_some_and(|files|files.len()==4) { project }
+    let mut result = if !refresh_documents && project["artifacts"].as_array().is_some_and(|files|files.len()>=4) { project }
         else { state.ai.request(state,"ai_project_build",json!({"projectId":project_id,"design":design}))? };
     result["validation"] = validation;
     Ok(result)
